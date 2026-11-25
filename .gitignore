@@ -1,0 +1,38 @@
+# Python
+__pycache__/
+*.py[codz]
+*$py.class
+*.egg-info/
+.Python
+.venv/
+venv/
+env/
+build/
+dist/
+*.spec
+.pytest_cache/
+.ruff_cache/
+.mypy_cache/
+htmlcov/
+.coverage
+
+# Node / Frontend
+frontend/node_modules/
+frontend/dist/
+frontend/.vite/
+npm-debug.log*
+yarn-debug.log*
+yarn-error.log*
+
+# Packaging / Installers
+installer/Output/
+*.exe
+*.msi
+
+# Local runtime & user data (app stores runtime data in %LOCALAPPDATA%\RewCarTuner)
+*.db
+*.sqlite3
+*.log
+.env
+.env.*
+scratch/
