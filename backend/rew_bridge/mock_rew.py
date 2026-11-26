@@ -224,4 +224,67 @@ def create_mock_rew_app(pro_licensed: bool = False) -> FastAPI:
         del measurements[key]
         return {"deleted": rec.uuid}
 
+    rta_state: dict[str, Any] = {
+        "running": False,
+        "has_data": False,
+        "config": {
+            "mode": "Spectrum",
+            "smoothing": "None",
+            "fftLength": "64k",
+            "window": "Rectangular",
+            "averaging": "Forever",
+            "stopAt": True,
+            "stopAtValue": 50,
+            "maximumOverlap": "93.75%",
+        },
+    }
+    app.state.rta_state = rta_state
+
+    @app.get("/rta/status")
+    def rta_status() -> dict[str, Any]:
+        return {"enabled": True, "running": rta_state["running"]}
+
+    @app.get("/rta/commands")
+    def rta_commands() -> list[str]:
+        return ["Start", "Stop", "Reset averaging", "Save current", "Save peak", "Save both"]
+
+    @app.get("/rta/configuration")
+    def get_rta_config() -> dict[str, Any]:
+        return dict(rta_state["config"])
+
+    @app.post("/rta/configuration")
+    def set_rta_config(payload: dict[str, Any]) -> dict[str, Any]:
+        if not app.state.pro_licensed:
+            raise HTTPException(status_code=401, detail="A Pro upgrade license is required for this action")
+        rta_state["config"].update(payload)
+        return dict(rta_state["config"])
+
+    @app.post("/rta/command")
+    def rta_command(payload: dict[str, Any]) -> dict[str, Any]:
+        if not app.state.pro_licensed:
+            raise HTTPException(status_code=401, detail="A Pro upgrade license is required for this action")
+        cmd = str(payload.get("command", ""))
+        if cmd == "Start":
+            rta_state["running"] = True
+            rta_state["has_data"] = True
+        elif cmd == "Stop":
+            rta_state["running"] = False
+        elif cmd == "Reset averaging":
+            rta_state["has_data"] = False
+        return {"message": f"RTA {cmd} executed"}
+
+    @app.get("/rta/captured-data")
+    def rta_captured_data() -> dict[str, Any]:
+        if not rta_state["has_data"]:
+            return {"message": "There is no data"}
+        mags, _, _, _ = _synthesize_car_driver_response(960, 20.0, 96)
+        return {
+            "smoothing": "None",
+            "unit": "SPL",
+            "startFreq": 20.0,
+            "ppo": 96,
+            "magnitude": encode_base64_float32(mags),
+            "phase": "",
+        }
+
     return app

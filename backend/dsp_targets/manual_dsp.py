@@ -94,3 +94,80 @@ class ManualDspAdapter(DspOutputAdapter):
             rows=rows,
             copy_text=_build_copy_text(rows),
         )
+
+    def format_peq_bands(
+        self,
+        channel_label: str,
+        channel_id: str,
+        bands: list[dict[str, object]],
+        max_boost_db: float,
+    ) -> DspInstructionCard:
+        rows: list[DspInstructionRow] = []
+        for idx, b in enumerate(bands, start=1):
+            freq = float(b["freq_hz"])  # type: ignore[arg-type]
+            gain = float(b["gain_db"])  # type: ignore[arg-type]
+            q_val = float(b["q"])  # type: ignore[arg-type]
+            rows.append(
+                DspInstructionRow(
+                    id=f"peq_{channel_id}_{idx}",
+                    channel_id=channel_id,
+                    channel_label=channel_label,
+                    setting=f"PEQ Band {idx}",
+                    value=f"{freq:.1f} Hz | {gain:+.1f} dB | Q={q_val:.1f}",
+                    notes=str(b.get("notes", "")),
+                )
+            )
+        return DspInstructionCard(
+            title=f"Manual DSP: Enter Unsmoothed-Aware PEQ ({channel_label})",
+            subtitle="Apply surgical reflection cuts first, then broad shaping bands. Masked acoustic nulls were skipped.",
+            mode=self.mode_name,
+            warning_banner=(
+                f"Max boost capped at +{max_boost_db:.1f} dB to protect amplifiers from clipping. "
+                "Updating EQ alters phase — proceed to Step 8 Phase Alignment afterward."
+            ),
+            rows=rows,
+            copy_text=_build_copy_text(rows),
+        )
+
+    def format_upper_crossovers(
+        self,
+        channels: list[ChannelConfig],
+        notes_by_id: dict[str, str],
+    ) -> DspInstructionCard:
+        rows: list[DspInstructionRow] = []
+        for ch in channels:
+            dsp = ch.dsp_state
+            if dsp.lpf_hz is None:
+                val = "OFF / Full-Range"
+            else:
+                slope_txt = f"{dsp.lpf_slope_db} dB/oct" if dsp.lpf_slope_db else "Bypass"
+                val = f"{dsp.lpf_hz:.0f} Hz @ {slope_txt} ({dsp.lpf_type or 'Linkwitz-Riley'})"
+            rows.append(
+                DspInstructionRow(
+                    id=f"lpf_{ch.id}",
+                    channel_id=ch.id,
+                    channel_label=ch.label,
+                    setting="Low-Pass Filter (LPF)",
+                    value=val,
+                    notes=notes_by_id.get(ch.id, ""),
+                )
+            )
+        return DspInstructionCard(
+            title="Manual DSP: Enter Upper Crossovers (LPF)",
+            subtitle="Go to your DSP software and enter these Low-Pass settings targeting 24 dB/oct Linkwitz-Riley acoustic slopes.",
+            mode=self.mode_name,
+            rows=rows,
+            copy_text=_build_copy_text(rows),
+        )
+
+    def format_phase_alignment(
+        self,
+        rows: list[DspInstructionRow],
+    ) -> DspInstructionCard:
+        return DspInstructionCard(
+            title="Manual DSP: Phase Alignment (Polarity & Fine Delay)",
+            subtitle="Apply these post-EQ Intra-Pair (L vs R) and Inter-Pair (crossover) adjustments.",
+            mode=self.mode_name,
+            rows=rows,
+            copy_text=_build_copy_text(rows),
+        )

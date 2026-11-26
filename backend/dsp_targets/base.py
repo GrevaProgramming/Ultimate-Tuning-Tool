@@ -52,3 +52,28 @@ class DspOutputAdapter(ABC):
         warning_banner: Optional[str] = None,
     ) -> DspInstructionCard:
         """Render Step 4 ruler or Step 5 impulse TA delay instructions."""
+
+    @abstractmethod
+    def format_peq_bands(
+        self,
+        channel_label: str,
+        channel_id: str,
+        bands: list[dict[str, object]],
+        max_boost_db: float,
+    ) -> DspInstructionCard:
+        """Render Step 7 Parametric EQ band instructions."""
+
+    @abstractmethod
+    def format_upper_crossovers(
+        self,
+        channels: list[ChannelConfig],
+        notes_by_id: dict[str, str],
+    ) -> DspInstructionCard:
+        """Render Step 6 upper-crossover (LPF) instructions."""
+
+    @abstractmethod
+    def format_phase_alignment(
+        self,
+        rows: list[DspInstructionRow],
+    ) -> DspInstructionCard:
+        """Render Step 8 polarity inversion and fine delay phase instructions."""

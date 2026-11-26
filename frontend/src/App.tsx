@@ -7,6 +7,9 @@ import { Step2RawSweeps } from "./steps/Step2RawSweeps";
 import { Step3NearfieldCrossover } from "./steps/Step3NearfieldCrossover";
 import { Step4RulerAndLevels } from "./steps/Step4RulerAndLevels";
 import { Step5ImpulseTa } from "./steps/Step5ImpulseTa";
+import { Step6TargetAndMmm } from "./steps/Step6TargetAndMmm";
+import { Step7UnsmoothedEq } from "./steps/Step7UnsmoothedEq";
+import { Step8PhaseAlignment } from "./steps/Step8PhaseAlignment";
 
 const STEPS = [
   { id: 0, title: "0. Gain Staging", phase: "P2" },
@@ -15,9 +18,9 @@ const STEPS = [
   { id: 3, title: "3. Near-Field & Lower Xover", phase: "P2" },
   { id: 4, title: "4. Ruler TA & Level Match", phase: "P2" },
   { id: 5, title: "5. 2-Pass Impulse TA", phase: "P2" },
-  { id: 6, title: "6. Target Curve & Upper Xover", phase: "Phase 3" },
-  { id: 7, title: "7. Unsmoothed EQ Engine", phase: "Phase 3" },
-  { id: 8, title: "8. Phase Alignment", phase: "Phase 3" },
+  { id: 6, title: "6. Target Curve & Upper Xover", phase: "P3" },
+  { id: 7, title: "7. Unsmoothed EQ Engine", phase: "P3" },
+  { id: 8, title: "8. Phase Alignment", phase: "P3" },
   { id: 9, title: "9. Iteration Hub & APF", phase: "Phase 4" },
 ];
 
@@ -35,7 +38,7 @@ export function App() {
     if (list.length > 0) {
       setSessions(list);
       setActiveSession(list[0]);
-      setActiveStep(Math.min(5, list[0].current_step));
+      setActiveStep(Math.min(8, list[0].current_step));
     } else {
       const created = await api.createSession("Daily Driver Tune", "My Vehicle");
       setSessions([created]);
@@ -79,7 +82,7 @@ export function App() {
                 const found = sessions.find((s) => s.session_id === e.target.value);
                 if (found) {
                   setActiveSession(found);
-                  setActiveStep(Math.min(5, found.current_step));
+                  setActiveStep(Math.min(8, found.current_step));
                 }
               }}
             >
@@ -110,7 +113,7 @@ export function App() {
 
         <nav className="step-nav" aria-label="Tuning Workflow Steps">
           {STEPS.map((st) => {
-            const locked = st.id > 5;
+            const locked = st.id > 8;
             const done = activeSession?.completed_steps.includes(st.id);
             const dirty = activeSession?.dirty_steps.includes(st.id);
             return (
@@ -175,6 +178,28 @@ export function App() {
             useMock={useMock}
             onSessionUpdate={handleSessionUpdate}
             onJumpToStep={(s) => setActiveStep(s)}
+          />
+        )}
+        {activeSession && activeStep === 6 && (
+          <Step6TargetAndMmm
+            session={activeSession}
+            useMock={useMock}
+            onSessionUpdate={handleSessionUpdate}
+            onNext={() => setActiveStep(7)}
+          />
+        )}
+        {activeSession && activeStep === 7 && (
+          <Step7UnsmoothedEq
+            session={activeSession}
+            onSessionUpdate={handleSessionUpdate}
+            onNext={() => setActiveStep(8)}
+          />
+        )}
+        {activeSession && activeStep === 8 && (
+          <Step8PhaseAlignment
+            session={activeSession}
+            useMock={useMock}
+            onSessionUpdate={handleSessionUpdate}
           />
         )}
       </main>

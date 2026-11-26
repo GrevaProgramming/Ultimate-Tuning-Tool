@@ -4,7 +4,7 @@ from __future__ import annotations
 
 from datetime import datetime, timezone
 from enum import Enum
-from typing import Optional
+from typing import Any, Optional
 import uuid
 
 from pydantic import BaseModel, Field
@@ -220,6 +220,9 @@ class TuningSession(BaseModel):
     channels: list[ChannelConfig] = Field(default_factory=lambda: build_topology_channels("2way_front_sub"))
     level_checks: list[LevelCheckResult] = Field(default_factory=list)
     ear_checks: list[EarCheckResult] = Field(default_factory=list)
+    selected_target_curve_id: str = "audiofrog_wehmeyer"
+    max_boost_db: float = 3.0
+    peq_bands_by_channel: dict[str, list[dict[str, Any]]] = Field(default_factory=dict)
     notes: str = ""
     created_at: str = Field(default_factory=lambda: datetime.now(timezone.utc).isoformat())
     updated_at: str = Field(default_factory=lambda: datetime.now(timezone.utc).isoformat())

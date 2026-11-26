@@ -234,8 +234,8 @@ def _synthesize_driver_mock_bundle(
 
     lf_rolloff = -12.0 * np.maximum(0.0, np.log2(f_lo / np.maximum(freqs, 10.0)))
     hf_rolloff = -12.0 * np.maximum(0.0, np.log2(np.maximum(freqs, 10.0) / f_hi))
-    null_dip = -11.0 * np.exp(-0.5 * ((freqs - max(f_lo * 2.2, 185.0)) / max(f_lo * 0.12, 9.0)) ** 2)
-    spike_peak = 7.0 * np.exp(-0.5 * ((freqs - min(f_hi * 0.45, 620.0)) / 25.0) ** 2)
+    null_dip = -13.0 * np.exp(-0.5 * ((freqs - max(f_lo * 2.2, 185.0)) / max(f_lo * 0.06, 5.5)) ** 2)
+    spike_peak = 8.0 * np.exp(-0.5 * ((freqs - min(f_hi * 0.45, 620.0)) / 18.0) ** 2)
 
     mags = (80.0 + lf_rolloff + hf_rolloff + null_dip + spike_peak).tolist()
     phases = (-180.0 * np.sin(np.log2(freqs / 100.0) * 1.4)).tolist()
@@ -834,10 +834,16 @@ async def get_trace_plot(request: Request, session_id: str, trace_id: str) -> di
         if np.any(mask):
             grid = np.geomspace(20.0, 20000.0, 240)
             interp_mag = np.interp(grid, freqs[mask], mags[mask])
-            result["fr"] = {
+            fr_obj: dict[str, Any] = {
                 "frequencies_hz": np.round(grid, 2).tolist(),
                 "magnitude_db": np.round(interp_mag, 2).tolist(),
             }
+            if "fr_phase" in arrays and len(arrays["fr_phase"]) == len(freqs):
+                phases = arrays["fr_phase"]
+                unwrapped = np.unwrap(np.deg2rad(phases[mask]))
+                interp_phase = (np.rad2deg(np.interp(grid, freqs[mask], unwrapped)) + 180.0) % 360.0 - 180.0
+                fr_obj["phase_deg"] = np.round(interp_phase, 1).tolist()
+            result["fr"] = fr_obj
     if "dist_freqs" in arrays and "dist_thd_pct" in arrays:
         result["distortion"] = {
             "frequencies_hz": np.round(arrays["dist_freqs"], 2).tolist(),

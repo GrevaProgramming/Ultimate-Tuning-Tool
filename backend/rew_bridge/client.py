@@ -329,3 +329,72 @@ class RewApiClient:
             impulse_response=impulse,
             distortion=distortion,
         )
+
+    # ---- RTA / Moving Mic Method (MMM) endpoints ----
+
+    async def get_rta_status(self) -> dict[str, Any]:
+        resp = await self.client.get("/rta/status")
+        resp.raise_for_status()
+        return dict(resp.json())
+
+    async def configure_rta_mmm(self, averages: int = 50) -> dict[str, Any]:
+        """Configure REW's RTA for Moving Mic Method (unsmoothed, Spectrum, Forever)."""
+        payload = {
+            "mode": "Spectrum",
+            "smoothing": "None",
+            "fftLength": "64k",
+            "window": "Rectangular",
+            "averaging": "Forever",
+            "stopAt": True,
+            "stopAtValue": int(max(10, averages)),
+            "maximumOverlap": "93.75%",
+        }
+        resp = await self.client.post("/rta/configuration", json=payload)
+        if _is_pro_error(resp):
+            raise RewProRequiredError("Configuring RTA requires REW Pro.", resp.status_code)
+        resp.raise_for_status()
+        return dict(resp.json()) if resp.content else payload
+
+    async def run_rta_command(self, command: str) -> dict[str, Any]:
+        """Issue an RTA command ('Start', 'Stop', 'Reset averaging', 'Save current', etc.)."""
+        resp = await self.client.post("/rta/command", json={"command": command})
+        if _is_pro_error(resp) or resp.status_code == 405:
+            raise RewProRequiredError(f"RTA command '{command}' requires REW Pro.", resp.status_code)
+        resp.raise_for_status()
+        return dict(resp.json()) if resp.content else {}
+
+    async def get_rta_captured_data(self) -> Optional[FrequencyResponseData]:
+        """Fetch latest RTA spectrum FR data, or None if REW reports no data yet."""
+        resp = await self.client.get("/rta/captured-data")
+        resp.raise_for_status()
+        data = resp.json()
+        if not isinstance(data, dict):
+            return None
+        mag_b64 = data.get("magnitude") if "magnitude" in data else data.get("magnitudes")
+        if not mag_b64:
+            return None
+        phase_b64 = data.get("phase") if "phase" in data else data.get("phases")
+        magnitudes = decode_base64_float32(mag_b64)
+        phases = decode_base64_float32(phase_b64)
+        start_freq = float(data.get("startFreq", data.get("startFreqHz", 20.0)))
+        ppo_raw = data.get("ppo")
+        ppo = int(ppo_raw) if ppo_raw is not None else None
+        freq_step_raw = data.get("freqStep", data.get("freqStepHz"))
+        freq_step = float(freq_step_raw) if freq_step_raw is not None else None
+
+        freqs = build_frequency_axis(
+            count=len(magnitudes),
+            start_freq_hz=start_freq,
+            ppo=ppo,
+            freq_step_hz=freq_step,
+        )
+        return FrequencyResponseData(
+            frequencies_hz=freqs,
+            magnitude_db=magnitudes,
+            phase_deg=phases,
+            start_freq_hz=start_freq,
+            ppo=ppo,
+            freq_step_hz=freq_step,
+            smoothing=str(data.get("smoothing") or "None"),
+            unit=str(data.get("unit") or "SPL"),
+        )

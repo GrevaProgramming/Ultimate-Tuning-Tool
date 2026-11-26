@@ -9,17 +9,20 @@ import os
 import time
 from typing import Callable, Optional, Protocol
 
+from backend.audio.generator import SignalType, TestSignalPlayer
 from backend.config import AppConfig, TriggerMode
 from backend.rew_bridge.client import RewApiClient, RewProRequiredError
-from backend.rew_bridge.models import MeasurementBundle, SweepRequest, SweepResult
+from backend.rew_bridge.models import MeasurementBundle, MeasurementSummary, SweepRequest, SweepResult
 
 _WM_CLOSE = 0x0010
 _VK_CONTROL = 0x11
+_VK_SHIFT = 0x10
 _VK_MENU = 0x12
 _VK_RETURN = 0x0D
 _VK_SPACE = 0x20
 _VK_M = 0x4D
 _VK_S = 0x53
+_VK_T = 0x54
 _KEYEVENTF_KEYUP = 0x0002
 _SW_RESTORE = 9
 
@@ -29,6 +32,9 @@ class SweepTriggerBackend(Protocol):
 
     def trigger_rew_measure(self) -> None:
         """Focus REW, start a sweep via UI/hotkey, and restore previous foreground window."""
+
+    def trigger_rew_rta(self, action: str = "toggle") -> None:
+        """Focus REW's RTA window, trigger start/stop/save hotkey, and restore caller window."""
 
     def dismiss_blocking_dialogs(self) -> int:
         """Dismiss any blocking REW modal dialogs (e.g. Mic cal error, Audio device changed)."""
@@ -213,6 +219,65 @@ class WindowsUiaSweepTrigger:
         finally:
             self._restore_foreground_hwnd(caller_hwnd)
 
+    def trigger_rew_rta(self, action: str = "toggle") -> None:
+        """Open REW RTA window (Ctrl+Shift+T) and send Alt+T / Space / Alt+S, then restore focus."""
+        if os.name != "nt":
+            raise RuntimeError("WindowsUiaSweepTrigger is only supported on Windows.")
+
+        caller_hwnd = self._get_foreground_hwnd()
+        try:
+            self.dismiss_blocking_dialogs()
+            windows = _enum_visible_windows()
+            rta_hwnd = next(
+                (
+                    hwnd
+                    for hwnd, _pid, title in windows
+                    if "rta" in title.lower() or "spectrum" in title.lower()
+                ),
+                None,
+            )
+            if rta_hwnd is None:
+                rew_hwnd = next(
+                    (
+                        hwnd
+                        for hwnd, _pid, title in windows
+                        if "rew v" in title.lower() or "room eq wizard" in title.lower()
+                    ),
+                    None,
+                )
+                if rew_hwnd is None:
+                    raise RuntimeError("Could not find an open Room EQ Wizard main window.")
+                _focus_hwnd(rew_hwnd)
+                time.sleep(0.2)
+                user32 = ctypes.windll.user32
+                user32.keybd_event(_VK_CONTROL, 0, 0, 0)
+                user32.keybd_event(_VK_SHIFT, 0, 0, 0)
+                user32.keybd_event(_VK_T, 0, 0, 0)
+                time.sleep(0.03)
+                user32.keybd_event(_VK_T, 0, _KEYEVENTF_KEYUP, 0)
+                user32.keybd_event(_VK_SHIFT, 0, _KEYEVENTF_KEYUP, 0)
+                user32.keybd_event(_VK_CONTROL, 0, _KEYEVENTF_KEYUP, 0)
+                time.sleep(self.post_open_delay_s)
+                rta_hwnd = next(
+                    (
+                        hwnd
+                        for hwnd, _pid, title in _enum_visible_windows()
+                        if "rta" in title.lower() or "spectrum" in title.lower()
+                    ),
+                    rew_hwnd,
+                )
+
+            _focus_hwnd(rta_hwnd)
+            time.sleep(0.15)
+            norm = action.strip().lower()
+            if norm == "save":
+                _press_combo(_VK_MENU, _VK_S)
+            else:
+                _press_combo(_VK_MENU, _VK_T)
+            time.sleep(0.25)
+        finally:
+            self._restore_foreground_hwnd(caller_hwnd)
+
 
 class SweepCoordinator:
     """Coordinates sweep triggering, measurement ID polling, and raw array retrieval."""
@@ -298,5 +363,112 @@ class SweepCoordinator:
             has_frequency_response=bundle.frequency_response is not None,
             has_impulse_response=bundle.impulse_response is not None,
             has_distortion=bundle.distortion is not None,
+        )
+        return result, bundle
+
+
+class MmmCoordinator:
+    """Coordinates Moving Mic Method (MMM) pink-noise playback + REW RTA capture."""
+
+    def __init__(
+        self,
+        client: RewApiClient,
+        config: AppConfig,
+        signal_player: Optional[TestSignalPlayer] = None,
+        uia_trigger: Optional[SweepTriggerBackend] = None,
+    ) -> None:
+        self.client = client
+        self.config = config
+        self.signal_player = signal_player
+        self.uia_trigger = uia_trigger or WindowsUiaSweepTrigger()
+
+    async def capture_mmm(
+        self,
+        label: str,
+        duration_s: float = 8.0,
+        averages: int = 50,
+        level_dbfs: float = -20.0,
+        signal_type: SignalType = SignalType.PINK_MONO,
+        output_device: Optional[int | str] = None,
+        play_pink_noise: bool = True,
+    ) -> tuple[SweepResult, MeasurementBundle]:
+        """Configure RTA, play pink noise, capture MMM averages, and pull raw RTA spectrum."""
+        start_time = time.monotonic()
+        await asyncio.to_thread(self.uia_trigger.dismiss_blocking_dialogs)
+
+        try:
+            await self.client.configure_rta_mmm(averages=averages)
+        except RewProRequiredError:
+            pass
+
+        if play_pink_noise and self.signal_player is not None:
+            try:
+                self.signal_player.start(
+                    signal_type=signal_type,
+                    level_dbfs=level_dbfs,
+                    output_device=output_device,
+                )
+            except RuntimeError:
+                # Allow RTA capture even if local audio output device is unavailable
+                pass
+
+        trigger_method = "pro_api"
+        try:
+            if self.config.trigger_mode == TriggerMode.FREE_HOTKEY:
+                trigger_method = "free_uia_hotkey"
+                await asyncio.to_thread(self.uia_trigger.trigger_rew_rta, "start")
+            else:
+                try:
+                    await self.client.run_rta_command("Reset averaging")
+                except RewProRequiredError:
+                    pass
+                try:
+                    await self.client.run_rta_command("Start")
+                except RewProRequiredError:
+                    if self.config.trigger_mode == TriggerMode.PRO_API:
+                        raise
+                    trigger_method = "free_uia_hotkey"
+                    await asyncio.to_thread(self.uia_trigger.trigger_rew_rta, "start")
+
+            # Wait up to duration_s or until RTA stops after reaching target averages
+            deadline = time.monotonic() + max(0.05, duration_s)
+            while time.monotonic() < deadline:
+                try:
+                    status = await self.client.get_rta_status()
+                    if status.get("running") is False and (time.monotonic() - start_time) >= min(1.0, duration_s * 0.5):
+                        break
+                except Exception:
+                    pass
+                await asyncio.sleep(min(0.25, max(0.02, duration_s / 4.0)))
+
+            # Stop RTA cleanly
+            if trigger_method == "pro_api":
+                try:
+                    await self.client.run_rta_command("Stop")
+                except RewProRequiredError:
+                    await asyncio.to_thread(self.uia_trigger.trigger_rew_rta, "stop")
+            else:
+                await asyncio.to_thread(self.uia_trigger.trigger_rew_rta, "stop")
+        finally:
+            if self.signal_player is not None:
+                self.signal_player.stop()
+
+        fr = await self.client.get_rta_captured_data()
+        if fr is None:
+            raise RuntimeError("REW RTA returned no captured spectrum data.")
+
+        elapsed = round(time.monotonic() - start_time, 3)
+        bundle = MeasurementBundle(
+            summary=MeasurementSummary(id=f"rta_{int(time.time())}", title=label),
+            frequency_response=fr,
+        )
+        result = SweepResult(
+            measurement_id=bundle.summary.id,
+            title=label,
+            trigger_method=trigger_method,
+            elapsed_seconds=elapsed,
+            has_frequency_response=True,
+            has_impulse_response=False,
+            has_distortion=False,
         )
         return result, bundle

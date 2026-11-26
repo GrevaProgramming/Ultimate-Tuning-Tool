@@ -78,6 +78,8 @@ export interface TuningSession {
   channels: ChannelConfig[];
   level_checks: LevelCheckResult[];
   ear_checks: EarCheckResult[];
+  selected_target_curve_id: string;
+  max_boost_db: number;
   notes: string;
 }
 
@@ -141,9 +143,86 @@ export interface DspInstructionCard {
 
 export interface TracePlotData {
   trace_id: string;
-  fr?: { frequencies_hz: number[]; magnitude_db: number[] };
+  fr?: { frequencies_hz: number[]; magnitude_db: number[]; phase_deg?: number[] };
   distortion?: { frequencies_hz: number[]; thd_percent: number[] };
   impulse?: { times_ms: number[]; samples: number[]; peak_time_ms: number };
+}
+
+export interface TargetCurveSpec {
+  id: string;
+  name: string;
+  rank: number;
+  sound_tag: string;
+  description: string;
+  preview_freqs_hz: number[];
+  preview_offsets_db: number[];
+}
+
+export interface NullMaskZone {
+  center_hz: number;
+  low_hz: number;
+  high_hz: number;
+  depth_db: number;
+  reason: string;
+}
+
+export interface ReflectionSpikeMarker {
+  freq_hz: number;
+  prominence_db: number;
+  q: number;
+  cut_db: number;
+  reason: string;
+}
+
+export interface PeqBand {
+  freq_hz: number;
+  gain_db: number;
+  q: number;
+  role: string;
+  notes: string;
+}
+
+export interface SolveEqResponse {
+  channel_id: string;
+  target_curve_id: string;
+  max_boost_db: number;
+  frequencies_hz: number[];
+  raw_db: number[];
+  smoothed_db: number[];
+  target_db: number[];
+  predicted_db: number[];
+  null_masks: NullMaskZone[];
+  reflection_spikes: ReflectionSpikeMarker[];
+  bands: PeqBand[];
+  dsp_card: DspInstructionCard;
+  session: TuningSession;
+}
+
+export interface SolvePhaseResponse {
+  intra_pair: Array<{
+    pair_key: string;
+    left_channel_id: string;
+    right_channel_id: string;
+    mean_phase_error_before_deg: number;
+    mean_phase_error_after_deg: number;
+    invert_right_polarity: boolean;
+    recommended_delay_tweak_ms: number;
+    target_channel_id: string;
+    guidance: string;
+  }>;
+  inter_pair: Array<{
+    lower_label: string;
+    upper_label: string;
+    crossover_hz: number;
+    phase_diff_before_deg: number;
+    phase_diff_after_deg: number;
+    invert_lower_polarity: boolean;
+    recommended_delay_tweak_ms: number;
+    target_channel_ids: string[];
+    guidance: string;
+  }>;
+  dsp_card: DspInstructionCard;
+  session: TuningSession;
 }
 
 async function apiFetch<T>(url: string, init?: RequestInit): Promise<T> {
@@ -326,4 +405,48 @@ export const api = {
   listTraces: (sessionId: string) => apiFetch<TraceRecord[]>(`/api/sessions/${sessionId}/traces`),
   getTracePlot: (sessionId: string, traceId: string) =>
     apiFetch<TracePlotData>(`/api/sessions/${sessionId}/traces/${traceId}/plot`),
+
+  getTargets: () => apiFetch<TargetCurveSpec[]>("/api/targets"),
+  updateTargetCurve: (sessionId: string, target_curve_id: string, max_boost_db: number) =>
+    apiFetch<TuningSession>(`/api/sessions/${sessionId}/target-curve`, {
+      method: "PATCH",
+      body: JSON.stringify({ target_curve_id, max_boost_db }),
+    }),
+  measureMmm: (
+    sessionId: string,
+    payload: { channel_id: string; duration_s: number; averages: number; use_mock: boolean }
+  ) =>
+    apiFetch<{ trace: TraceRecord; measurement_title: string; trigger_method: string }>(
+      `/api/sessions/${sessionId}/measure/mmm`,
+      { method: "POST", body: JSON.stringify(payload) }
+    ),
+  solveEq: (
+    sessionId: string,
+    payload: { channel_id: string; target_curve_id?: string; max_boost_db?: number }
+  ) =>
+    apiFetch<SolveEqResponse>(`/api/sessions/${sessionId}/solve/eq`, {
+      method: "POST",
+      body: JSON.stringify(payload),
+    }),
+  solveUpperCrossovers: (sessionId: string) =>
+    apiFetch<{ dsp_card: DspInstructionCard; session: TuningSession }>(
+      `/api/sessions/${sessionId}/solve/upper-crossovers`,
+      { method: "POST" }
+    ),
+  measurePhase: (
+    sessionId: string,
+    payload: {
+      channel_id: string;
+      start_freq_hz: number;
+      end_freq_hz: number;
+      level_dbfs: number;
+      use_mock: boolean;
+    }
+  ) =>
+    apiFetch<{ trace: TraceRecord }>(`/api/sessions/${sessionId}/measure/phase`, {
+      method: "POST",
+      body: JSON.stringify({ ...payload, crossovers_active: true }),
+    }),
+  solvePhase: (sessionId: string) =>
+    apiFetch<SolvePhaseResponse>(`/api/sessions/${sessionId}/solve/phase`, { method: "POST" }),
 };
