@@ -8,6 +8,7 @@ from typing import Any
 from xml.sax.saxutils import escape as xml_escape
 import zipfile
 
+from backend.acoustic.eq_engine import compute_system_headroom_plan
 from backend.session.models import ChannelConfig, TuningSession
 
 
@@ -54,7 +55,7 @@ def format_rew_generic_peq_txt(
         "",
         "Room EQ V5.40",
         "Dated: Ultimate Tuning Tool (UTT) Export",
-        f"Notes: {session_name + ' - ' if session_name else ''}{channel.label} ({channel.id})",
+        f"Notes: {session_name + ' - ' if session_name else ''}{channel.label} ({channel.id}) | Channel Gain: {channel.dsp_state.gain_db:+.1f} dB",
         "",
         "Equaliser: Generic",
     ]
@@ -169,6 +170,15 @@ def format_helix_afpx_xml(
 
 def format_full_car_tuning_sheet(session: TuningSession) -> str:
     """Build a human-readable, copyable/printable Full-Car DSP Tuning Sheet."""
+    hr = compute_system_headroom_plan(session.channels, session.peq_bands_by_channel)
+    hr_line = (
+        f"ZERO-CLIP SAFE (Max Peak: {hr.max_net_peak_db:+.1f} dBFS)"
+        if hr.safe
+        else (
+            f"CLIPPING RISK ({hr.max_net_peak_db:+.1f} dBFS @ {hr.limiting_freq_hz:.0f} Hz on "
+            f"{hr.limiting_channel_label}) — Apply {hr.recommended_uniform_trim_db:+.1f} dB uniform trim across all channels"
+        )
+    )
     lines = [
         "=" * 72,
         "ULTIMATE TUNING TOOL (UTT) — FULL-CAR DSP TUNING SHEET",
@@ -176,6 +186,7 @@ def format_full_car_tuning_sheet(session: TuningSession) -> str:
         f"Topology: {session.topology_preset} | DSP Mode: {session.dsp_mode.value}",
         f"Target  : {session.selected_target_curve_id} (Max Boost: +{session.max_boost_db:.1f} dB)",
         f"Timing Ref: {session.timing_ref_channel_id or 'Loopback / Unspecified'}",
+        f"DIGITAL HEADROOM (0 dBFS CHECK): {hr_line}",
         "=" * 72,
         "",
     ]

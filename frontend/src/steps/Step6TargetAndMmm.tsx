@@ -10,6 +10,7 @@ import {
   TuningSession,
 } from "../api/client";
 import { AcousticChart, TargetCurveSparkline } from "../components/AcousticChart";
+import { DetailFlap, InfoTip, StepHeader } from "../components/Disclosure";
 import { ManualDspCard } from "../components/ManualDspCard";
 import { MicDisciplineBanner } from "../components/MicDisciplineBanner";
 
@@ -29,6 +30,7 @@ export function Step6TargetAndMmm({ session, useMock, onSessionUpdate, onNext }:
   const [snrResult, setSnrResult] = useState<SnrCheckResult | null>(null);
   const [lpfCard, setLpfCard] = useState<DspInstructionCard | null>(null);
   const [lpfPlots, setLpfPlots] = useState<Array<{ channel_id: string; plot: CrossoverPlotData }>>([]);
+  const [lpfWarnings, setLpfWarnings] = useState<string[]>([]);
   const [err, setErr] = useState<string | null>(null);
   const fileInputRef = useRef<HTMLInputElement | null>(null);
 
@@ -100,6 +102,7 @@ export function Step6TargetAndMmm({ session, useMock, onSessionUpdate, onNext }:
     try {
       const res = await api.solveUpperCrossovers(session.session_id);
       setLpfCard(res.dsp_card);
+      setLpfWarnings(res.warnings || []);
       setLpfPlots(
         (res.analyses || [])
           .filter((a): a is typeof a & { plot: CrossoverPlotData } => Boolean(a.plot))
@@ -112,171 +115,142 @@ export function Step6TargetAndMmm({ session, useMock, onSessionUpdate, onNext }:
   };
 
   return (
-    <div style={{ display: "flex", flexDirection: "column", gap: "1rem" }}>
+    <div style={{ display: "flex", flexDirection: "column", gap: "0.85rem" }}>
       <MicDisciplineBanner
         technique="Moving Mic Method (MMM)"
         muteOthers
         volumeLockReminder
-        volumeHint="Moderate-to-Loud Comfortable Volume (~30 RTA Averages)"
-        instruction="Move the microphone continuously in a slow 8-inch figure-8 / oval pattern around your head and ears while band-limited pink noise plays (~30 averages). Keep Lower Crossovers active and Upper Crossovers OFF until you solve them below."
+        volumeHint="Lower Xovers ON · Upper Xovers OFF (~30 avg)"
+        instruction="Move the microphone continuously in a slow 8-inch figure-8 / oval pattern around your head and ears (~30 RTA averages). Keep Lower Crossovers active and Upper Crossovers OFF until solved below."
       />
 
-      <div className="card">
-        <div className="row" style={{ justifyContent: "space-between" }}>
-          <div>
-            <h2>Step 6A: Select Car Audio Target House Curve</h2>
-            <p className="muted">Community-tested SQ target curves. Compare shapes or import your own REW .txt file:</p>
-          </div>
-          <div>
-            <input
-              ref={fileInputRef}
-              type="file"
-              accept=".txt,.cal,text/plain"
-              style={{ display: "none" }}
-              onChange={handleImportCustomCurve}
-            />
-            <button className="btn" onClick={() => fileInputRef.current?.click()}>
-              Import Custom REW Curve (.txt)
-            </button>
-          </div>
-        </div>
+      <div className="card" style={{ display: "flex", flexDirection: "column", gap: "0.85rem" }}>
+        <StepHeader
+          step={6}
+          title="Target Curve & Upper Crossovers"
+          action="Choose your house curve, capture post-TA MMM per channel, then solve upper crossovers."
+          right={
+            <div>
+              <input
+                ref={fileInputRef}
+                type="file"
+                accept=".txt,.cal,text/plain"
+                style={{ display: "none" }}
+                onChange={handleImportCustomCurve}
+              />
+              <button className="btn sm" onClick={() => fileInputRef.current?.click()}>
+                Import .txt Curve
+              </button>
+            </div>
+          }
+        />
 
-        <div style={{ marginTop: "0.75rem" }}>
-          <AcousticChart plot={null} mode="target_compare" targetCurves={curves} selectedCurveId={selectedCurve} />
-        </div>
+        <AcousticChart plot={null} mode="target_compare" targetCurves={curves} selectedCurveId={selectedCurve} />
 
-        <div style={{ display: "flex", flexDirection: "column", gap: "0.55rem", marginTop: "0.75rem" }}>
+        <div style={{ display: "flex", flexDirection: "column", gap: "0.35rem" }}>
           {curves.map((c) => {
             const active = selectedCurve === c.id;
             return (
               <label
                 key={c.id}
+                className="ch-row"
                 style={{
-                  display: "flex",
-                  alignItems: "center",
-                  justifyContent: "space-between",
-                  gap: "0.75rem",
-                  padding: "0.65rem 0.85rem",
-                  borderRadius: "8px",
-                  border: `1px solid ${active ? "var(--accent)" : "var(--border)"}`,
-                  background: active ? "rgba(56, 189, 248, 0.1)" : "var(--bg-elevated)",
                   cursor: "pointer",
+                  borderColor: active ? "var(--border-strong)" : undefined,
+                  background: active ? "#181b21" : undefined,
                 }}
               >
-                <div style={{ display: "flex", alignItems: "flex-start", gap: "0.65rem" }}>
-                  <input
-                    type="radio"
-                    name="target-curve"
-                    checked={active}
-                    onChange={() => handleSelectCurve(c.id)}
-                    style={{ marginTop: "0.25rem" }}
-                  />
-                  <div>
-                    <div>
-                      <strong>
-                        #{c.rank} {c.name}
-                      </strong>{" "}
-                      <span className="badge ok">{c.sound_tag}</span>
-                    </div>
-                    <div className="muted" style={{ fontSize: "0.84rem", marginTop: "0.2rem" }}>
+                <div style={{ flex: "1 1 280px" }}>
+                  <div className="row" style={{ gap: "0.5rem" }}>
+                    <input
+                      type="radio"
+                      name="target-curve"
+                      checked={active}
+                      onChange={() => handleSelectCurve(c.id)}
+                    />
+                    <strong style={{ color: active ? "var(--text-heading)" : "var(--text)" }}>
+                      #{c.rank} {c.name}
+                    </strong>
+                    <span className={`badge ${active ? "ok" : "muted"}`}>{c.sound_tag}</span>
+                    {!active && <InfoTip label={`About ${c.name}`} text={c.description} />}
+                  </div>
+                  {active && (
+                    <div className="muted" style={{ fontSize: "0.81rem", marginTop: "0.25rem", marginLeft: "1.45rem" }}>
                       {c.description}
                     </div>
-                  </div>
+                  )}
                 </div>
                 <TargetCurveSparkline curve={c} active={active} />
               </label>
             );
           })}
         </div>
-      </div>
 
-      <div className="card">
+        <hr className="divider" />
+
         <div className="row" style={{ justifyContent: "space-between" }}>
-          <div>
-            <h2>Step 6B: Moving Mic Method (MMM) Capture &amp; Upper Crossovers</h2>
-            <p className="muted">
-              Capture MMM spatial averages per channel, then solve 24 dB/oct Linkwitz-Riley Low-Pass Filters.
-            </p>
-          </div>
-          <div className="row">
-            <button className="btn primary" onClick={handleSolveUpperXovers}>
-              Solve Upper Crossovers (LPF)
-            </button>
-            <button className="btn" onClick={onNext}>
-              Continue to Step 7 (EQ)
-            </button>
-          </div>
+          <h3 style={{ margin: 0 }}>Post-TA MMM Captures &amp; Low-Pass Solver</h3>
+          <button className="btn primary" onClick={handleSolveUpperXovers}>
+            Solve Upper Crossovers (LPF)
+          </button>
         </div>
 
-        {err && (
-          <div className="banner danger" style={{ marginTop: "0.75rem" }}>
-            {err}
+        {err && <div className="banner danger">{err}</div>}
+        {snrResult?.warning && <div className="banner warn">{snrResult.warning}</div>}
+        {lpfWarnings.map((w, i) => (
+          <div key={`lpf-w-${i}`} className="banner warn">
+            {w}
           </div>
-        )}
-        {snrResult?.warning && (
-          <div className="banner warn" style={{ marginTop: "0.75rem" }}>
-            {snrResult.warning}
-          </div>
-        )}
-        {snrResult && snrResult.baseline_available && snrResult.passed && (
-          <div className="banner ok" style={{ marginTop: "0.75rem", fontSize: "0.85rem" }}>
-            SNR Check Passed: +{snrResult.snr_margin_db?.toFixed(1)} dB above cabin noise floor
-          </div>
-        )}
+        ))}
 
-        <div style={{ display: "flex", flexDirection: "column", gap: "0.55rem", marginTop: "0.85rem" }}>
+        <div style={{ display: "flex", flexDirection: "column", gap: "0.45rem" }}>
           {session.channels.map((ch) => {
             const tr = traces.filter((t) => t.channel_id === ch.id).pop();
             return (
-              <div
-                key={ch.id}
-                className="row"
-                style={{
-                  justifyContent: "space-between",
-                  padding: "0.6rem 0.85rem",
-                  background: "var(--bg-elevated)",
-                  borderRadius: "8px",
-                  border: "1px solid var(--border)",
-                }}
-              >
-                <div>
-                  <strong>{ch.label}</strong>{" "}
+              <div key={ch.id} className="ch-row">
+                <div className="row" style={{ gap: "0.45rem" }}>
+                  <strong>{ch.label}</strong>
                   <span className="badge muted">
-                    HPF: {ch.dsp_state.hpf_hz ? `${ch.dsp_state.hpf_hz} Hz` : "None"} | LPF:{" "}
-                    {ch.dsp_state.lpf_hz ? `${ch.dsp_state.lpf_hz} Hz` : "OFF"}
+                    HPF {ch.dsp_state.hpf_hz ?? "—"} · LPF {ch.dsp_state.lpf_hz ?? "OFF"}
                   </span>
-                  {tr && (
-                    <span className="badge ok" style={{ marginLeft: "0.4rem" }}>
-                      {tr.label}
-                    </span>
-                  )}
+                  {tr && <span className="badge ok">Captured</span>}
                 </div>
                 <button
-                  className="btn primary"
+                  className={`btn ${tr ? "" : "primary"}`}
                   disabled={measuringId !== null}
                   onClick={() => handleMmmCapture(ch.id)}
                 >
-                  {measuringId === ch.id ? "Capturing MMM..." : "Capture MMM"}
+                  {measuringId === ch.id ? "Capturing..." : tr ? "Re-capture MMM" : "Capture MMM"}
                 </button>
               </div>
             );
           })}
         </div>
 
-        <div style={{ marginTop: "0.85rem" }}>
-          <AcousticChart plot={selectedPlot} mode="fr" />
-        </div>
+        {selectedPlot && <AcousticChart plot={selectedPlot} mode="fr" />}
 
-        {lpfPlots.map((lp) => (
-          <div key={lp.channel_id} style={{ marginTop: "0.75rem" }}>
-            <div className="muted" style={{ fontSize: "0.84rem", marginBottom: "0.25rem" }}>
-              Upper Crossover (LPF) Curve — <strong>{lp.channel_id}</strong>
+        {lpfPlots.length > 0 && (
+          <DetailFlap summary="Upper Crossover (LPF) Curves" badge={`${lpfPlots.length} filters`} defaultOpen>
+            <div style={{ display: "flex", flexDirection: "column", gap: "0.65rem" }}>
+              {lpfPlots.map((lp) => (
+                <div key={lp.channel_id}>
+                  <div className="muted mono" style={{ fontSize: "0.78rem", marginBottom: "0.25rem" }}>
+                    {lp.channel_id}
+                  </div>
+                  <AcousticChart plot={null} mode="crossover" crossoverPlot={lp.plot} />
+                </div>
+              ))}
             </div>
-            <AcousticChart plot={null} mode="crossover" crossoverPlot={lp.plot} />
-          </div>
-        ))}
+          </DetailFlap>
+        )}
 
         {lpfCard && <ManualDspCard card={lpfCard} />}
+
+        <div className="step-footer">
+          <button className="btn primary" onClick={onNext}>
+            Continue to Step 7 →
+          </button>
+        </div>
       </div>
     </div>
   );

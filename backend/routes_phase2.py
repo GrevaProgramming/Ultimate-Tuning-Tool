@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 from dataclasses import asdict
+import math
 from pathlib import Path
 from typing import Any, Optional
 import uuid
@@ -201,6 +202,7 @@ class SolveLowerCrossoversResponse(BaseModel):
     analyses: list[PairCrossoverAnalysis]
     dsp_card: DspInstructionCard
     session: TuningSession
+    warnings: list[str] = Field(default_factory=list)
 
 
 class RulerTaRequest(BaseModel):
@@ -212,6 +214,7 @@ class RulerTaResponse(BaseModel):
     delays_ms: dict[str, float]
     dsp_card: DspInstructionCard
     session: TuningSession
+    warnings: list[str] = Field(default_factory=list)
 
 
 class SignalStartRequest(BaseModel):
@@ -238,6 +241,7 @@ class SolveImpulseTaResponse(BaseModel):
     delays_ms: dict[str, float]
     dsp_card: DspInstructionCard
     session: TuningSession
+    warnings: list[str] = Field(default_factory=list)
 
 
 class EarCheckRequest(BaseModel):
@@ -721,6 +725,41 @@ async def override_channel_dsp(
     ch = _require_channel(session, channel_id)
 
     st = ch.dsp_state
+    for val_name, val in (
+        ("hpf_hz", payload.hpf_hz),
+        ("lpf_hz", payload.lpf_hz),
+        ("delay_ms", payload.delay_ms),
+        ("gain_db", payload.gain_db),
+    ):
+        if val is not None and not math.isfinite(float(val)):
+            raise HTTPException(status_code=422, detail=f"Invalid non-finite value for {val_name}.")
+
+    next_hpf = float(payload.hpf_hz) if payload.hpf_hz is not None else st.hpf_hz
+    next_lpf = (
+        None
+        if payload.clear_lpf
+        else (float(payload.lpf_hz) if payload.lpf_hz is not None else st.lpf_hz)
+    )
+    if next_hpf is not None:
+        if next_hpf <= 0.0 or next_hpf > 20000.0:
+            raise HTTPException(status_code=422, detail="HPF frequency must be between 1 and 20,000 Hz.")
+        if next_hpf < ch.min_safe_hz:
+            raise HTTPException(
+                status_code=422,
+                detail=f"Driver safety lock: '{ch.label}' HPF ({next_hpf:.0f} Hz) cannot be set below {ch.min_safe_hz:.0f} Hz.",
+            )
+    if next_lpf is not None and (next_lpf <= 0.0 or next_lpf > 22000.0):
+        raise HTTPException(status_code=422, detail="LPF frequency must be between 1 and 22,000 Hz.")
+    if next_hpf is not None and next_lpf is not None and next_lpf <= next_hpf:
+        raise HTTPException(
+            status_code=422,
+            detail=f"Invalid crossover on '{ch.label}': LPF ({next_lpf:.0f} Hz) must be higher than HPF ({next_hpf:.0f} Hz).",
+        )
+    if payload.delay_ms is not None and (float(payload.delay_ms) < 0.0 or float(payload.delay_ms) > 50.0):
+        raise HTTPException(status_code=422, detail="Delay must be between 0.00 and 50.00 ms.")
+    if payload.gain_db is not None and (float(payload.gain_db) < -24.0 or float(payload.gain_db) > 12.0):
+        raise HTTPException(status_code=422, detail="Channel gain must be between -24.0 and +12.0 dB.")
+
     xover_changed = False
     ta_changed = False
 
@@ -769,16 +808,25 @@ async def update_topology(
 ) -> TuningSession:
     store = _get_store(request)
     session = _require_session(store, session_id)
+    prev_preset = session.topology_preset
     session.topology_preset = payload.topology_preset
     session.dsp_mode = payload.dsp_mode
     session.input_device = payload.input_device
     session.output_device = payload.output_device
     if payload.channels is not None:
         session.channels = payload.channels
-    else:
+    elif payload.topology_preset != prev_preset or len(session.channels) == 0:
         session.channels = build_topology_channels(
             payload.topology_preset,
             limits=request.app.state.config.safety_limits,
+        )
+        session.last_ta_solve_sig = {}
+        session.last_phase_solve_sig = None
+        ch_ids = {c.id for c in session.channels}
+        if session.timing_ref_channel_id and session.timing_ref_channel_id != "loopback" and session.timing_ref_channel_id not in ch_ids:
+            session.timing_ref_channel_id = None
+        record_change_and_flag_downstream(
+            session, "lower_crossovers", detail=f"Topology changed to {payload.topology_preset}"
         )
     if 1 not in session.completed_steps:
         session.completed_steps.append(1)
@@ -995,8 +1043,12 @@ async def solve_lower_crossovers(
 
     analyses: list[PairCrossoverAnalysis] = []
     notes_by_id: dict[str, str] = {}
+    warnings: list[str] = []
+    unmeasured_pairs: list[str] = []
 
     for pair_key, pair_channels in pairs.items():
+        if not any(c.id in nf_by_ch for c in pair_channels):
+            unmeasured_pairs.append(pair_key)
         # Prefer channel with an NF trace, else Left/driver side, else first in pair
         rep = next((c for c in pair_channels if c.id in nf_by_ch), None)
         if rep is None:
@@ -1071,6 +1123,11 @@ async def solve_lower_crossovers(
             )
         )
 
+    if unmeasured_pairs:
+        warnings.append(
+            f"No near-field sweep captured for: {', '.join(unmeasured_pairs)} — conservative safety defaults were used."
+        )
+
     if 3 not in session.completed_steps:
         session.completed_steps.append(3)
     session.current_step = max(session.current_step, 4)
@@ -1079,7 +1136,7 @@ async def solve_lower_crossovers(
 
     adapter = ManualDspAdapter()
     card = adapter.format_lower_crossovers(session.channels, notes_by_id)
-    return SolveLowerCrossoversResponse(analyses=analyses, dsp_card=card, session=session)
+    return SolveLowerCrossoversResponse(analyses=analyses, dsp_card=card, session=session, warnings=warnings)
 
 
 # ---- Step 4: Ruler Baseline TA & Level Matching ----
@@ -1092,15 +1149,41 @@ async def solve_ruler_ta(
 ) -> RulerTaResponse:
     store = _get_store(request)
     session = _require_session(store, session_id)
+    ch_ids = {ch.id for ch in session.channels}
+    provided = {cid: d for cid, d in payload.distances_cm.items() if cid in ch_ids}
+    if not provided:
+        raise HTTPException(status_code=422, detail="Enter distances for at least one channel before calculating delays.")
+    for cid, dist_cm in provided.items():
+        if not math.isfinite(float(dist_cm)) or float(dist_cm) <= 0.0 or float(dist_cm) > 600.0:
+            raise HTTPException(
+                status_code=422,
+                detail=f"Distance for '{cid}' must be between 1 and 600 cm.",
+            )
+
     delays = compute_ruler_delays(
-        distances_cm=payload.distances_cm,
+        distances_cm=provided,
         channels=session.channels,
         speed_of_sound_mps=payload.speed_of_sound_mps,
     )
+    warnings: list[str] = []
+    vals = [float(v) for v in provided.values()]
+    if any(v < 25.0 for v in vals):
+        warnings.append(
+            "One or more distances are under 25 cm — double-check you didn't enter inches while cm was selected."
+        )
+    if len(vals) >= 2 and (max(vals) - min(vals)) <= 1.0:
+        warnings.append(
+            "All speaker distances are nearly identical (0.00 ms delay) — verify tape measurements from the headrest."
+        )
+    if delays and max(delays.values()) > 12.0:
+        warnings.append(
+            "Calculated baseline delay exceeds 12 ms (~4 m path difference) — double-check your distance units."
+        )
+
     notes: dict[str, str] = {}
     for ch in session.channels:
-        if ch.id in payload.distances_cm:
-            ch.distance_cm = float(payload.distances_cm[ch.id])
+        if ch.id in provided:
+            ch.distance_cm = float(provided[ch.id])
         if ch.id in delays:
             ch.dsp_state.delay_ms = delays[ch.id]
             notes[ch.id] = f"Measured distance {ch.distance_cm:.1f} cm"
@@ -1112,7 +1195,7 @@ async def solve_ruler_ta(
         channels=[c for c in session.channels if c.id in delays],
         notes_by_id=notes,
     )
-    return RulerTaResponse(delays_ms=delays, dsp_card=card, session=session)
+    return RulerTaResponse(delays_ms=delays, dsp_card=card, session=session, warnings=warnings)
 
 
 @router.post("/audio/signal/start")
@@ -1206,12 +1289,16 @@ async def solve_impulse_ta(
     peaks: dict[str, float] = {
         cid: val for cid, val in (payload.measured_peaks_ms or {}).items() if cid not in excluded_ids
     }
+    trace_sig_parts: list[str] = []
     if not peaks:
         stage = TraceStage.LP_TA_PASS2 if payload.pass_number >= 2 else TraceStage.LP_TA_PASS1
         traces = store.list_traces(session_id, stage=stage)
+        latest_tr_by_ch: dict[str, TraceRecord] = {}
         for tr in traces:
             if tr.channel_id not in excluded_ids and tr.peak_time_ms is not None:
                 peaks[tr.channel_id] = tr.peak_time_ms
+                latest_tr_by_ch[tr.channel_id] = tr
+        trace_sig_parts = [f"{cid}:{tr.trace_id}" for cid, tr in sorted(latest_tr_by_ch.items())]
 
     if not peaks:
         raise HTTPException(
@@ -1221,25 +1308,53 @@ async def solve_impulse_ta(
             ),
         )
 
-    updated_delays, notes = compute_impulse_ta_pass(
-        channels=session.channels,
-        measured_peaks_ms=peaks,
-        pass_number=payload.pass_number,
+    solve_sig = (
+        f"p{payload.pass_number}|mb={payload.include_midbass}|"
+        + ",".join(f"{k}:{round(v, 3)}" for k, v in sorted(peaks.items()))
+        + ("|" + ",".join(trace_sig_parts) if trace_sig_parts else "")
     )
-    # Preserve ruler baseline delays for excluded bands (Subwoofer + skipped Midbass)
-    updated_delays = {cid: d for cid, d in updated_delays.items() if cid not in excluded_ids}
-    for ch in session.channels:
-        if ch.id in updated_delays:
-            ch.dsp_state.delay_ms = updated_delays[ch.id]
-        elif ch.driver_type == DriverType.SUBWOOFER:
-            notes[ch.id] = "Subwoofer kept on Step 4 ruler baseline delay; fine-tuned via Step 8 crossover summation."
-        elif not payload.include_midbass and ch.driver_type == DriverType.MIDBASS:
-            notes[ch.id] = "Midbass kept on Step 4 ruler baseline delay (user skipped blurred cabin impulse)."
+    warnings: list[str] = []
+    already_applied = session.last_ta_solve_sig.get(str(payload.pass_number)) == solve_sig
 
-    if payload.pass_number >= 2 and 5 not in session.completed_steps:
-        session.completed_steps.append(5)
-    record_change_and_flag_downstream(session, "impulse_ta", detail=f"Pass {payload.pass_number}")
-    store.save_session(session)
+    if already_applied:
+        updated_delays = {
+            ch.id: ch.dsp_state.delay_ms
+            for ch in session.channels
+            if ch.id in peaks and ch.id not in excluded_ids
+        }
+        notes = {
+            cid: f"Pass {payload.pass_number} already applied -> {val:.2f} ms (update DSP and re-sweep before solving again)."
+            for cid, val in updated_delays.items()
+        }
+        warnings.append(
+            f"Pass {payload.pass_number} delays were already applied for these exact sweeps — update your DSP and re-sweep before solving again."
+        )
+    else:
+        updated_delays, notes = compute_impulse_ta_pass(
+            channels=session.channels,
+            measured_peaks_ms=peaks,
+            pass_number=payload.pass_number,
+        )
+        # Preserve ruler baseline delays for excluded bands (Subwoofer + skipped Midbass)
+        updated_delays = {cid: d for cid, d in updated_delays.items() if cid not in excluded_ids}
+        for ch in session.channels:
+            if ch.id in updated_delays:
+                ch.dsp_state.delay_ms = updated_delays[ch.id]
+            elif ch.driver_type == DriverType.SUBWOOFER:
+                notes[ch.id] = "Subwoofer kept on Step 4 ruler baseline delay; fine-tuned via Step 8 crossover summation."
+            elif not payload.include_midbass and ch.driver_type == DriverType.MIDBASS:
+                notes[ch.id] = "Midbass kept on Step 4 ruler baseline delay (user skipped blurred cabin impulse)."
+
+        session.last_ta_solve_sig[str(payload.pass_number)] = solve_sig
+        if payload.pass_number >= 2 and 5 not in session.completed_steps:
+            session.completed_steps.append(5)
+        record_change_and_flag_downstream(session, "impulse_ta", detail=f"Pass {payload.pass_number}")
+        store.save_session(session)
+
+    if any(d > 25.0 for d in updated_delays.values()):
+        warnings.append(
+            "Delay exceeds 25 ms — verify your Acoustic Timing Reference speaker stayed unmuted during sweeps."
+        )
 
     card = ManualDspAdapter().format_delays(
         title=f"Manual DSP: Impulse Time Alignment (Pass {payload.pass_number})",
@@ -1260,6 +1375,7 @@ async def solve_impulse_ta(
         delays_ms=updated_delays,
         dsp_card=card,
         session=session,
+        warnings=warnings,
     )
 
 

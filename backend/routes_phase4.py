@@ -3,6 +3,8 @@
 from __future__ import annotations
 
 import base64
+from dataclasses import asdict
+from datetime import datetime, timezone
 from typing import Optional
 import uuid
 
@@ -12,7 +14,7 @@ import httpx
 import numpy as np
 from pydantic import BaseModel, Field
 
-from backend.acoustic.eq_engine import fractional_octave_smooth
+from backend.acoustic.eq_engine import compute_system_headroom_plan, fractional_octave_smooth
 from backend.acoustic.phase import ApfRecommendation, optimize_lr_apf
 from backend.acoustic.snr import SnrCheckResult
 from backend.acoustic.targets import evaluate_target_curve
@@ -38,6 +40,7 @@ from backend.routes_phase2 import (
     _require_channel,
     _require_session,
 )
+from backend.routes_phase3 import ChannelHeadroomDto, SystemHeadroomDto
 from backend.session.models import ChannelConfig, DriverType, SpeakerSide, TraceRecord, TraceStage, TuningSession
 
 router = APIRouter(prefix="/api", tags=["phase4"])
@@ -82,6 +85,7 @@ class CompareTracesResponse(BaseModel):
     before_peak_ms: Optional[float] = None
     after_peak_ms: Optional[float] = None
     peak_shift_ms: Optional[float] = None
+    warnings: list[str] = Field(default_factory=list)
 
 
 class SolveApfRequest(BaseModel):
@@ -219,6 +223,10 @@ async def compare_traces(
     if before_tr.peak_time_ms is not None and after_tr.peak_time_ms is not None:
         peak_shift = round(after_tr.peak_time_ms - before_tr.peak_time_ms, 3)
 
+    warnings: list[str] = []
+    if before_tr.trace_id == after_tr.trace_id:
+        warnings.append("Before and After are the same trace — select two different passes to inspect a real delta.")
+
     return CompareTracesResponse(
         before_label=before_tr.label,
         after_label=after_tr.label,
@@ -236,6 +244,7 @@ async def compare_traces(
         before_peak_ms=round(before_tr.peak_time_ms, 3) if before_tr.peak_time_ms is not None else None,
         after_peak_ms=round(after_tr.peak_time_ms, 3) if after_tr.peak_time_ms is not None else None,
         peak_shift_ms=peak_shift,
+        warnings=warnings,
     )
 
 
@@ -659,5 +668,87 @@ async def verify_full_system_mmm(
         crossover_warnings=xover_warnings,
         lr_balance_warnings=lr_warnings,
         snr_check=snr_check,
+        session=session,
+    )
+
+
+class ApplyHeadroomTrimResponse(BaseModel):
+    applied_trim_db: float
+    headroom: SystemHeadroomDto
+    dsp_card: DspInstructionCard
+    session: TuningSession
+
+
+def _to_headroom_dto(session: TuningSession) -> SystemHeadroomDto:
+    plan = compute_system_headroom_plan(session.channels, session.peq_bands_by_channel)
+    return SystemHeadroomDto(
+        safe=plan.safe,
+        max_net_peak_db=plan.max_net_peak_db,
+        limiting_channel_id=plan.limiting_channel_id,
+        limiting_channel_label=plan.limiting_channel_label,
+        limiting_freq_hz=plan.limiting_freq_hz,
+        recommended_uniform_trim_db=plan.recommended_uniform_trim_db,
+        channels=[ChannelHeadroomDto(**asdict(a)) for a in plan.channels],
+    )
+
+
+@router.get("/sessions/{session_id}/headroom", response_model=SystemHeadroomDto)
+async def get_system_headroom(request: Request, session_id: str) -> SystemHeadroomDto:
+    store = _get_store(request)
+    session = _require_session(store, session_id)
+    return _to_headroom_dto(session)
+
+
+@router.post("/sessions/{session_id}/headroom/apply-trim", response_model=ApplyHeadroomTrimResponse)
+async def apply_system_headroom_trim(request: Request, session_id: str) -> ApplyHeadroomTrimResponse:
+    """Uniformly reduce all channel gains so max PEQ+gain digital peak stays <= 0.0 dBFS."""
+    store = _get_store(request)
+    session = _require_session(store, session_id)
+    plan = compute_system_headroom_plan(session.channels, session.peq_bands_by_channel)
+    trim = plan.recommended_uniform_trim_db
+
+    if trim < 0.0:
+        for ch in session.channels:
+            ch.dsp_state.gain_db = max(-24.0, round(ch.dsp_state.gain_db + trim, 2))
+        session.change_log.append(
+            {
+                "timestamp": datetime.now(timezone.utc).isoformat(),
+                "change_key": "headroom_trim",
+                "summary": f"Applied {trim:+.1f} dB uniform gain trim across all channels for 0 dBFS safety.",
+            }
+        )
+        store.save_session(session)
+
+    post_dto = _to_headroom_dto(session)
+    rows = [
+        DspInstructionRow(
+            id=f"trim_{ch.id}",
+            channel_id=ch.id,
+            channel_label=ch.label,
+            setting="Output Gain Trim",
+            value=f"{ch.dsp_state.gain_db:+.1f} dB",
+            notes="Uniformly shifted to keep PEQ+gain <= 0.0 dBFS" if trim < 0.0 else "Already <= 0.0 dBFS",
+        )
+        for ch in session.channels
+    ]
+    copy_lines = ["Channel\tSetting\tValue\tNotes"] + [
+        f"{r.channel_label}\t{r.setting}\t{r.value}\t{r.notes}" for r in rows
+    ]
+    card = DspInstructionCard(
+        title="Manual DSP: Zero-Clip Output Gain Trims (0 dBFS Safe)",
+        subtitle="Enter these uniform channel gain trims in your DSP so basslines & sine peaks never clip.",
+        mode=session.dsp_mode.value,
+        warning_banner=(
+            f"Applied {trim:+.1f} dB uniformly to all {len(session.channels)} channels (L/R balance preserved)."
+            if trim < 0.0
+            else None
+        ),
+        rows=rows,
+        copy_text="\n".join(copy_lines),
+    )
+    return ApplyHeadroomTrimResponse(
+        applied_trim_db=trim if trim < 0.0 else 0.0,
+        headroom=post_dto,
+        dsp_card=card,
         session=session,
     )

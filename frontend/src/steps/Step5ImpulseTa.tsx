@@ -10,6 +10,7 @@ import {
   TuningSession,
 } from "../api/client";
 import { AcousticChart } from "../components/AcousticChart";
+import { DetailFlap, InfoTip, StepHeader } from "../components/Disclosure";
 import { ManualDspCard } from "../components/ManualDspCard";
 import { MicDisciplineBanner } from "../components/MicDisciplineBanner";
 
@@ -37,6 +38,7 @@ export function Step5ImpulseTa({ session, useMock, onSessionUpdate, onJumpToStep
   const [snrResult, setSnrResult] = useState<SnrCheckResult | null>(null);
   const [earPair, setEarPair] = useState<string>("tweeter");
   const [earResult, setEarResult] = useState<EarCheckResult | null>(null);
+  const [taWarnings, setTaWarnings] = useState<string[]>([]);
   const [err, setErr] = useState<string | null>(null);
 
   const timingRefLabel =
@@ -97,6 +99,7 @@ export function Step5ImpulseTa({ session, useMock, onSessionUpdate, onJumpToStep
     try {
       const res = await api.solveImpulseTa(session.session_id, passNum, !midbassSkipped);
       setDspCard(res.dsp_card);
+      setTaWarnings(res.warnings || []);
       onSessionUpdate(res.session);
     } catch (ex) {
       setErr(ex instanceof Error ? ex.message : String(ex));
@@ -106,7 +109,6 @@ export function Step5ImpulseTa({ session, useMock, onSessionUpdate, onJumpToStep
   const handleSkipMidbass = async () => {
     setErr(null);
     setMidbassSkipped(true);
-    // Re-solve immediately without midbass if other channels already have traces
     const nonSubNonMb = traces.filter((t) => {
       const ch = session.channels.find((c) => c.id === t.channel_id);
       return ch && ch.driver_type !== "subwoofer" && ch.driver_type !== "midbass";
@@ -130,82 +132,87 @@ export function Step5ImpulseTa({ session, useMock, onSessionUpdate, onJumpToStep
   const stereoPairs = [...new Set(session.channels.filter((c) => c.side === "left").map((c) => c.pair_key))];
 
   return (
-    <div style={{ display: "flex", flexDirection: "column", gap: "1rem" }}>
+    <div style={{ display: "flex", flexDirection: "column", gap: "0.85rem" }}>
       <MicDisciplineBanner
         technique="Stationary Mic"
         muteOthers
         timingRefChannelLabel={timingRefLabel}
         volumeLockReminder
-        volumeHint="Moderate-to-Loud Comfortable Volume | Lower Xovers ON, Upper Xovers OFF"
+        volumeHint="Lower Xovers ON · Upper Xovers OFF"
         instruction={`Keep the mic stationary at the exact listening position. ${
           timingRefId === "loopback"
             ? "Using hardware loopback timing reference — mute all other speakers while sweeping each channel."
-            : `Acoustic Timing Reference is set to '${timingRefLabel}' — KEEP ${timingRefLabel} UNMUTED alongside the channel you are measuring (mute everything else), otherwise REW cannot lock arrival time.`
-        } Align Tweeters & Midranges via Impulse Peak TA (Midbass optional; Subwoofers stay on Step 4 Ruler Baseline until Step 8).`}
+            : `Acoustic Timing Reference is set to '${timingRefLabel}' — KEEP ${timingRefLabel} UNMUTED alongside the channel being measured so REW locks arrival time.`
+        } Subwoofers keep Step 4 Ruler Baseline until Step 8.`}
       />
 
-      <div className="card">
-        <div className="row" style={{ justifyContent: "space-between", marginBottom: "0.75rem" }}>
-          <label className="field" style={{ flexDirection: "row", alignItems: "center", gap: "0.6rem" }}>
-            <span>Acoustic Timing Reference:</span>
+      <div className="card" style={{ display: "flex", flexDirection: "column", gap: "0.85rem" }}>
+        <StepHeader
+          step={5}
+          title="2-Pass Impulse Time Alignment"
+          action="Sweep each speaker with timing reference active, then calculate delays."
+          tip="Run Pass 1, enter those delays into your DSP, then switch to Pass 2 to verify or refine."
+          right={
+            <div className="utt-tabs">
+              <button
+                type="button"
+                className={`utt-tab ${passNum === 1 ? "active" : ""}`}
+                onClick={() => setPassNum(1)}
+              >
+                Pass 1 (Initial)
+              </button>
+              <button
+                type="button"
+                className={`utt-tab ${passNum === 2 ? "active" : ""}`}
+                onClick={() => setPassNum(2)}
+              >
+                Pass 2 (Refine)
+              </button>
+            </div>
+          }
+        />
+
+        <div className="row" style={{ justifyContent: "space-between" }}>
+          <label className="row" style={{ gap: "0.5rem", fontSize: "0.83rem", color: "var(--text-muted)" }}>
+            <span>Timing Reference</span>
+            <InfoTip
+              label="Why a Timing Reference is needed"
+              text="Windows/REW clock drift shifts latency across separate sweeps unless REW locks onto a single acoustic timing speaker (keep it unmuted!) or a hardware loopback cable."
+            />
             <select value={timingRefId} onChange={(e) => handleTimingRefChange(e.target.value)}>
-              <option value="loopback">Hardware Loopback (no ref speaker needed)</option>
+              <option value="loopback">Hardware Loopback</option>
               {session.channels
                 .filter((c) => c.driver_type !== "subwoofer")
                 .map((c) => (
                   <option key={c.id} value={c.id}>
-                    {c.label} (keep unmuted as REW Timing Ref)
+                    {c.label} (Keep Unmuted)
                   </option>
                 ))}
             </select>
           </label>
-        </div>
-        <div className="row" style={{ justifyContent: "space-between" }}>
-          <div>
-            <h2>Step 5: Listening-Position 2-Pass Impulse Time Alignment</h2>
-            <p className="muted">
-              Capture Pass 1 sweeps, apply calculated delays in your DSP, then switch to Pass 2 to verify/micro-refine.
-            </p>
-          </div>
-          <div className="row">
-            <button
-              className={`btn ${passNum === 1 ? "primary" : ""}`}
-              onClick={() => setPassNum(1)}
-            >
-              Pass 1 (Initial)
-            </button>
-            <button
-              className={`btn ${passNum === 2 ? "primary" : ""}`}
-              onClick={() => setPassNum(2)}
-            >
-              Pass 2 (Refine)
-            </button>
-          </div>
+
+          <button className="btn primary" onClick={handleSolveTa}>
+            Calculate Pass {passNum} Delays
+          </button>
         </div>
 
-        {err && (
-          <div className="banner danger" style={{ marginTop: "0.75rem" }}>
-            {err}
+        {err && <div className="banner danger">{err}</div>}
+        {snrResult?.warning && <div className="banner warn">{snrResult.warning}</div>}
+        {taWarnings.map((w, i) => (
+          <div key={`ta-w-${i}`} className="banner warn">
+            {w}
           </div>
-        )}
-        {snrResult?.warning && (
-          <div className="banner warn" style={{ marginTop: "0.75rem" }}>
-            {snrResult.warning}
-          </div>
-        )}
+        ))}
         {midbassBlurred && !midbassSkipped && (
-          <div className="banner warn" style={{ marginTop: "0.75rem", justifyContent: "space-between" }}>
-            <span>
-              Midbass impulse looks blurred by door/cabin reflections — consider skipping Midbass impulse TA and keeping
-              your Step 4 Ruler Baseline.
-            </span>
-            <button className="btn primary" onClick={handleSkipMidbass}>
-              Skip Midbass (Keep Ruler Baseline)
+          <div className="banner warn">
+            <span>Midbass impulse blurred by cabin reflections — keeping Step 4 Ruler Baseline recommended.</span>
+            <button className="btn sm primary" onClick={handleSkipMidbass}>
+              Skip Midbass TA
             </button>
           </div>
         )}
 
-        <div style={{ display: "flex", flexDirection: "column", gap: "0.6rem", marginTop: "0.85rem" }}>
+        <div style={{ display: "flex", flexDirection: "column", gap: "0.45rem" }}>
           {session.channels.map((ch) => {
             const stageFilter = passNum === 1 ? "lp_ta_pass1" : "lp_ta_pass2";
             const tr = traces.filter((t) => t.channel_id === ch.id && t.stage === stageFilter).pop();
@@ -216,74 +223,44 @@ export function Step5ImpulseTa({ session, useMock, onSessionUpdate, onJumpToStep
             return (
               <div
                 key={ch.id}
-                className="row"
-                style={{
-                  justifyContent: "space-between",
-                  padding: "0.6rem 0.85rem",
-                  background: "var(--bg-elevated)",
-                  borderRadius: "8px",
-                  border:
-                    isMidbass && midbassBlurred && !midbassSkipped
-                      ? "1px solid var(--warn, #f59e0b)"
-                      : "1px solid var(--border)",
-                  opacity: isSub || (isMidbass && midbassSkipped) ? 0.75 : 1,
-                }}
+                className={`ch-row ${isMidbass && midbassBlurred && !midbassSkipped ? "warn" : ""}`}
+                style={{ opacity: isSub || (isMidbass && midbassSkipped) ? 0.65 : 1 }}
               >
-                <div>
-                  <strong>{ch.label}</strong>{" "}
-                  <span className="badge muted">Current Delay: {ch.dsp_state.delay_ms.toFixed(2)} ms</span>
-                  {isMidbass && !midbassSkipped && (
-                    <span className="badge muted" style={{ marginLeft: "0.4rem" }}>
-                      Optional
-                    </span>
-                  )}
-                  {isSub && (
-                    <span className="badge ok" style={{ marginLeft: "0.4rem" }}>
-                      Ruler Baseline Kept (Fine-tuned in Step 8)
-                    </span>
-                  )}
-                  {isMidbass && midbassSkipped && (
-                    <span className="badge warn" style={{ marginLeft: "0.4rem" }}>
-                      Midbass Skipped — Ruler Baseline Kept
-                    </span>
-                  )}
+                <div className="row" style={{ gap: "0.45rem" }}>
+                  <strong>{ch.label}</strong>
+                  <span className="badge muted">{ch.dsp_state.delay_ms.toFixed(2)} ms</span>
+                  {timingRefId === ch.id && <span className="badge info">Timing Ref (Unmuted)</span>}
+                  {isSub && <span className="badge ok">Ruler Kept → Step 8</span>}
+                  {isMidbass && !midbassSkipped && <span className="badge muted">Optional</span>}
+                  {isMidbass && midbassSkipped && <span className="badge warn">Ruler Kept</span>}
                   {tr && !isSub && !(isMidbass && midbassSkipped) && (
-                    <span className="badge ok" style={{ marginLeft: "0.4rem" }}>
-                      {tr.label} ({tr.peak_time_ms?.toFixed(2) ?? "?"} ms)
-                    </span>
+                    <span className="badge ok">Peak {tr.peak_time_ms?.toFixed(2) ?? "?"} ms</span>
                   )}
                 </div>
                 <div className="row" style={{ gap: "0.45rem" }}>
                   {isSub ? (
-                    <span className="muted" style={{ fontSize: "0.82rem" }}>
-                      No Impulse TA needed for Sub
+                    <span className="muted" style={{ fontSize: "0.8rem" }}>
+                      Step 8 Phase
                     </span>
                   ) : isMidbass && midbassSkipped ? (
-                    isFirstMidbass ? (
-                      <button className="btn" onClick={() => setMidbassSkipped(false)}>
-                        Re-enable Midbass TA
+                    isFirstMidbass && (
+                      <button className="btn sm" onClick={() => setMidbassSkipped(false)}>
+                        Re-enable Midbass
                       </button>
-                    ) : (
-                      <span className="muted" style={{ fontSize: "0.82rem" }}>
-                        Using Ruler Baseline
-                      </span>
                     )
                   ) : (
                     <>
                       {isFirstMidbass && (
-                        <button
-                          className={`btn ${midbassBlurred ? "primary" : ""}`}
-                          onClick={handleSkipMidbass}
-                        >
-                          Skip Midbass (Keep Ruler Baseline)
+                        <button className="btn sm" onClick={handleSkipMidbass}>
+                          Skip Midbass
                         </button>
                       )}
                       <button
-                        className="btn primary"
+                        className={`btn ${tr ? "" : "primary"}`}
                         disabled={measuringId !== null}
                         onClick={() => handleMeasure(ch)}
                       >
-                        {measuringId === ch.id ? "Sweeping..." : `Sweep Pass ${passNum}`}
+                        {measuringId === ch.id ? "Sweeping..." : tr ? `Re-sweep P${passNum}` : `Sweep Pass ${passNum}`}
                       </button>
                     </>
                   )}
@@ -293,62 +270,55 @@ export function Step5ImpulseTa({ session, useMock, onSessionUpdate, onJumpToStep
           })}
         </div>
 
-        <div className="row" style={{ marginTop: "0.85rem" }}>
-          <button className="btn primary" onClick={handleSolveTa}>
-            Calculate Pass {passNum} Impulse Delays
-          </button>
-        </div>
-
-        <div style={{ marginTop: "0.85rem" }}>
-          <AcousticChart plot={selectedPlot} mode="impulse" />
-        </div>
-
+        {selectedPlot && <AcousticChart plot={selectedPlot} mode="impulse" />}
         {dspCard && <ManualDspCard card={dspCard} />}
-      </div>
 
-      <div className="card">
-        <h3>Ear-Check Sanity Loop</h3>
-        <p className="muted">
-          Play the center click-train on each pair (tweeters, midrange, and optionally midbass—note that impulse TA can
-          be less reliable on midbass due to door reflections). If your ears strongly disagree, re-verify Step 4 Level
-          Matching.
-        </p>
+        <DetailFlap summary="Ear-Check Sanity Loop (Optional)">
+          <p className="muted" style={{ marginTop: 0 }}>
+            Play the center click-train on each pair after applying delays to confirm center focus by ear.
+          </p>
+          <div className="row">
+            <select aria-label="Ear check pair" value={earPair} onChange={(e) => setEarPair(e.target.value)}>
+              {stereoPairs.map((pk) => (
+                <option key={pk} value={pk}>
+                  {pk} {pk === "midbass" ? "(Impulse less reliable)" : ""}
+                </option>
+              ))}
+            </select>
+            <button className="btn sm" onClick={() => api.startSignal("impulse_click", -20).catch(() => {})}>
+              Play Clicks
+            </button>
+            <button className="btn sm danger" onClick={() => api.stopSignal()}>
+              Stop
+            </button>
+            <button className="btn sm" onClick={() => handleEarCheck("left")}>
+              ← Left
+            </button>
+            <button className="btn sm primary" onClick={() => handleEarCheck("centered")}>
+              Centered
+            </button>
+            <button className="btn sm" onClick={() => handleEarCheck("right")}>
+              Right →
+            </button>
+          </div>
 
-        <div className="row" style={{ marginTop: "0.65rem" }}>
-          <select value={earPair} onChange={(e) => setEarPair(e.target.value)}>
-            {stereoPairs.map((pk) => (
-              <option key={pk} value={pk}>
-                {pk} {pk === "midbass" ? "(Impulse less reliable)" : ""}
-              </option>
-            ))}
-          </select>
-          <button className="btn" onClick={() => api.startSignal("impulse_click", -20).catch(() => {})}>
-            Play Center Click Train
-          </button>
-          <button className="btn danger" onClick={() => api.stopSignal()}>
-            Stop
-          </button>
-          <button className="btn" onClick={() => handleEarCheck("left")}>
-            Pulled Left
-          </button>
-          <button className="btn primary" onClick={() => handleEarCheck("centered")}>
-            Centered
-          </button>
-          <button className="btn" onClick={() => handleEarCheck("right")}>
-            Pulled Right
+          {earResult && (
+            <div className={`banner ${earResult.strong_disagreement ? "warn" : "ok"}`} style={{ marginTop: "0.65rem" }}>
+              <div style={{ flex: "1 1 320px" }}>{earResult.guidance}</div>
+              {earResult.recommend_level_recheck && (
+                <button className="btn sm primary" onClick={() => onJumpToStep(4)}>
+                  Back to Step 4 Level Match
+                </button>
+              )}
+            </div>
+          )}
+        </DetailFlap>
+
+        <div className="step-footer">
+          <button className="btn primary" onClick={() => onJumpToStep(6)}>
+            Continue to Step 6 →
           </button>
         </div>
-
-        {earResult && (
-          <div className={`banner ${earResult.strong_disagreement ? "warn" : "ok"}`} style={{ marginTop: "0.75rem" }}>
-            <div style={{ flex: "1 1 360px" }}>{earResult.guidance}</div>
-            {earResult.recommend_level_recheck && (
-              <button className="btn primary" onClick={() => onJumpToStep(4)}>
-                Loop Back to Step 4 Level Matching
-              </button>
-            )}
-          </div>
-        )}
       </div>
     </div>
   );

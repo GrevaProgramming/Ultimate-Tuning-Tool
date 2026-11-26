@@ -1,5 +1,6 @@
 import { useEffect, useState } from "react";
 import { api, DspInstructionCard, TuningSession } from "../api/client";
+import { InfoTip, StepHeader } from "../components/Disclosure";
 import { ManualDspCard } from "../components/ManualDspCard";
 import { MicDisciplineBanner } from "../components/MicDisciplineBanner";
 
@@ -13,6 +14,7 @@ export function Step4RulerAndLevels({ session, onSessionUpdate, onNext }: Props)
   const [distances, setDistances] = useState<Record<string, number>>({});
   const [unit, setUnit] = useState<"cm" | "in">("cm");
   const [rulerCard, setRulerCard] = useState<DspInstructionCard | null>(null);
+  const [rulerWarnings, setRulerWarnings] = useState<string[]>([]);
   const [playingSignal, setPlayingSignal] = useState<string | null>(null);
   const [activePair, setActivePair] = useState<string>("tweeter");
   const [err, setErr] = useState<string | null>(null);
@@ -36,6 +38,7 @@ export function Step4RulerAndLevels({ session, onSessionUpdate, onNext }: Props)
     try {
       const res = await api.solveRulerTa(session.session_id, cmMap);
       setRulerCard(res.dsp_card);
+      setRulerWarnings(res.warnings || []);
       onSessionUpdate(res.session);
     } catch (ex) {
       setErr(ex instanceof Error ? ex.message : String(ex));
@@ -65,23 +68,27 @@ export function Step4RulerAndLevels({ session, onSessionUpdate, onNext }: Props)
   const latestCheck = session.level_checks[session.level_checks.length - 1];
 
   return (
-    <div style={{ display: "flex", flexDirection: "column", gap: "1rem" }}>
+    <div style={{ display: "flex", flexDirection: "column", gap: "0.85rem" }}>
       <MicDisciplineBanner
         technique="Pre-Mic Setup"
         volumeLockReminder
-        instruction="Measure tape-measure distances from headrest center to each speaker first, then use your ears with uncorrelated pink noise (one pair at a time, then full system) at a moderate-to-loud comfortable listening volume to eliminate L/R level skew before impulse TA."
+        instruction="Measure distances from headrest center to each driver with a tape measure first, then play uncorrelated pink noise per stereo pair to trim L/R level balance by ear."
       />
 
-      <div className="card">
-        <div className="row" style={{ justifyContent: "space-between" }}>
-          <h2>Step 4A: Ruler Method Baseline Time Alignment</h2>
-          <select value={unit} onChange={(e) => setUnit(e.target.value as "cm" | "in")}>
-            <option value="cm">Centimeters (cm)</option>
-            <option value="in">Inches (in)</option>
-          </select>
-        </div>
+      <div className="card" style={{ display: "flex", flexDirection: "column", gap: "0.85rem" }}>
+        <StepHeader
+          step={4}
+          title="Ruler TA & Level Match"
+          action="Enter speaker distances for baseline delays, then center L/R levels by ear."
+          right={
+            <select aria-label="Distance units" value={unit} onChange={(e) => setUnit(e.target.value as "cm" | "in")}>
+              <option value="cm">cm</option>
+              <option value="in">inches</option>
+            </select>
+          }
+        />
 
-        <div className="grid-2" style={{ marginTop: "0.75rem" }}>
+        <div className="grid-2">
           {session.channels.map((ch) => (
             <label key={ch.id} className="field">
               {ch.label} ({unit})
@@ -95,78 +102,79 @@ export function Step4RulerAndLevels({ session, onSessionUpdate, onNext }: Props)
           ))}
         </div>
 
-        <div className="row" style={{ marginTop: "0.85rem" }}>
+        <div className="row" style={{ justifyContent: "flex-end" }}>
           <button className="btn primary" onClick={handleRulerSolve}>
-            Calculate Baseline Ruler Delays
+            Calculate Baseline Delays
           </button>
         </div>
 
+        {rulerWarnings.map((w, i) => (
+          <div key={`rw-${i}`} className="banner warn">
+            {w}
+          </div>
+        ))}
         {rulerCard && <ManualDspCard card={rulerCard} />}
-      </div>
 
-      <div className="card">
-        <h2>Step 4B: Uncorrelated Pink Noise Level Matching & Center Image Check</h2>
-        <p className="muted">
-          Mute all other pairs except the one being checked, play uncorrelated pink noise, and adjust gain until the
-          image sits dead-center.
-        </p>
+        <hr className="divider" />
 
-        <div className="row" style={{ marginTop: "0.75rem" }}>
-          <label className="field">
-            Active Pair / Scope
-            <select value={activePair} onChange={(e) => setActivePair(e.target.value)}>
+        <div>
+          <div className="row" style={{ gap: "0.4rem", marginBottom: "0.55rem" }}>
+            <h3 style={{ margin: 0 }}>L/R Level Match Check</h3>
+            <InfoTip
+              label="How to level match"
+              text="Mute every speaker except the selected stereo pair, play Uncorrelated Pink Noise, and adjust channel gain until the sound sits dead center."
+            />
+          </div>
+
+          <div className="row">
+            <select aria-label="Pair to level check" value={activePair} onChange={(e) => setActivePair(e.target.value)}>
               {pairKeys.map((pk) => (
                 <option key={pk} value={pk}>
                   {pk}
                 </option>
               ))}
             </select>
-          </label>
 
-          <button className="btn primary" onClick={() => handlePlay("uncorrelated_pink")}>
-            {playingSignal === "uncorrelated_pink" ? "Playing Uncorrelated Pink..." : "Play Uncorrelated Pink Noise"}
-          </button>
-          <button className="btn" onClick={() => handlePlay("pink_left")}>
-            Left Only
-          </button>
-          <button className="btn" onClick={() => handlePlay("pink_right")}>
-            Right Only
-          </button>
-          <button className="btn danger" onClick={handleStop} disabled={!playingSignal}>
-            Stop Audio
-          </button>
-        </div>
-
-        <div className="row" style={{ marginTop: "0.9rem" }}>
-          <span className="muted">Does this sound centered, pulled Left, or pulled Right?</span>
-          <button className="btn" onClick={() => handleFeedback("left")}>
-            Pulled Left
-          </button>
-          <button className="btn primary" onClick={() => handleFeedback("centered")}>
-            Centered
-          </button>
-          <button className="btn" onClick={() => handleFeedback("right")}>
-            Pulled Right
-          </button>
-        </div>
-
-        {err && (
-          <div className="banner danger" style={{ marginTop: "0.75rem" }}>
-            {err}
+            <button className="btn primary" onClick={() => handlePlay("uncorrelated_pink")}>
+              {playingSignal === "uncorrelated_pink" ? "Playing Uncorrelated..." : "Play Uncorrelated Pink"}
+            </button>
+            <button className="btn sm" onClick={() => handlePlay("pink_left")}>
+              Left
+            </button>
+            <button className="btn sm" onClick={() => handlePlay("pink_right")}>
+              Right
+            </button>
+            <button className="btn sm danger" onClick={handleStop} disabled={!playingSignal}>
+              Stop
+            </button>
           </div>
-        )}
 
-        {latestCheck && (
-          <div className={`banner ${latestCheck.perception === "centered" ? "ok" : "warn"}`} style={{ marginTop: "0.75rem" }}>
-            <div>
-              <strong>Latest Check ({latestCheck.target_key}):</strong> {latestCheck.guidance}
+          <div className="row" style={{ marginTop: "0.75rem" }}>
+            <span className="muted">Image sits:</span>
+            <button className="btn sm" onClick={() => handleFeedback("left")}>
+              ← Left
+            </button>
+            <button className="btn sm primary" onClick={() => handleFeedback("centered")}>
+              Centered
+            </button>
+            <button className="btn sm" onClick={() => handleFeedback("right")}>
+              Right →
+            </button>
+          </div>
+
+          {err && <div className="banner danger" style={{ marginTop: "0.65rem" }}>{err}</div>}
+          {latestCheck && (
+            <div className={`banner ${latestCheck.perception === "centered" ? "ok" : "warn"}`} style={{ marginTop: "0.65rem" }}>
+              <div>
+                <strong>{latestCheck.target_key}:</strong> {latestCheck.guidance}
+              </div>
             </div>
-          </div>
-        )}
+          )}
+        </div>
 
-        <div className="row" style={{ marginTop: "1rem", justifyContent: "flex-end" }}>
+        <div className="step-footer">
           <button className="btn primary" onClick={onNext}>
-            Continue to Step 5 (Impulse TA)
+            Continue to Step 5 →
           </button>
         </div>
       </div>

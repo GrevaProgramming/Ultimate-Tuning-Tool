@@ -1,6 +1,7 @@
 import { useEffect, useState } from "react";
 import { api, ChannelConfig, DriverType, SnrCheckResult, TracePlotData, TraceRecord, TuningSession } from "../api/client";
 import { AcousticChart } from "../components/AcousticChart";
+import { InfoTip, StepHeader } from "../components/Disclosure";
 import { MicDisciplineBanner } from "../components/MicDisciplineBanner";
 
 interface Props {
@@ -33,6 +34,7 @@ export function Step2RawSweeps({ session, useMock, onSessionUpdate, onNext }: Pr
   const [hpfByChannel, setHpfByChannel] = useState<Record<string, number>>({});
   const [measuringId, setMeasuringId] = useState<string | null>(null);
   const [selectedPlot, setSelectedPlot] = useState<TracePlotData | null>(null);
+  const [chartTab, setChartTab] = useState<"snr" | "fr">("snr");
   const [snrByChannel, setSnrByChannel] = useState<Record<string, SnrCheckResult>>({});
   const [err, setErr] = useState<string | null>(null);
 
@@ -112,122 +114,90 @@ export function Step2RawSweeps({ session, useMock, onSessionUpdate, onNext }: Pr
   };
 
   const latestSnr = Object.values(snrByChannel).find((s) => s.warning) || Object.values(snrByChannel)[0] || null;
+  const hasChartData = Boolean(selectedPlot || ambientPlot);
 
   return (
-    <div style={{ display: "flex", flexDirection: "column", gap: "1rem" }}>
+    <div style={{ display: "flex", flexDirection: "column", gap: "0.85rem" }}>
       <MicDisciplineBanner
         technique="Moving Mic Method (MMM)"
         muteOthers
         volumeLockReminder
-        volumeHint="Moderate-to-Loud Comfortable Volume (just loud enough to clear SNR)"
-        instruction="First capture a Silent Cabin Baseline so we know your car's noise floor. Then slowly swirl the mic around your head and ears while band-limited pink noise plays (~30 REW RTA averages). Mute all other speakers before measuring each driver."
+        volumeHint="Moderate-to-Loud Comfortable Volume"
+        instruction="First capture a Silent Cabin Baseline with all audio muted. Then slowly swirl the mic in a figure-8 around your head and ears while band-limited pink noise plays (~30 averages). Mute all other speakers before each driver."
       />
 
-      <div className="card">
-        <div className="row" style={{ justifyContent: "space-between" }}>
-          <div>
-            <h2>Step 2A: Silent Cabin Noise Floor Baseline</h2>
-            <p className="muted">
-              Close all doors/windows, turn HVAC fan off (or to normal driving level), mute all audio, and capture the
-              silent cabin ambient noise floor. Every measurement afterward is automatically checked for clean SNR.
-            </p>
-          </div>
-          <div className="row">
+      <div className="card" style={{ display: "flex", flexDirection: "column", gap: "0.85rem" }}>
+        <StepHeader
+          step={2}
+          title="Ambient Floor & Raw MMM"
+          action="1. Capture the silent cabin noise floor, then 2. sweep each speaker individually."
+          tip="Band-limited pink noise keeps raw drivers safe before crossovers exist (Tweeter ≥ 600 Hz, Midrange ≥ 100 Hz, Midbass ≥ 40 Hz, Sub ≥ 15 Hz)."
+        />
+
+        <div className="ch-row">
+          <div className="row" style={{ gap: "0.5rem" }}>
+            <strong>Silent Cabin Noise Floor</strong>
+            <InfoTip
+              label="Why capture ambient baseline"
+              text="Close doors/windows, mute all speakers, and capture 4 seconds of cabin noise so UTT can verify clean SNR on every sweep."
+            />
             {ambientTrace && (
               <span className="badge ok">
-                Baseline: {ambientTrace.label}
-                {session.ambient_noise_floor_db != null ? ` (${session.ambient_noise_floor_db.toFixed(1)} dB)` : ""}
+                {session.ambient_noise_floor_db != null ? `${session.ambient_noise_floor_db.toFixed(1)} dB` : "Captured"}
               </span>
             )}
-            <button className="btn primary" disabled={measuringId !== null} onClick={handleCaptureAmbient}>
-              {measuringId === "cabin_ambient" ? "Listening..." : "Capture Silent Cabin Baseline"}
-            </button>
           </div>
-        </div>
-      </div>
-
-      <div className="card">
-        <div className="row" style={{ justifyContent: "space-between" }}>
-          <div>
-            <h2>Step 2B: Raw Driver Captures (Band-Limited Pink Noise + MMM ~30 Avg)</h2>
-            <p className="muted">
-              Pink noise is 24 dB/oct high-pass filtered for driver protection (Tweeter ≥ 600 Hz, Midrange ≥ 100 Hz,
-              Midbass ≥ 40 Hz, Subwoofer ≥ 15–20 Hz). Swirl the mic continuously around your head &amp; ears.
-            </p>
-          </div>
-          <button className="btn primary" onClick={onNext}>
-            Continue to Step 3
+          <button
+            className={`btn ${ambientTrace ? "" : "primary"}`}
+            disabled={measuringId !== null}
+            onClick={handleCaptureAmbient}
+          >
+            {measuringId === "cabin_ambient" ? "Listening..." : ambientTrace ? "Re-capture Floor" : "Capture Baseline"}
           </button>
         </div>
 
-        {err && (
-          <div className="banner danger" style={{ marginTop: "0.75rem" }}>
-            {err}
-          </div>
-        )}
+        {err && <div className="banner danger">{err}</div>}
+        {latestSnr?.warning && <div className="banner warn">{latestSnr.warning}</div>}
 
-        {latestSnr?.warning && (
-          <div className="banner warn" style={{ marginTop: "0.75rem" }}>
-            {latestSnr.warning}
-          </div>
-        )}
-
-        <div style={{ display: "flex", flexDirection: "column", gap: "0.65rem", marginTop: "0.85rem" }}>
+        <div style={{ display: "flex", flexDirection: "column", gap: "0.45rem" }}>
           {session.channels.map((ch) => {
             const chTraces = traces.filter((t) => t.channel_id === ch.id);
             const minHpf = MIN_PINK_HPF_HZ[ch.driver_type] ?? 40;
             const currentHpf = hpfByChannel[ch.id] ?? DEFAULT_PINK_HPF_HZ[ch.driver_type] ?? 40;
             const snr = snrByChannel[ch.id];
             return (
-              <div
-                key={ch.id}
-                className="row"
-                style={{
-                  justifyContent: "space-between",
-                  padding: "0.65rem 0.85rem",
-                  background: "var(--bg-elevated)",
-                  borderRadius: "8px",
-                  border: "1px solid var(--border)",
-                }}
-              >
-                <div>
-                  <strong>{ch.label}</strong>{" "}
-                  <span className="badge warn">Pink HPF ≥ {minHpf} Hz</span>
-                  {chTraces.length > 0 && (
-                    <span className="badge ok" style={{ marginLeft: "0.4rem" }}>
-                      {chTraces[chTraces.length - 1].label}
-                    </span>
-                  )}
+              <div key={ch.id} className="ch-row">
+                <div className="row" style={{ gap: "0.45rem" }}>
+                  <strong>{ch.label}</strong>
+                  {chTraces.length > 0 && <span className="badge ok">Measured</span>}
                   {snr && snr.baseline_available && (
-                    <span
-                      className={`badge ${snr.passed ? "ok" : "warn"}`}
-                      style={{ marginLeft: "0.4rem" }}
-                    >
+                    <span className={`badge ${snr.passed ? "ok" : "warn"}`}>
                       SNR {snr.snr_margin_db != null ? `+${snr.snr_margin_db.toFixed(1)} dB` : ""}
                     </span>
                   )}
                 </div>
 
-                <div className="row">
-                  <label className="field" style={{ flexDirection: "row", alignItems: "center" }}>
-                    Pink HPF (Hz)
+                <div className="row" style={{ gap: "0.5rem" }}>
+                  <label className="row" style={{ gap: "0.3rem", fontSize: "0.78rem", color: "var(--text-muted)" }}>
+                    <span>HPF</span>
                     <input
                       type="number"
                       min={minHpf}
                       max={5000}
+                      aria-label={`${ch.label} Pink HPF Hz`}
                       value={currentHpf}
-                      onChange={(e) =>
-                        setHpfByChannel({ ...hpfByChannel, [ch.id]: Number(e.target.value) })
-                      }
-                      style={{ width: "86px" }}
+                      onChange={(e) => setHpfByChannel({ ...hpfByChannel, [ch.id]: Number(e.target.value) })}
+                      style={{ width: "74px" }}
                     />
+                    <span className="mono">Hz</span>
+                    <InfoTip label="Safe Pink HPF" text={`Driver protection floor for ${ch.label}: minimum ${minHpf} Hz.`} />
                   </label>
                   <button
-                    className="btn primary"
+                    className={`btn ${chTraces.length > 0 ? "" : "primary"}`}
                     disabled={measuringId !== null}
                     onClick={() => handleMeasureMmm(ch)}
                   >
-                    {measuringId === ch.id ? "Capturing MMM (30 avg)..." : "Capture Raw MMM"}
+                    {measuringId === ch.id ? "Capturing..." : chTraces.length > 0 ? "Re-capture" : "Capture Raw MMM"}
                   </button>
                 </div>
               </div>
@@ -235,9 +205,36 @@ export function Step2RawSweeps({ session, useMock, onSessionUpdate, onNext }: Pr
           })}
         </div>
 
-        <div style={{ marginTop: "1rem", display: "flex", flexDirection: "column", gap: "0.75rem" }}>
-          <AcousticChart plot={selectedPlot} ambientPlot={ambientPlot} mode="snr" />
-          <AcousticChart plot={selectedPlot} mode="fr" />
+        {hasChartData && (
+          <div style={{ display: "flex", flexDirection: "column", gap: "0.5rem" }}>
+            <div className="utt-tabs">
+              <button
+                type="button"
+                className={`utt-tab ${chartTab === "snr" ? "active" : ""}`}
+                onClick={() => setChartTab("snr")}
+              >
+                Signal vs. Noise Floor
+              </button>
+              <button
+                type="button"
+                className={`utt-tab ${chartTab === "fr" ? "active" : ""}`}
+                onClick={() => setChartTab("fr")}
+              >
+                Raw Frequency Response
+              </button>
+            </div>
+            <AcousticChart
+              plot={selectedPlot}
+              ambientPlot={ambientPlot}
+              mode={chartTab === "snr" ? "snr" : "fr"}
+            />
+          </div>
+        )}
+
+        <div className="step-footer">
+          <button className="btn primary" onClick={onNext}>
+            Continue to Step 3 →
+          </button>
         </div>
       </div>
     </div>

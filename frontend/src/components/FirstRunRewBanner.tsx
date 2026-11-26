@@ -1,5 +1,6 @@
 import { useEffect, useState } from "react";
 import { api, RewDetectionStatus, RewInstallProgress } from "../api/client";
+import { DetailFlap } from "./Disclosure";
 
 interface Props {
   status: RewDetectionStatus | null;
@@ -76,11 +77,12 @@ export function FirstRunRewBanner({ status, onStatusChange }: Props) {
 
   if (status.api_reachable) {
     return (
-      <div className="banner ok">
-        <div>
-          <strong>REW Connected</strong> — {status.rew_version || "REST API Active"} ({status.api_url})
-        </div>
-        <span className="badge ok">API Ready</span>
+      <div className="status-line">
+        <span>
+          <span className="step-dot ok" style={{ display: "inline-block", marginRight: "0.45rem" }} />
+          REW Connected — {status.rew_version || "REST API Active"}
+        </span>
+        <span className="mono">{status.api_url}</span>
       </div>
     );
   }
@@ -89,71 +91,80 @@ export function FirstRunRewBanner({ status, onStatusChange }: Props) {
     installProg?.state === "downloading" || installProg?.state === "installing";
 
   return (
-    <div className={`banner ${status.found && status.api_supported !== false ? "warn" : "danger"}`}>
-      <div style={{ flex: "1 1 360px" }}>
-        <strong>{status.found ? "REW Detected — API Offline" : "Room EQ Wizard (REW) Not Found"}</strong>
-        <div className="muted">
-          {status.prompt_message ||
-            `Found REW ${status.installed_version || ""} at ${status.executable_path}. Click Launch REW (-api) to connect.`}
-        </div>
-        {installProg && installProg.state !== "idle" && (
-          <div style={{ marginTop: "0.45rem" }}>
-            <div className="muted" style={{ fontSize: "0.83rem" }}>
-              {installProg.message} ({installProg.progress_pct}%)
-            </div>
-            <div
-              style={{
-                width: "100%",
-                height: "6px",
-                background: "rgba(15,23,42,0.55)",
-                borderRadius: "999px",
-                marginTop: "0.25rem",
-                overflow: "hidden",
-              }}
-            >
+    <div style={{ display: "flex", flexDirection: "column", gap: "0.4rem" }}>
+      <div className={`banner ${status.found && status.api_supported !== false ? "warn" : "danger"}`}>
+        <div style={{ flex: "1 1 280px" }}>
+          <strong style={{ color: "var(--text-heading)" }}>
+            {status.found ? "REW Detected — API Offline" : "Room EQ Wizard Not Found"}
+          </strong>
+          <span className="muted" style={{ marginLeft: "0.55rem", fontSize: "0.82rem" }}>
+            {status.found
+              ? `v${status.installed_version || "5.40+"} ready to launch`
+              : "Auto-install REW v5.40+ to capture live sweeps"}
+          </span>
+          {installProg && installProg.state !== "idle" && (
+            <div style={{ marginTop: "0.35rem" }}>
+              <div className="muted mono" style={{ fontSize: "0.76rem" }}>
+                {installProg.message} ({installProg.progress_pct}%)
+              </div>
               <div
                 style={{
-                  width: `${installProg.progress_pct}%`,
-                  height: "100%",
-                  background: installProg.state === "error" ? "var(--danger)" : "var(--accent)",
-                  transition: "width 0.25s ease",
+                  width: "100%",
+                  height: "3px",
+                  background: "var(--bg-input)",
+                  marginTop: "0.2rem",
+                  overflow: "hidden",
                 }}
-              />
+              >
+                <div
+                  style={{
+                    width: `${installProg.progress_pct}%`,
+                    height: "100%",
+                    background: installProg.state === "error" ? "var(--danger)" : "var(--accent)",
+                    transition: "width 0.25s ease",
+                  }}
+                />
+              </div>
             </div>
+          )}
+          {err && <div style={{ color: "var(--danger)", fontSize: "0.82rem", marginTop: "0.25rem" }}>{err}</div>}
+        </div>
+
+        <div className="row">
+          {status.found && status.api_supported !== false ? (
+            <button className="btn primary" onClick={handleLaunch} disabled={busy || isInstallingRew}>
+              {busy ? "Starting REW..." : "Launch REW (-api)"}
+            </button>
+          ) : (
+            <button className="btn primary" onClick={handleAutoInstall} disabled={busy || isInstallingRew}>
+              {isInstallingRew ? "Installing REW..." : "Install REW (1-Click)"}
+            </button>
+          )}
+        </div>
+      </div>
+
+      <DetailFlap summary="Manual Path / Download">
+        <div className="row" style={{ gap: "0.5rem" }}>
+          <input
+            type="text"
+            placeholder="C:\Program Files\REW\roomeqwizard.exe"
+            value={manualPath}
+            onChange={(e) => setManualPath(e.target.value)}
+            style={{ flex: "1 1 260px" }}
+          />
+          <button className="btn sm" onClick={handleSetPath} disabled={busy || isInstallingRew || !manualPath.trim()}>
+            Set Path
+          </button>
+          <a className="btn sm" href={status.download_url} target="_blank" rel="noreferrer">
+            Download Manually
+          </a>
+        </div>
+        {status.executable_path && (
+          <div className="muted mono" style={{ fontSize: "0.75rem", marginTop: "0.45rem" }}>
+            Detected: {status.executable_path}
           </div>
         )}
-        {err && <div style={{ color: "var(--danger)", fontSize: "0.85rem", marginTop: "0.3rem" }}>{err}</div>}
-      </div>
-      <div className="row">
-        {status.found && status.api_supported !== false ? (
-          <button className="btn primary" onClick={handleLaunch} disabled={busy || isInstallingRew}>
-            {busy ? "Starting REW..." : "Launch REW (-api)"}
-          </button>
-        ) : (
-          <button className="btn primary" onClick={handleAutoInstall} disabled={busy || isInstallingRew}>
-            {isInstallingRew ? "Installing REW..." : "Auto-Install REW v5.40+ (1-Click)"}
-          </button>
-        )}
-        <a
-          className="btn"
-          href={status.download_url}
-          target="_blank"
-          rel="noreferrer"
-          style={{ textDecoration: "none" }}
-        >
-          Manual Download
-        </a>
-        <input
-          type="text"
-          placeholder="C:\Program Files\REW\roomeqwizard.exe"
-          value={manualPath}
-          onChange={(e) => setManualPath(e.target.value)}
-          style={{ minWidth: "220px" }}
-        />
-        <button className="btn" onClick={handleSetPath} disabled={busy || isInstallingRew || !manualPath.trim()}>
-          Set Path
-        </button>
-      </div>
+      </DetailFlap>
     </div>
   );
 }

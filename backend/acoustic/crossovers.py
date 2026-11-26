@@ -89,6 +89,11 @@ def build_crossover_plot(
 
     rf = np.asarray(raw_frequencies_hz, dtype=np.float64)
     rm = np.asarray(raw_magnitude_db, dtype=np.float64)
+    finite = np.isfinite(rf) & np.isfinite(rm) & (rf > 0)
+    if np.sum(finite) < 4:
+        return None
+    rf = rf[finite]
+    rm = rm[finite]
     order = np.argsort(rf)
     rf = rf[order]
     rm = rm[order]

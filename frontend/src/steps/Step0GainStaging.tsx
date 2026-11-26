@@ -1,5 +1,6 @@
 import { useState } from "react";
 import { api, GainStagingState, TuningSession } from "../api/client";
+import { DetailFlap, InfoTip, StepHeader } from "../components/Disclosure";
 import { MicDisciplineBanner } from "../components/MicDisciplineBanner";
 
 interface Props {
@@ -23,25 +24,88 @@ export function Step0GainStaging({ session, onSessionUpdate, onNext }: Props) {
     }
   };
 
+  const allChecked = form.head_unit_verified && form.dsp_verified && form.amps_verified;
+
   return (
-    <div style={{ display: "flex", flexDirection: "column", gap: "1rem" }}>
+    <div style={{ display: "flex", flexDirection: "column", gap: "0.85rem" }}>
       <MicDisciplineBanner
         technique="Pre-Mic Setup"
-        instruction="Leave the measurement microphone unplugged for Step 0. Set clean, unclipped electrical signal levels from head unit through DSP to amplifiers before any acoustic sweeps."
+        instruction="Leave your measurement microphone unplugged for Step 0. Play a 0 dBFS / -5 dBFS 1 kHz (and 50 Hz for sub) test tone with all EQ flat to confirm unclipped headroom from head unit to amplifiers."
       />
 
-      <div className="card">
-        <h2>Step 0: Gain Staging Walkthrough</h2>
-        <p className="muted">
-          Follow the signal chain from source to speakers. Play a 0 dBFS / -5 dBFS 1 kHz (and 50 Hz for sub) test tone
-          with all EQ flat.
-        </p>
+      <div className="card" style={{ display: "flex", flexDirection: "column", gap: "0.85rem" }}>
+        <StepHeader
+          step={0}
+          title="Gain Staging"
+          action="Verify clean, unclipped headroom across your signal chain before sweeping."
+          tip="Play a -5 dBFS test tone (1 kHz highs/mids, 50 Hz sub) with all EQ flat, check each stage in order, then check the boxes below."
+        />
 
-        <div className="grid-2" style={{ marginTop: "0.75rem" }}>
-          <div className="card" style={{ background: "var(--bg-elevated)" }}>
-            <h3>1. Head Unit Max Clean Output</h3>
-            <label className="field" style={{ marginTop: "0.5rem" }}>
-              Method
+        <div style={{ display: "flex", flexDirection: "column", gap: "0.5rem" }}>
+          <div className="ch-row">
+            <label className="row" style={{ cursor: "pointer", flex: "1 1 260px" }}>
+              <input
+                type="checkbox"
+                checked={form.head_unit_verified}
+                onChange={(e) => setForm({ ...form, head_unit_verified: e.target.checked })}
+              />
+              <strong>1. Head Unit max clean volume verified</strong>
+              <InfoTip
+                label="Head Unit Clean Volume"
+                text={
+                  form.head_unit_method === "oscilloscope"
+                    ? "Probe head unit pre-outs with an oscilloscope, raise volume until the sine wave flattens, then back off 2–3 clicks."
+                    : "Use the safe ~75% volume rule (e.g. 28/40 or 45/62) or back off slightly below distortion."
+                }
+              />
+            </label>
+            <label className="row" style={{ gap: "0.4rem", fontSize: "0.8rem", color: "var(--text-muted)" }}>
+              <span>Max Volume</span>
+              <input
+                type="text"
+                placeholder="e.g. 28 / 40"
+                value={form.head_unit_max_clean_volume || ""}
+                onChange={(e) => setForm({ ...form, head_unit_max_clean_volume: e.target.value })}
+                style={{ width: "120px" }}
+              />
+            </label>
+          </div>
+
+          <label className="ch-row" style={{ cursor: "pointer" }}>
+            <span className="row">
+              <input
+                type="checkbox"
+                checked={form.dsp_verified}
+                onChange={(e) => setForm({ ...form, dsp_verified: e.target.checked })}
+              />
+              <strong>2. DSP input &amp; output clip indicators clear</strong>
+              <InfoTip
+                label="DSP Headroom"
+                text="Match DSP input sensitivity to the head unit's max clean output first so DSP clip LEDs stay dark."
+              />
+            </span>
+          </label>
+
+          <label className="ch-row" style={{ cursor: "pointer" }}>
+            <span className="row">
+              <input
+                type="checkbox"
+                checked={form.amps_verified}
+                onChange={(e) => setForm({ ...form, amps_verified: e.target.checked })}
+              />
+              <strong>3. All amplifier gains set below clipping</strong>
+              <InfoTip
+                label="Amplifier Gain"
+                text="Set each amplifier gain sequentially using clip lights, an oscilloscope, or conservative ear check—back off just below clipping."
+              />
+            </span>
+          </label>
+        </div>
+
+        <DetailFlap summary="Methods & Notes" badge={form.notes ? "Has notes" : undefined}>
+          <div className="grid-2">
+            <label className="field">
+              Head Unit Method
               <select
                 value={form.head_unit_method}
                 onChange={(e) => setForm({ ...form, head_unit_method: e.target.value })}
@@ -50,33 +114,8 @@ export function Step0GainStaging({ session, onSessionUpdate, onNext }: Props) {
                 <option value="oscilloscope">Oscilloscope Clipping Detection</option>
               </select>
             </label>
-            <p className="muted" style={{ marginTop: "0.5rem" }}>
-              {form.head_unit_method === "oscilloscope"
-                ? "Probe head unit pre-outs, raise volume until sine wave flattens, then back off 2–3 clicks for clean headroom."
-                : "Set head unit volume to ~75% (e.g., 28/40 or 45/62) and back off slightly from the clipping edge to leave clean headroom."}
-            </p>
-            <label className="field" style={{ marginTop: "0.5rem" }}>
-              Max Clean Volume Setting
-              <input
-                type="text"
-                placeholder="e.g. 28 / 40"
-                value={form.head_unit_max_clean_volume || ""}
-                onChange={(e) => setForm({ ...form, head_unit_max_clean_volume: e.target.value })}
-              />
-            </label>
-            <label className="row" style={{ marginTop: "0.75rem", cursor: "pointer" }}>
-              <input
-                type="checkbox"
-                checked={form.head_unit_verified}
-                onChange={(e) => setForm({ ...form, head_unit_verified: e.target.checked })}
-              />
-              <span>Head unit max clean volume verified</span>
-            </label>
-          </div>
 
-          <div className="card" style={{ background: "var(--bg-elevated)" }}>
-            <h3>2. DSP & Amplifiers Downstream</h3>
-            <label className="field" style={{ marginTop: "0.5rem" }}>
+            <label className="field">
               Amp Gain Method
               <select
                 value={form.amp_method}
@@ -87,49 +126,25 @@ export function Step0GainStaging({ session, onSessionUpdate, onNext }: Props) {
                 <option value="ear">Conservative Ear Check (Low Gain)</option>
               </select>
             </label>
-            <p className="muted" style={{ marginTop: "0.5rem" }}>
-              Match DSP input sensitivity to the head unit first, then set each amplifier gain sequentially using clip
-              indicators or a scope—backing off just below clipping.
-            </p>
-            <label className="row" style={{ marginTop: "0.5rem", cursor: "pointer" }}>
-              <input
-                type="checkbox"
-                checked={form.dsp_verified}
-                onChange={(e) => setForm({ ...form, dsp_verified: e.target.checked })}
-              />
-              <span>DSP input/output clip indicators clear</span>
-            </label>
-            <label className="row" style={{ marginTop: "0.5rem", cursor: "pointer" }}>
-              <input
-                type="checkbox"
-                checked={form.amps_verified}
-                onChange={(e) => setForm({ ...form, amps_verified: e.target.checked })}
-              />
-              <span>All amplifier gains set below clipping</span>
-            </label>
           </div>
-        </div>
 
-        <label className="field" style={{ marginTop: "0.75rem" }}>
-          Gain Staging Notes
-          <input
-            type="text"
-            placeholder="Optional notes (e.g. Sub amp clip light flickers at 45% gain)"
-            value={form.notes}
-            onChange={(e) => setForm({ ...form, notes: e.target.value })}
-          />
-        </label>
+          <label className="field" style={{ marginTop: "0.65rem" }}>
+            Notes
+            <input
+              type="text"
+              placeholder="Optional notes (e.g. Sub amp clip light flickers at 45% gain)"
+              value={form.notes}
+              onChange={(e) => setForm({ ...form, notes: e.target.value })}
+            />
+          </label>
+        </DetailFlap>
 
-        <div className="row" style={{ marginTop: "1rem", justifyContent: "flex-end" }}>
+        <div className="step-footer">
           <button className="btn" onClick={() => save(false)} disabled={saving}>
             Save Progress
           </button>
-          <button
-            className="btn primary"
-            onClick={() => save(true)}
-            disabled={saving || !(form.head_unit_verified && form.dsp_verified && form.amps_verified)}
-          >
-            Save & Continue to Step 1
+          <button className="btn primary" onClick={() => save(true)} disabled={saving || !allChecked}>
+            Save &amp; Continue →
           </button>
         </div>
       </div>

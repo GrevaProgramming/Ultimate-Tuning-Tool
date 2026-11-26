@@ -241,6 +241,26 @@ export interface PeqBand {
   notes: string;
 }
 
+export interface ChannelHeadroomAudit {
+  channel_id: string;
+  channel_label: string;
+  peq_peak_db: number;
+  channel_gain_db: number;
+  net_peak_db: number;
+  peak_freq_hz: number;
+  exceeds_zero_dbfs: boolean;
+}
+
+export interface SystemHeadroomPlan {
+  safe: boolean;
+  max_net_peak_db: number;
+  limiting_channel_id?: string | null;
+  limiting_channel_label?: string | null;
+  limiting_freq_hz?: number | null;
+  recommended_uniform_trim_db: number;
+  channels: ChannelHeadroomAudit[];
+}
+
 export interface SolveEqResponse {
   channel_id: string;
   target_curve_id: string;
@@ -260,6 +280,9 @@ export interface SolveEqResponse {
   limiting_channel_label?: string | null;
   target_shift_db: number;
   low_end_capped: boolean;
+  electrical_peak_db?: number;
+  electrical_peak_freq_hz?: number;
+  headroom?: SystemHeadroomPlan | null;
 }
 
 export interface SolveAllEqResponse {
@@ -269,6 +292,7 @@ export interface SolveAllEqResponse {
   limiting_channel_id?: string | null;
   limiting_channel_label?: string | null;
   target_shift_db: number;
+  headroom?: SystemHeadroomPlan | null;
   session: TuningSession;
 }
 
@@ -316,6 +340,7 @@ export interface CompareTracesResponse {
   before_peak_ms: number | null;
   after_peak_ms: number | null;
   peak_shift_ms: number | null;
+  warnings?: string[];
 }
 
 export interface SolveApfResponse {
@@ -335,6 +360,7 @@ export interface SolveApfResponse {
   }>;
   dsp_card: DspInstructionCard;
   session: TuningSession;
+  warnings?: string[];
 }
 
 export interface SolvePhaseResponse {
@@ -366,6 +392,7 @@ export interface SolvePhaseResponse {
   }>;
   dsp_card: DspInstructionCard;
   session: TuningSession;
+  warnings?: string[];
 }
 
 export interface IterationSummaryResponse {
@@ -399,6 +426,7 @@ export interface CompareTracesResponse {
   before_peak_ms: number | null;
   after_peak_ms: number | null;
   peak_shift_ms: number | null;
+  warnings?: string[];
 }
 
 export interface SolveApfResponse {
@@ -595,13 +623,14 @@ export const api = {
       }>;
       dsp_card: DspInstructionCard;
       session: TuningSession;
+      warnings?: string[];
     }>(`/api/sessions/${sessionId}/solve/lower-crossovers`, {
       method: "POST",
       body: JSON.stringify({ mic_clipped_by_pair }),
     }),
 
   solveRulerTa: (sessionId: string, distances_cm: Record<string, number>) =>
-    apiFetch<{ delays_ms: Record<string, number>; dsp_card: DspInstructionCard; session: TuningSession }>(
+    apiFetch<{ delays_ms: Record<string, number>; dsp_card: DspInstructionCard; session: TuningSession; warnings?: string[] }>(
       `/api/sessions/${sessionId}/ruler-ta`,
       { method: "POST", body: JSON.stringify({ distances_cm }) }
     ),
@@ -653,6 +682,7 @@ export const api = {
       delays_ms: Record<string, number>;
       dsp_card: DspInstructionCard;
       session: TuningSession;
+      warnings?: string[];
     }>(`/api/sessions/${sessionId}/solve/impulse-ta`, {
       method: "POST",
       body: JSON.stringify({ pass_number, include_midbass }),
@@ -730,6 +760,7 @@ export const api = {
       }>;
       dsp_card: DspInstructionCard;
       session: TuningSession;
+      warnings?: string[];
     }>(`/api/sessions/${sessionId}/solve/upper-crossovers`, { method: "POST" }),
   measurePhase: (
     sessionId: string,
@@ -770,6 +801,14 @@ export const api = {
     }),
   getTuningSheet: (sessionId: string) =>
     apiFetch<{ filename: string; content: string }>(`/api/sessions/${sessionId}/export/tuning-sheet`),
+  getHeadroom: (sessionId: string) => apiFetch<SystemHeadroomPlan>(`/api/sessions/${sessionId}/headroom`),
+  applyHeadroomTrim: (sessionId: string) =>
+    apiFetch<{
+      applied_trim_db: number;
+      headroom: SystemHeadroomPlan;
+      dsp_card: DspInstructionCard;
+      session: TuningSession;
+    }>(`/api/sessions/${sessionId}/headroom/apply-trim`, { method: "POST" }),
   getChannelPeqUrl: (sessionId: string, channelId: string) =>
     `/api/sessions/${sessionId}/export/peq/${encodeURIComponent(channelId)}`,
   getMiniDspBiquadUrl: (sessionId: string, channelId: string, sampleRate = 96000) =>

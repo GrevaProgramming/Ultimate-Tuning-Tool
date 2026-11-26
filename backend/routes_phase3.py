@@ -13,7 +13,9 @@ from pydantic import BaseModel, Field
 from backend.acoustic.crossovers import build_crossover_plot, solve_upper_crossover
 from backend.acoustic.eq_engine import (
     average_fr_traces,
+    compute_system_headroom_plan,
     compute_weakest_speaker_target_shift,
+    evaluate_channel_electrical_peak,
     run_unsmoothed_eq_engine,
 )
 from backend.acoustic.phase import (
@@ -129,6 +131,26 @@ class PeqBandDto(BaseModel):
     notes: str
 
 
+class ChannelHeadroomDto(BaseModel):
+    channel_id: str
+    channel_label: str
+    peq_peak_db: float
+    channel_gain_db: float
+    net_peak_db: float
+    peak_freq_hz: float
+    exceeds_zero_dbfs: bool
+
+
+class SystemHeadroomDto(BaseModel):
+    safe: bool
+    max_net_peak_db: float
+    limiting_channel_id: Optional[str] = None
+    limiting_channel_label: Optional[str] = None
+    limiting_freq_hz: Optional[float] = None
+    recommended_uniform_trim_db: float = 0.0
+    channels: list[ChannelHeadroomDto] = Field(default_factory=list)
+
+
 class SolveEqResponse(BaseModel):
     channel_id: str
     target_curve_id: str
@@ -148,6 +170,9 @@ class SolveEqResponse(BaseModel):
     limiting_channel_label: Optional[str] = None
     target_shift_db: float = 0.0
     low_end_capped: bool = True
+    electrical_peak_db: float = 0.0
+    electrical_peak_freq_hz: float = 1000.0
+    headroom: Optional[SystemHeadroomDto] = None
 
 
 class UpperCrossoverDto(BaseModel):
@@ -165,6 +190,7 @@ class SolveUpperCrossoversResponse(BaseModel):
     analyses: list[UpperCrossoverDto]
     dsp_card: DspInstructionCard
     session: TuningSession
+    warnings: list[str] = Field(default_factory=list)
 
 
 class IntraPairPhaseDto(BaseModel):
@@ -200,6 +226,7 @@ class SolvePhaseResponse(BaseModel):
     inter_pair: list[InterPairPhaseDto]
     dsp_card: DspInstructionCard
     session: TuningSession
+    warnings: list[str] = Field(default_factory=list)
 
 
 class _MockRtaTrigger(SweepTriggerBackend):
@@ -529,6 +556,18 @@ async def solve_unsmoothed_eq(
     session.current_step = max(session.current_step, 7)
     store.save_session(session)
 
+    _peq_pk, ch_net_pk, ch_pk_freq = evaluate_channel_electrical_peak(band_dicts, channel.dsp_state.gain_db)
+    hr_plan = compute_system_headroom_plan(session.channels, session.peq_bands_by_channel)
+    hr_dto = SystemHeadroomDto(
+        safe=hr_plan.safe,
+        max_net_peak_db=hr_plan.max_net_peak_db,
+        limiting_channel_id=hr_plan.limiting_channel_id,
+        limiting_channel_label=hr_plan.limiting_channel_label,
+        limiting_freq_hz=hr_plan.limiting_freq_hz,
+        recommended_uniform_trim_db=hr_plan.recommended_uniform_trim_db,
+        channels=[ChannelHeadroomDto(**asdict(a)) for a in hr_plan.channels],
+    )
+
     card = ManualDspAdapter().format_peq_bands(
         channel_label=channel.label,
         channel_id=channel.id,
@@ -572,6 +611,9 @@ async def solve_unsmoothed_eq(
         limiting_channel_label=limiting_label,
         target_shift_db=target_shift_db,
         low_end_capped=eq_res.low_end_capped,
+        electrical_peak_db=ch_net_pk,
+        electrical_peak_freq_hz=ch_pk_freq,
+        headroom=hr_dto,
     )
 
 
@@ -590,6 +632,7 @@ class SolveAllEqResponse(BaseModel):
     limiting_channel_id: Optional[str] = None
     limiting_channel_label: Optional[str] = None
     target_shift_db: float = 0.0
+    headroom: Optional[SystemHeadroomDto] = None
     session: TuningSession
 
 
@@ -730,8 +773,24 @@ async def solve_all_eq(
     record_change_and_flag_downstream(session, "eq", detail=f"Batch solved {len(solved_ids)} channels")
     session.current_step = max(session.current_step, 7)
     store.save_session(session)
+
+    hr_plan = compute_system_headroom_plan(session.channels, session.peq_bands_by_channel)
+    hr_dto = SystemHeadroomDto(
+        safe=hr_plan.safe,
+        max_net_peak_db=hr_plan.max_net_peak_db,
+        limiting_channel_id=hr_plan.limiting_channel_id,
+        limiting_channel_label=hr_plan.limiting_channel_label,
+        limiting_freq_hz=hr_plan.limiting_freq_hz,
+        recommended_uniform_trim_db=hr_plan.recommended_uniform_trim_db,
+        channels=[ChannelHeadroomDto(**asdict(a)) for a in hr_plan.channels],
+    )
+    by_ch_hr = {a.channel_id: a for a in hr_plan.channels}
     for res in results:
         res.session = session
+        res.headroom = hr_dto
+        if res.channel_id in by_ch_hr:
+            res.electrical_peak_db = by_ch_hr[res.channel_id].net_peak_db
+            res.electrical_peak_freq_hz = by_ch_hr[res.channel_id].peak_freq_hz
 
     return SolveAllEqResponse(
         results=results,
@@ -740,6 +799,7 @@ async def solve_all_eq(
         limiting_channel_id=limiting_id,
         limiting_channel_label=limiting_label,
         target_shift_db=target_shift_db,
+        headroom=hr_dto,
         session=session,
     )
 
@@ -762,6 +822,8 @@ async def solve_upper_crossovers(request: Request, session_id: str) -> SolveUppe
     present_ranks = sorted({_BAND_ORDER.get(ch.driver_type, 1) for ch in session.channels})
     analyses: list[UpperCrossoverDto] = []
     notes_by_id: dict[str, str] = {}
+    warnings: list[str] = []
+    missing_step3_hpf = False
 
     for ch in session.channels:
         rank = _BAND_ORDER.get(ch.driver_type, 1)
@@ -776,6 +838,8 @@ async def solve_upper_crossovers(request: Request, session_id: str) -> SolveUppe
             ]
             any_next = [c for c in session.channels if _BAND_ORDER.get(c.driver_type, 1) == target_rank]
             next_up = (same_side or any_next)[0]
+            if next_up.dsp_state.hpf_hz is None:
+                missing_step3_hpf = True
 
         raw_tr = next(
             (t for t in reversed(traces) if t.channel_id == ch.id and t.stage in (TraceStage.RAW, TraceStage.MMM_EQ) and t.has_fr),
@@ -817,6 +881,11 @@ async def solve_upper_crossovers(request: Request, session_id: str) -> SolveUppe
             )
         )
 
+    if missing_step3_hpf:
+        warnings.append(
+            "Step 3 lower crossovers are not set yet — upper LPFs fell back to driver safety floors. Run Step 3 first for accurate crossover alignment."
+        )
+
     if 6 not in session.completed_steps:
         session.completed_steps.append(6)
     record_change_and_flag_downstream(session, "upper_crossovers")
@@ -824,7 +893,7 @@ async def solve_upper_crossovers(request: Request, session_id: str) -> SolveUppe
     store.save_session(session)
 
     card = ManualDspAdapter().format_upper_crossovers(session.channels, notes_by_id)
-    return SolveUpperCrossoversResponse(analyses=analyses, dsp_card=card, session=session)
+    return SolveUpperCrossoversResponse(analyses=analyses, dsp_card=card, session=session, warnings=warnings)
 
 
 @router.post("/sessions/{session_id}/measure/phase", response_model=MeasureResponse)
@@ -944,6 +1013,14 @@ async def solve_phase_alignment(request: Request, session_id: str) -> SolvePhase
     intra_results: list[IntraPairPhaseResult] = []
     inter_results: list[InterPairPhaseResult] = []
     dsp_rows: list[DspInstructionRow] = []
+    warnings: list[str] = []
+
+    phase_sig = ",".join(f"{cid}:{tr.trace_id}" for cid, tr in sorted(phase_traces.items()))
+    already_applied = session.last_phase_solve_sig == phase_sig
+    if already_applied:
+        warnings.append(
+            "Phase alignment was already applied for these exact sweeps — update your DSP and re-measure Step 8 before solving again."
+        )
 
     # 1. Intra-Pair Phase (Left vs Right)
     pairs: dict[str, list[ChannelConfig]] = {}
@@ -969,10 +1046,11 @@ async def solve_phase_alignment(request: Request, session_id: str) -> SolvePhase
             )
             if res is not None:
                 intra_results.append(res)
-                if res.invert_right_polarity:
-                    right.dsp_state.inverted = not right.dsp_state.inverted
-                if abs(res.recommended_delay_tweak_ms) >= 0.02:
-                    right.dsp_state.delay_ms = max(0.0, round(right.dsp_state.delay_ms + res.recommended_delay_tweak_ms, 2))
+                if not already_applied:
+                    if res.invert_right_polarity:
+                        right.dsp_state.inverted = not right.dsp_state.inverted
+                    if abs(res.recommended_delay_tweak_ms) >= 0.02:
+                        right.dsp_state.delay_ms = max(0.0, round(right.dsp_state.delay_ms + res.recommended_delay_tweak_ms, 2))
                 dsp_rows.append(
                     DspInstructionRow(
                         id=f"intra_{pk}",
@@ -1016,11 +1094,12 @@ async def solve_phase_alignment(request: Request, session_id: str) -> SolvePhase
         )
         if inter is not None:
             inter_results.append(inter)
-            for lc in low_chs:
-                if inter.invert_lower_polarity:
-                    lc.dsp_state.inverted = not lc.dsp_state.inverted
-                if abs(inter.recommended_delay_tweak_ms) >= 0.02:
-                    lc.dsp_state.delay_ms = max(0.0, round(lc.dsp_state.delay_ms + inter.recommended_delay_tweak_ms, 2))
+            if not already_applied:
+                for lc in low_chs:
+                    if inter.invert_lower_polarity:
+                        lc.dsp_state.inverted = not lc.dsp_state.inverted
+                    if abs(inter.recommended_delay_tweak_ms) >= 0.02:
+                        lc.dsp_state.delay_ms = max(0.0, round(lc.dsp_state.delay_ms + inter.recommended_delay_tweak_ms, 2))
             dsp_rows.append(
                 DspInstructionRow(
                     id=f"inter_{low_pk}_{high_pk}",
@@ -1035,11 +1114,13 @@ async def solve_phase_alignment(request: Request, session_id: str) -> SolvePhase
                 )
             )
 
-    if 8 not in session.completed_steps:
-        session.completed_steps.append(8)
-    session.dirty_steps = [s for s in session.dirty_steps if s != 8]
-    record_change_and_flag_downstream(session, "phase")
-    store.save_session(session)
+    if not already_applied:
+        session.last_phase_solve_sig = phase_sig
+        if 8 not in session.completed_steps:
+            session.completed_steps.append(8)
+        session.dirty_steps = [s for s in session.dirty_steps if s != 8]
+        record_change_and_flag_downstream(session, "phase")
+        store.save_session(session)
 
     card = ManualDspAdapter().format_phase_alignment(dsp_rows)
     return SolvePhaseResponse(
@@ -1077,4 +1158,5 @@ async def solve_phase_alignment(request: Request, session_id: str) -> SolvePhase
         ],
         dsp_card=card,
         session=session,
+        warnings=warnings,
     )

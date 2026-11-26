@@ -5,9 +5,12 @@ import {
   FullSystemVerifyResponse,
   IterationSummaryResponse,
   SolveApfResponse,
+  SystemHeadroomPlan,
   TuningSession,
 } from "../api/client";
 import { AcousticChart } from "../components/AcousticChart";
+import { DetailFlap, StepHeader } from "../components/Disclosure";
+import { HeadroomBar } from "../components/HeadroomBar";
 import { ManualDspCard } from "../components/ManualDspCard";
 import { MicDisciplineBanner } from "../components/MicDisciplineBanner";
 
@@ -18,7 +21,10 @@ interface Props {
   onJumpToStep: (step: number) => void;
 }
 
+type HubTab = "verify" | "overrides" | "compare" | "apf";
+
 export function Step9IterationHub({ session, useMock, onSessionUpdate, onJumpToStep }: Props) {
+  const [tab, setTab] = useState<HubTab>("verify");
   const [summary, setSummary] = useState<IterationSummaryResponse | null>(null);
   const [beforeId, setBeforeId] = useState<string>("");
   const [afterId, setAfterId] = useState<string>("");
@@ -26,10 +32,12 @@ export function Step9IterationHub({ session, useMock, onSessionUpdate, onJumpToS
   const [apfPair, setApfPair] = useState<string>("");
   const [apfRes, setApfRes] = useState<SolveApfResponse | null>(null);
   const [verifyRes, setVerifyRes] = useState<FullSystemVerifyResponse | null>(null);
+  const [headroom, setHeadroom] = useState<SystemHeadroomPlan | null>(null);
   const [tuningSheet, setTuningSheet] = useState<{ filename: string; content: string } | null>(null);
   const [dspEdits, setDspEdits] = useState<
     Record<string, { hpf: string; lpf: string; delay: string; gain: string; inverted: boolean }>
   >({});
+  const [savedOverrideId, setSavedOverrideId] = useState<string | null>(null);
   const [busy, setBusy] = useState(false);
   const [err, setErr] = useState<string | null>(null);
 
@@ -58,6 +66,7 @@ export function Step9IterationHub({ session, useMock, onSessionUpdate, onJumpToS
     }
     setDspEdits(init);
     loadSummary().catch(() => {});
+    api.getHeadroom(session.session_id).then(setHeadroom).catch(() => {});
   }, [session.session_id, session.channels, session.dirty_steps.length, session.completed_steps.length]);
 
   const handleVerifyFullSystem = async () => {
@@ -93,12 +102,15 @@ export function Step9IterationHub({ session, useMock, onSessionUpdate, onJumpToS
         inverted: ed.inverted,
       });
       onSessionUpdate(updated);
+      setSavedOverrideId(channelId);
+      window.setTimeout(() => setSavedOverrideId((cur) => (cur === channelId ? null : cur)), 2000);
     } catch (ex) {
       setErr(ex instanceof Error ? ex.message : String(ex));
     }
   };
 
   const handleLoadTuningSheet = async () => {
+    if (tuningSheet) return;
     setErr(null);
     try {
       const sheet = await api.getTuningSheet(session.session_id);
@@ -140,394 +152,418 @@ export function Step9IterationHub({ session, useMock, onSessionUpdate, onJumpToS
   const stereoPairs = [...new Set(session.channels.filter((c) => c.side === "left").map((c) => c.pair_key))];
 
   return (
-    <div style={{ display: "flex", flexDirection: "column", gap: "1rem" }}>
-      <div className="card">
-        <div className="row" style={{ justifyContent: "space-between" }}>
-          <div>
-            <h2>Final Full-System Verification MMM (All Speakers Unmuted)</h2>
-            <p className="muted">
-              Unmute ALL speakers and run a combined Moving Mic Method capture around your head &amp; ears to verify
-              your completed tune against <code>{session.selected_target_curve_id}</code>.
-            </p>
-          </div>
-          <button className="btn primary" onClick={handleVerifyFullSystem} disabled={busy}>
-            {busy ? "Capturing Full Car..." : "Run Full-System Verification MMM"}
-          </button>
-        </div>
-
-        <div style={{ marginTop: "0.75rem" }}>
-          <MicDisciplineBanner
-            technique="Moving Mic Method (MMM)"
-            muteOthers={false}
-            volumeLockReminder
-            volumeHint="ALL SPEAKERS UNMUTED | Moderate-to-Loud Volume (~30 avg)"
-            instruction="Verify crossovers, delays, polarities, and PEQ bands are loaded in your DSP, unmute every speaker, and slowly swirl the mic around the listening zone."
-          />
-        </div>
-
-        {verifyRes && (
-          <div style={{ marginTop: "0.85rem", display: "flex", flexDirection: "column", gap: "0.65rem" }}>
-            <div className="row" style={{ gap: "0.5rem" }}>
-              <span className={`badge ${verifyRes.passed ? "ok" : "warn"}`}>
-                {verifyRes.passed ? "VERIFIED PASS" : "Needs Attention"} — Target RMS Error:{" "}
-                {verifyRes.target_rms_db.toFixed(2)} dB
-              </span>
-              {verifyRes.snr_check?.baseline_available && (
-                <span className={`badge ${verifyRes.snr_check.passed ? "ok" : "warn"}`}>
-                  SNR +{verifyRes.snr_check.snr_margin_db?.toFixed(1) ?? "?"} dB
-                </span>
-              )}
-            </div>
-            {verifyRes.snr_check?.warning && <div className="banner warn">{verifyRes.snr_check.warning}</div>}
-            {verifyRes.crossover_warnings.map((w, i) => (
-              <div key={`xo-${i}`} className="banner warn">
-                {w}
-              </div>
-            ))}
-            {verifyRes.lr_balance_warnings.map((w, i) => (
-              <div key={`lr-${i}`} className="banner warn">
-                {w}
-              </div>
-            ))}
-            <AcousticChart
-              plot={null}
-              mode="fr"
-              freqsOverrideHz={verifyRes.frequencies_hz}
-              rawOverrideDb={verifyRes.measured_db}
-              targetDb={verifyRes.target_db}
-            />
-          </div>
-        )}
-      </div>
-
-      <div className="card">
-        <div className="row" style={{ justifyContent: "space-between" }}>
-          <div>
-            <h2>Export DSP Presets (.txt / MiniDSP / Helix .afpx / .zip) &amp; Tuning Sheet</h2>
-            <p className="muted">
-              Download an all-in-one bundle containing REW Generic PEQ `.txt`, MiniDSP 48k/96k biquads, Helix `.afpx`
-              channel presets, and your printable Full-Car Tuning Sheet.
-            </p>
-          </div>
-          <div className="row" style={{ gap: "0.5rem" }}>
-            <a className="btn primary" href={api.getAllPeqZipUrl(session.session_id)} download>
-              Download All DSP Formats (.zip)
-            </a>
-            <a className="btn" href={api.getSessionBackupUrl(session.session_id)} download>
-              Backup Project (.utt.zip)
-            </a>
-            <button className="btn" onClick={handleLoadTuningSheet}>
-              View Tuning Sheet
-            </button>
-            {tuningSheet && (
-              <>
-                <button className="btn" onClick={() => navigator.clipboard?.writeText(tuningSheet.content)}>
-                  Copy Sheet
-                </button>
-                <button className="btn" onClick={() => window.print()}>
-                  Print Sheet
-                </button>
-              </>
-            )}
-          </div>
-        </div>
-        {tuningSheet && (
-          <pre
-            style={{
-              marginTop: "0.75rem",
-              padding: "0.85rem",
-              background: "var(--bg-elevated)",
-              borderRadius: "8px",
-              overflowX: "auto",
-              fontSize: "0.78rem",
-              lineHeight: 1.45,
-            }}
-          >
-            {tuningSheet.content}
-          </pre>
-        )}
-      </div>
-
-      <div className="card">
-        <h2>Actual Entered DSP Values (Manual Override)</h2>
-        <p className="muted">
-          If your DSP steps to slightly different frequencies or delays (e.g. 80 Hz instead of 78 Hz), enter the actual
-          hardware values below so downstream Steps 6–9 stay accurate.
-        </p>
-        <div style={{ display: "flex", flexDirection: "column", gap: "0.5rem", marginTop: "0.75rem" }}>
-          {session.channels.map((ch) => {
-            const ed = dspEdits[ch.id] || {
-              hpf: "",
-              lpf: "",
-              delay: "0.00",
-              gain: "0.0",
-              inverted: false,
-            };
-            return (
-              <div
-                key={ch.id}
-                className="row"
-                style={{
-                  justifyContent: "space-between",
-                  padding: "0.55rem 0.75rem",
-                  background: "var(--bg-elevated)",
-                  borderRadius: "8px",
-                  border: "1px solid var(--border)",
-                  gap: "0.5rem",
-                  flexWrap: "wrap",
-                }}
+    <div style={{ display: "flex", flexDirection: "column", gap: "0.85rem" }}>
+      <div className="card" style={{ display: "flex", flexDirection: "column", gap: "0.9rem" }}>
+        <StepHeader
+          step={9}
+          title="Verification & Export Hub"
+          action="Run a combined full-car MMM check, export your DSP presets, or jump back to refine any step."
+          right={
+            <div className="utt-tabs" role="tablist" aria-label="Verification and Export Views">
+              <button
+                type="button"
+                role="tab"
+                aria-selected={tab === "verify"}
+                className={`utt-tab ${tab === "verify" ? "active" : ""}`}
+                onClick={() => setTab("verify")}
               >
-                <strong style={{ minWidth: "155px" }}>{ch.label}</strong>
-                <label className="field" style={{ flexDirection: "row", alignItems: "center", gap: "0.3rem" }}>
-                  HPF
-                  <input
-                    type="number"
-                    step="1"
-                    value={ed.hpf}
-                    placeholder="OFF"
-                    onChange={(e) => setDspEdits({ ...dspEdits, [ch.id]: { ...ed, hpf: e.target.value } })}
-                    style={{ width: "74px" }}
-                  />
-                </label>
-                <label className="field" style={{ flexDirection: "row", alignItems: "center", gap: "0.3rem" }}>
-                  LPF
-                  <input
-                    type="number"
-                    step="1"
-                    value={ed.lpf}
-                    placeholder="OFF"
-                    onChange={(e) => setDspEdits({ ...dspEdits, [ch.id]: { ...ed, lpf: e.target.value } })}
-                    style={{ width: "74px" }}
-                  />
-                </label>
-                <label className="field" style={{ flexDirection: "row", alignItems: "center", gap: "0.3rem" }}>
-                  Delay ms
-                  <input
-                    type="number"
-                    step="0.02"
-                    value={ed.delay}
-                    onChange={(e) => setDspEdits({ ...dspEdits, [ch.id]: { ...ed, delay: e.target.value } })}
-                    style={{ width: "74px" }}
-                  />
-                </label>
-                <label className="field" style={{ flexDirection: "row", alignItems: "center", gap: "0.3rem" }}>
-                  Gain dB
-                  <input
-                    type="number"
-                    step="0.5"
-                    value={ed.gain}
-                    onChange={(e) => setDspEdits({ ...dspEdits, [ch.id]: { ...ed, gain: e.target.value } })}
-                    style={{ width: "68px" }}
-                  />
-                </label>
-                <label style={{ display: "inline-flex", alignItems: "center", gap: "0.3rem", fontSize: "0.82rem" }}>
-                  <input
-                    type="checkbox"
-                    checked={ed.inverted}
-                    onChange={(e) => setDspEdits({ ...dspEdits, [ch.id]: { ...ed, inverted: e.target.checked } })}
-                  />
-                  Invert
-                </label>
-                <button className="btn" onClick={() => handleSaveDspOverride(ch.id)}>
-                  Save
-                </button>
+                Verify &amp; Export
+              </button>
+              <button
+                type="button"
+                role="tab"
+                aria-selected={tab === "overrides"}
+                className={`utt-tab ${tab === "overrides" ? "active" : ""}`}
+                onClick={() => setTab("overrides")}
+              >
+                DSP Overrides
+              </button>
+              <button
+                type="button"
+                role="tab"
+                aria-selected={tab === "compare"}
+                className={`utt-tab ${tab === "compare" ? "active" : ""}`}
+                onClick={() => setTab("compare")}
+              >
+                Compare &amp; History
+              </button>
+              <button
+                type="button"
+                role="tab"
+                aria-selected={tab === "apf"}
+                className={`utt-tab ${tab === "apf" ? "active" : ""}`}
+                onClick={() => setTab("apf")}
+              >
+                APF Optimizer
+              </button>
+            </div>
+          }
+        />
+
+        {err && <div className="banner danger">{err}</div>}
+
+        {tab === "verify" && (
+          <div style={{ display: "flex", flexDirection: "column", gap: "0.85rem" }}>
+            <MicDisciplineBanner
+              technique="Moving Mic Method (MMM)"
+              muteOthers={false}
+              volumeLockReminder
+              volumeHint="ALL SPEAKERS UNMUTED (~30 avg)"
+              instruction="Confirm all crossovers, delays, polarities, and PEQs are loaded in your DSP, unmute every speaker, and slowly swirl the mic around the listening zone."
+            />
+
+            <div className="ch-row">
+              <div>
+                <strong>Full-System Verification MMM</strong>
+                <div className="muted" style={{ fontSize: "0.82rem" }}>
+                  Verifies your combined tune against <code>{session.selected_target_curve_id}</code>
+                </div>
               </div>
-            );
-          })}
-        </div>
-      </div>
+              <button className="btn primary" onClick={handleVerifyFullSystem} disabled={busy}>
+                {busy ? "Capturing..." : "Run Verification MMM"}
+              </button>
+            </div>
 
-      <div className="card">
-        <h2>Step 9: Iteration Hub &amp; Dependency Dashboard</h2>
-        <p className="muted">
-          Car audio tuning is iterative. Jump into any stage to run Pass N+1 without losing history. Any downstream
-          stage affected by an upstream edit is flagged automatically.
-        </p>
-
-        {summary && (
-          <div className="grid-2" style={{ marginTop: "0.85rem" }}>
-            {summary.steps
-              .filter((s) => s.step_id >= 2)
-              .map((st) => (
-                <div
-                  key={st.step_id}
-                  className="row"
-                  style={{
-                    justifyContent: "space-between",
-                    padding: "0.65rem 0.85rem",
-                    borderRadius: "8px",
-                    background: "var(--bg-elevated)",
-                    border: `1px solid ${st.dirty ? "var(--warn)" : "var(--border)"}`,
-                  }}
-                >
-                  <div>
-                    <strong>
-                      Step {st.step_id}: {st.title}
-                    </strong>
-                    <div className="muted" style={{ fontSize: "0.8rem" }}>
-                      {st.trace_count} captured trace(s)
-                    </div>
+            {verifyRes && (
+              <div style={{ display: "flex", flexDirection: "column", gap: "0.6rem" }}>
+                <div className="row" style={{ gap: "0.45rem" }}>
+                  <span className={`badge ${verifyRes.passed ? "ok" : "warn"}`}>
+                    {verifyRes.passed ? "VERIFIED PASS" : "Needs Attention"} · RMS {verifyRes.target_rms_db.toFixed(2)} dB
+                  </span>
+                  {verifyRes.snr_check?.baseline_available && (
+                    <span className={`badge ${verifyRes.snr_check.passed ? "ok" : "warn"}`}>
+                      SNR +{verifyRes.snr_check.snr_margin_db?.toFixed(1) ?? "?"} dB
+                    </span>
+                  )}
+                </div>
+                {verifyRes.snr_check?.warning && <div className="banner warn">{verifyRes.snr_check.warning}</div>}
+                {verifyRes.crossover_warnings.map((w, i) => (
+                  <div key={`xo-${i}`} className="banner warn">
+                    {w}
                   </div>
-                  <div className="row">
-                    {st.dirty ? (
-                      <span className="badge warn">Needs Re-check</span>
-                    ) : st.completed ? (
-                      <span className="badge ok">Verified</span>
-                    ) : (
-                      <span className="badge muted">Pending</span>
-                    )}
-                    <button className="btn" onClick={() => onJumpToStep(st.step_id)}>
-                      Refine
+                ))}
+                {verifyRes.lr_balance_warnings.map((w, i) => (
+                  <div key={`lr-${i}`} className="banner warn">
+                    {w}
+                  </div>
+                ))}
+                <AcousticChart
+                  plot={null}
+                  mode="fr"
+                  freqsOverrideHz={verifyRes.frequencies_hz}
+                  rawOverrideDb={verifyRes.measured_db}
+                  targetDb={verifyRes.target_db}
+                />
+              </div>
+            )}
+
+            <hr className="divider" />
+
+            <HeadroomBar
+              sessionId={session.session_id}
+              headroom={headroom}
+              onHeadroomUpdate={setHeadroom}
+              onSessionUpdate={onSessionUpdate}
+            />
+
+            <div className="ch-row">
+              <div>
+                <strong>Export DSP Presets &amp; Backup</strong>
+                <div className="muted" style={{ fontSize: "0.82rem" }}>
+                  REW PEQ (.txt), MiniDSP (48k/96k), Helix (.afpx), &amp; full-car tuning sheet
+                </div>
+              </div>
+              <div className="row" style={{ gap: "0.45rem" }}>
+                <a className="btn primary" href={api.getAllPeqZipUrl(session.session_id)} download>
+                  Download All Formats (.zip)
+                </a>
+                <a className="btn" href={api.getSessionBackupUrl(session.session_id)} download>
+                  Backup (.utt.zip)
+                </a>
+              </div>
+            </div>
+
+            <details
+              className="utt-flap"
+              onToggle={(e) => {
+                if ((e.currentTarget as HTMLDetailsElement).open) handleLoadTuningSheet();
+              }}
+            >
+              <summary>
+                <span>Full-Car Tuning Sheet</span>
+                <span className="flap-badge">Printable / Copyable</span>
+              </summary>
+              <div className="utt-flap-body">
+                {tuningSheet ? (
+                  <>
+                    <div className="row" style={{ justifyContent: "flex-end", marginBottom: "0.5rem" }}>
+                      <button
+                        className="btn sm"
+                        onClick={() => navigator.clipboard?.writeText(tuningSheet.content)}
+                      >
+                        Copy Sheet
+                      </button>
+                      <button className="btn sm" onClick={() => window.print()}>
+                        Print
+                      </button>
+                    </div>
+                    <pre
+                      className="mono"
+                      style={{
+                        margin: 0,
+                        padding: "0.75rem",
+                        background: "var(--bg-input)",
+                        border: "1px solid var(--border-hairline)",
+                        borderRadius: "5px",
+                        overflowX: "auto",
+                        fontSize: "0.76rem",
+                        lineHeight: 1.45,
+                      }}
+                    >
+                      {tuningSheet.content}
+                    </pre>
+                  </>
+                ) : (
+                  <div className="muted">Loading tuning sheet...</div>
+                )}
+              </div>
+            </details>
+          </div>
+        )}
+
+        {tab === "overrides" && (
+          <div style={{ display: "flex", flexDirection: "column", gap: "0.6rem" }}>
+            <p className="muted" style={{ margin: 0 }}>
+              If your hardware DSP steps to slightly different values (e.g. 80 Hz instead of 78 Hz), record the exact
+              entered settings so downstream math matches.
+            </p>
+            {session.channels.map((ch) => {
+              const ed = dspEdits[ch.id] || {
+                hpf: "",
+                lpf: "",
+                delay: "0.00",
+                gain: "0.0",
+                inverted: false,
+              };
+              return (
+                <div key={ch.id} className="ch-row">
+                  <strong style={{ minWidth: "150px" }}>{ch.label}</strong>
+                  <div className="row" style={{ gap: "0.5rem" }}>
+                    <label className="row" style={{ gap: "0.25rem", fontSize: "0.78rem", color: "var(--text-muted)" }}>
+                      HPF
+                      <input
+                        type="number"
+                        step="1"
+                        value={ed.hpf}
+                        placeholder="OFF"
+                        onChange={(e) => setDspEdits({ ...dspEdits, [ch.id]: { ...ed, hpf: e.target.value } })}
+                        style={{ width: "68px" }}
+                      />
+                    </label>
+                    <label className="row" style={{ gap: "0.25rem", fontSize: "0.78rem", color: "var(--text-muted)" }}>
+                      LPF
+                      <input
+                        type="number"
+                        step="1"
+                        value={ed.lpf}
+                        placeholder="OFF"
+                        onChange={(e) => setDspEdits({ ...dspEdits, [ch.id]: { ...ed, lpf: e.target.value } })}
+                        style={{ width: "68px" }}
+                      />
+                    </label>
+                    <label className="row" style={{ gap: "0.25rem", fontSize: "0.78rem", color: "var(--text-muted)" }}>
+                      ms
+                      <input
+                        type="number"
+                        step="0.02"
+                        value={ed.delay}
+                        onChange={(e) => setDspEdits({ ...dspEdits, [ch.id]: { ...ed, delay: e.target.value } })}
+                        style={{ width: "70px" }}
+                      />
+                    </label>
+                    <label className="row" style={{ gap: "0.25rem", fontSize: "0.78rem", color: "var(--text-muted)" }}>
+                      dB
+                      <input
+                        type="number"
+                        step="0.5"
+                        value={ed.gain}
+                        onChange={(e) => setDspEdits({ ...dspEdits, [ch.id]: { ...ed, gain: e.target.value } })}
+                        style={{ width: "64px" }}
+                      />
+                    </label>
+                    <label className="row" style={{ gap: "0.25rem", fontSize: "0.78rem" }}>
+                      <input
+                        type="checkbox"
+                        checked={ed.inverted}
+                        onChange={(e) => setDspEdits({ ...dspEdits, [ch.id]: { ...ed, inverted: e.target.checked } })}
+                      />
+                      Inv
+                    </label>
+                    <button className="btn sm" onClick={() => handleSaveDspOverride(ch.id)}>
+                      {savedOverrideId === ch.id ? "Saved" : "Save"}
                     </button>
                   </div>
                 </div>
-              ))}
+              );
+            })}
           </div>
         )}
 
-        {summary && summary.change_log.length > 0 && (
-          <div className="card" style={{ background: "var(--bg-elevated)", marginTop: "0.85rem" }}>
-            <h3>Recent Change &amp; Dependency Log</h3>
-            {summary.change_log.slice(0, 6).map((entry, idx) => (
-              <div key={idx} className="muted" style={{ fontSize: "0.83rem", marginTop: "0.2rem" }}>
-                • {entry.summary}
-              </div>
-            ))}
-          </div>
-        )}
-      </div>
-
-      <div className="card">
-        <h2>Before vs. After Delta Comparison</h2>
-        <p className="muted">
-          Compare any two saved passes (e.g., Raw Pass 1 vs. MMM Pass 2, or Impulse TA Pass 1 vs. Pass 2).
-        </p>
-
-        <div className="row" style={{ marginTop: "0.75rem" }}>
-          <label className="field" style={{ flex: "1 1 220px" }}>
-            Before Trace
-            <select value={beforeId} onChange={(e) => setBeforeId(e.target.value)}>
-              {summary?.traces.map((t) => (
-                <option key={t.trace_id} value={t.trace_id}>
-                  {t.label}
-                </option>
-              ))}
-            </select>
-          </label>
-          <label className="field" style={{ flex: "1 1 220px" }}>
-            After Trace
-            <select value={afterId} onChange={(e) => setAfterId(e.target.value)}>
-              {summary?.traces.map((t) => (
-                <option key={t.trace_id} value={t.trace_id}>
-                  {t.label}
-                </option>
-              ))}
-            </select>
-          </label>
-          <button className="btn primary" onClick={handleCompare} disabled={busy || !beforeId || !afterId}>
-            Compare Delta
-          </button>
-        </div>
-
-        {err && (
-          <div className="banner danger" style={{ marginTop: "0.75rem" }}>
-            {err}
-          </div>
-        )}
-
-        {compare && (
-          <div style={{ marginTop: "0.85rem", display: "flex", flexDirection: "column", gap: "0.65rem" }}>
+        {tab === "compare" && (
+          <div style={{ display: "flex", flexDirection: "column", gap: "0.85rem" }}>
             <div className="row">
-              {compare.target_rms_improvement_db !== null && (
-                <span className={`badge ${compare.target_rms_improvement_db >= 0 ? "ok" : "warn"}`}>
-                  Target Error RMS: {compare.before_target_rms_db} dB → {compare.after_target_rms_db} dB (
-                  {compare.target_rms_improvement_db >= 0 ? "-" : "+"}
-                  {Math.abs(compare.target_rms_improvement_db).toFixed(2)} dB)
-                </span>
-              )}
-              {compare.before_mean_phase_abs_deg !== null && compare.after_mean_phase_abs_deg !== null && (
-                <span className="badge muted">
-                  Mean |Phase|: {compare.before_mean_phase_abs_deg}° → {compare.after_mean_phase_abs_deg}°
-                </span>
-              )}
-              {compare.peak_shift_ms !== null && (
-                <span className="badge muted">
-                  Impulse Peak: {compare.before_peak_ms} ms → {compare.after_peak_ms} ms (Δ{" "}
-                  {compare.peak_shift_ms >= 0 ? "+" : ""}
-                  {compare.peak_shift_ms} ms)
-                </span>
-              )}
+              <label className="field" style={{ flex: "1 1 200px" }}>
+                Before Trace
+                <select value={beforeId} onChange={(e) => setBeforeId(e.target.value)}>
+                  {summary?.traces.map((t) => (
+                    <option key={t.trace_id} value={t.trace_id}>
+                      {t.label}
+                    </option>
+                  ))}
+                </select>
+              </label>
+              <label className="field" style={{ flex: "1 1 200px" }}>
+                After Trace
+                <select value={afterId} onChange={(e) => setAfterId(e.target.value)}>
+                  {summary?.traces.map((t) => (
+                    <option key={t.trace_id} value={t.trace_id}>
+                      {t.label}
+                    </option>
+                  ))}
+                </select>
+              </label>
+              <button className="btn primary" onClick={handleCompare} disabled={busy || !beforeId || !afterId}>
+                Compare
+              </button>
             </div>
-            <AcousticChart
-              plot={null}
-              mode="delta"
-              freqsOverrideHz={compare.frequencies_hz}
-              rawOverrideDb={compare.before_fr_db}
-              predictedDb={compare.after_fr_db}
-              targetDb={compare.target_db}
-            />
-          </div>
-        )}
-      </div>
 
-      <div className="card">
-        <div className="row" style={{ justifyContent: "space-between" }}>
-          <div>
-            <h2>
-              Optional Advanced Pass: All-Pass Filter (APF) Optimizer{" "}
-              <span className="badge warn">Advanced / Optional</span>
-            </h2>
-            <p className="muted">
-              Strips linear time-delay phase slope first, then computes <code>Phase L - Phase R</code> post-EQ to solve
-              1st- or 2nd-order APF frequency &amp; Q for localized phase mismatches that delay alone cannot fix. Basic
-              DSPs may not support APFs.
-            </p>
-          </div>
-        </div>
-
-        <div className="row" style={{ marginTop: "0.75rem" }}>
-          <label className="field">
-            Stereo Pair
-            <select value={apfPair} onChange={(e) => setApfPair(e.target.value)}>
-              <option value="">All Stereo Pairs</option>
-              {stereoPairs.map((pk) => (
-                <option key={pk} value={pk}>
-                  {pk}
-                </option>
-              ))}
-            </select>
-          </label>
-          <button className="btn primary" onClick={handleSolveApf} disabled={busy}>
-            Optimize L/R All-Pass Filters
-          </button>
-        </div>
-
-        {apfRes && (
-          <div style={{ marginTop: "0.85rem", display: "flex", flexDirection: "column", gap: "0.75rem" }}>
-            {apfRes.recommendations.map((r) => (
-              <div key={r.pair_key} className="card" style={{ background: "var(--bg-elevated)" }}>
-                <div className="row" style={{ justifyContent: "space-between" }}>
-                  <strong>
-                    {r.pair_key} → {r.target_channel_id}
-                  </strong>
-                  <span className="badge ok">
-                    RMS Phase Error: {r.rms_phase_error_before_deg}° → {r.rms_phase_error_after_deg}° | Delay Stripped:{" "}
-                    {r.linear_delay_stripped_ms.toFixed(2)} ms
-                  </span>
+            {compare && (
+              <div style={{ display: "flex", flexDirection: "column", gap: "0.55rem" }}>
+                {compare.warnings?.map((w, i) => (
+                  <div key={`cmp-w-${i}`} className="banner warn">
+                    {w}
+                  </div>
+                ))}
+                <div className="row" style={{ gap: "0.45rem" }}>
+                  {compare.target_rms_improvement_db !== null && (
+                    <span className={`badge ${compare.target_rms_improvement_db >= 0 ? "ok" : "warn"}`}>
+                      Target RMS {compare.before_target_rms_db} → {compare.after_target_rms_db} dB
+                    </span>
+                  )}
+                  {compare.before_mean_phase_abs_deg !== null && compare.after_mean_phase_abs_deg !== null && (
+                    <span className="badge muted">
+                      |Phase| {compare.before_mean_phase_abs_deg}° → {compare.after_mean_phase_abs_deg}°
+                    </span>
+                  )}
+                  {compare.peak_shift_ms !== null && (
+                    <span className="badge muted">
+                      Peak Δ {compare.peak_shift_ms >= 0 ? "+" : ""}
+                      {compare.peak_shift_ms} ms
+                    </span>
+                  )}
                 </div>
-                <p className="muted" style={{ marginTop: "0.35rem" }}>
-                  {r.guidance}
-                </p>
                 <AcousticChart
                   plot={null}
                   mode="delta"
-                  freqsOverrideHz={r.frequencies_hz}
-                  phaseDeltaBefore={r.phase_diff_before_deg}
-                  phaseDeltaAfter={r.phase_diff_after_deg}
+                  freqsOverrideHz={compare.frequencies_hz}
+                  rawOverrideDb={compare.before_fr_db}
+                  predictedDb={compare.after_fr_db}
+                  targetDb={compare.target_db}
                 />
               </div>
-            ))}
-            <ManualDspCard card={apfRes.dsp_card} />
+            )}
+
+            <hr className="divider" />
+
+            {summary && (
+              <div className="grid-2">
+                {summary.steps
+                  .filter((s) => s.step_id >= 2)
+                  .map((st) => (
+                    <div key={st.step_id} className={`ch-row ${st.dirty ? "warn" : ""}`}>
+                      <div>
+                        <strong>
+                          {String(st.step_id).padStart(2, "0")} · {st.title}
+                        </strong>
+                        <div className="muted mono" style={{ fontSize: "0.75rem" }}>
+                          {st.trace_count} trace(s)
+                        </div>
+                      </div>
+                      <div className="row" style={{ gap: "0.4rem" }}>
+                        {st.dirty ? (
+                          <span className="badge warn">Recheck</span>
+                        ) : st.completed ? (
+                          <span className="badge ok">Done</span>
+                        ) : null}
+                        <button className="btn sm" onClick={() => onJumpToStep(st.step_id)}>
+                          Open
+                        </button>
+                      </div>
+                    </div>
+                  ))}
+              </div>
+            )}
+
+            {summary && summary.change_log.length > 0 && (
+              <DetailFlap summary="Recent Change Log" badge={`${summary.change_log.length} entries`}>
+                {summary.change_log.slice(0, 8).map((entry, idx) => (
+                  <div key={idx} className="muted" style={{ fontSize: "0.81rem", marginTop: "0.2rem" }}>
+                    • {entry.summary}
+                  </div>
+                ))}
+              </DetailFlap>
+            )}
+          </div>
+        )}
+
+        {tab === "apf" && (
+          <div style={{ display: "flex", flexDirection: "column", gap: "0.75rem" }}>
+            <p className="muted" style={{ margin: 0 }}>
+              Optional advanced pass for DSPs supporting All-Pass Filters (1st/2nd order) to tighten localized L/R
+              phase mismatches that delay alone cannot solve.
+            </p>
+
+            <div className="row">
+              <select aria-label="APF stereo pair" value={apfPair} onChange={(e) => setApfPair(e.target.value)}>
+                <option value="">All Stereo Pairs</option>
+                {stereoPairs.map((pk) => (
+                  <option key={pk} value={pk}>
+                    {pk}
+                  </option>
+                ))}
+              </select>
+              <button className="btn primary" onClick={handleSolveApf} disabled={busy}>
+                Optimize All-Pass Filters
+              </button>
+            </div>
+
+            {apfRes && (
+              <div style={{ display: "flex", flexDirection: "column", gap: "0.75rem" }}>
+                {apfRes.recommendations.map((r) => (
+                  <div key={r.pair_key} className="card sub">
+                    <div className="row" style={{ justifyContent: "space-between", marginBottom: "0.45rem" }}>
+                      <strong>
+                        {r.pair_key} → {r.target_channel_id}
+                      </strong>
+                      <span className="badge ok">
+                        RMS {r.rms_phase_error_before_deg}° → {r.rms_phase_error_after_deg}°
+                      </span>
+                    </div>
+                    <p className="muted" style={{ margin: "0 0 0.55rem", fontSize: "0.82rem" }}>
+                      {r.guidance}
+                    </p>
+                    <AcousticChart
+                      plot={null}
+                      mode="delta"
+                      freqsOverrideHz={r.frequencies_hz}
+                      phaseDeltaBefore={r.phase_diff_before_deg}
+                      phaseDeltaAfter={r.phase_diff_after_deg}
+                    />
+                  </div>
+                ))}
+                <ManualDspCard card={apfRes.dsp_card} />
+              </div>
+            )}
           </div>
         )}
       </div>

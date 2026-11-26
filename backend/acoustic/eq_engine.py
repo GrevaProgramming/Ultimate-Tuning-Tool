@@ -3,11 +3,15 @@
 from __future__ import annotations
 
 from dataclasses import dataclass, field
-from typing import Any, Optional
+import math
+from typing import Any, Optional, TYPE_CHECKING
 
 import numpy as np
 
 from backend.acoustic.targets import evaluate_target_curve
+
+if TYPE_CHECKING:
+    from backend.session.models import ChannelConfig
 
 HARD_MAX_BOOST_DB = 6.0
 
@@ -100,24 +104,43 @@ def average_fr_traces(
         f0, m0, p0 = traces[0]
         return f0, m0, (p0 if p0 is not None else [])
 
-    lo = max(float(min(t[0])) for t in traces if t[0])
-    hi = min(float(max(t[0])) for t in traces if t[0])
-    grid = np.geomspace(max(15.0, lo), min(22000.0, hi), 288)
+    cleaned: list[tuple[np.ndarray, np.ndarray, Optional[np.ndarray]]] = []
+    for freqs, mags, phases in traces:
+        rf = np.asarray(freqs, dtype=np.float64)
+        rm = np.asarray(mags, dtype=np.float64)
+        finite = np.isfinite(rf) & np.isfinite(rm) & (rf > 0)
+        if np.sum(finite) < 4:
+            continue
+        rf_f = rf[finite]
+        rm_f = rm[finite]
+        order = np.argsort(rf_f)
+        rp_f = None
+        if phases and len(phases) == len(freqs):
+            rp_raw = np.asarray(phases, dtype=np.float64)[finite][order]
+            if np.all(np.isfinite(rp_raw)):
+                rp_f = rp_raw
+        cleaned.append((rf_f[order], rm_f[order], rp_f))
+
+    if not cleaned:
+        raise ValueError("Measurement trace has insufficient valid frequency points.")
+
+    lo = max(float(rf[0]) for rf, _, _ in cleaned)
+    hi = min(float(rf[-1]) for rf, _, _ in cleaned)
+    lo_grid = max(15.0, lo)
+    hi_grid = min(22000.0, hi)
+    if hi_grid <= lo_grid:
+        raise ValueError("No valid overlapping frequency range across averaged traces.")
+    grid = np.geomspace(lo_grid, hi_grid, 288)
 
     power_sum = np.zeros_like(grid)
     phase_sum = np.zeros_like(grid)
     phase_count = 0
 
-    for freqs, mags, phases in traces:
-        rf = np.asarray(freqs, dtype=np.float64)
-        rm = np.asarray(mags, dtype=np.float64)
-        order = np.argsort(rf)
-        rf, rm = rf[order], rm[order]
+    for rf, rm, rp in cleaned:
         m_interp = np.interp(grid, rf, rm)
         power_sum += 10.0 ** (m_interp / 10.0)
-        if phases and len(phases) == len(freqs):
-            rp = np.unwrap(np.deg2rad(np.asarray(phases, dtype=np.float64)[order]))
-            phase_sum += np.rad2deg(np.interp(grid, rf, rp))
+        if rp is not None:
+            phase_sum += np.rad2deg(np.interp(grid, rf, np.unwrap(np.deg2rad(rp))))
             phase_count += 1
 
     avg_mag_db = 10.0 * np.log10(np.maximum(power_sum / float(len(traces)), 1e-12))
@@ -331,6 +354,13 @@ def run_unsmoothed_eq_engine(
 
     raw_f = np.asarray(frequencies_hz, dtype=np.float64)
     raw_m = np.asarray(magnitude_db, dtype=np.float64)
+    finite = np.isfinite(raw_f) & np.isfinite(raw_m) & (raw_f > 0)
+    if np.sum(finite) < 8:
+        raise ValueError(
+            "Measurement trace has insufficient valid frequency points (check that speaker is unmuted and mic is connected)."
+        )
+    raw_f = raw_f[finite]
+    raw_m = raw_m[finite]
     order = np.argsort(raw_f)
     raw_f = raw_f[order]
     raw_m = raw_m[order]
@@ -338,13 +368,19 @@ def run_unsmoothed_eq_engine(
     # Resample onto 288 high-resolution log bins (20 Hz - 20 kHz) preserving narrow features
     lo_grid = max(20.0, float(raw_f[0]))
     hi_grid = min(20000.0, float(raw_f[-1]))
+    if hi_grid <= lo_grid:
+        raise ValueError(
+            "Measurement trace has insufficient valid frequency points (check that speaker is unmuted and mic is connected)."
+        )
     grid = np.geomspace(lo_grid, hi_grid, 288)
     raw_db = np.interp(grid, raw_f, raw_m)
 
     phase_grid: Optional[np.ndarray] = None
     if phase_deg and len(phase_deg) == len(frequencies_hz):
-        raw_p = np.unwrap(np.deg2rad(np.asarray(phase_deg, dtype=np.float64)[order]))
-        phase_grid = np.rad2deg(np.interp(grid, raw_f, raw_p))
+        raw_p_all = np.asarray(phase_deg, dtype=np.float64)[finite][order]
+        if np.all(np.isfinite(raw_p_all)):
+            raw_p = np.unwrap(np.deg2rad(raw_p_all))
+            phase_grid = np.rad2deg(np.interp(grid, raw_f, raw_p))
 
     smooth_db = fractional_octave_smooth(grid, raw_db, fraction_oct=1.0 / 3.0)
 
@@ -456,4 +492,112 @@ def run_unsmoothed_eq_engine(
         bands=bands,
         target_offset_db=round(level_offset, 2),
         low_end_capped=True,
+    )
+
+
+@dataclass(slots=True)
+class ChannelHeadroomAudit:
+    """Electrical digital headroom audit for one DSP channel."""
+
+    channel_id: str
+    channel_label: str
+    peq_peak_db: float
+    channel_gain_db: float
+    net_peak_db: float
+    peak_freq_hz: float
+    exceeds_zero_dbfs: bool
+
+
+@dataclass(slots=True)
+class SystemHeadroomPlan:
+    """System-wide 0 dBFS digital peak audit and uniform headroom trim recommendation."""
+
+    safe: bool
+    max_net_peak_db: float
+    limiting_channel_id: Optional[str]
+    limiting_channel_label: Optional[str]
+    limiting_freq_hz: Optional[float]
+    recommended_uniform_trim_db: float
+    channels: list[ChannelHeadroomAudit] = field(default_factory=list)
+
+
+def evaluate_channel_electrical_peak(
+    bands: list[dict[str, Any]] | list[PeqBand],
+    channel_gain_db: float = 0.0,
+) -> tuple[float, float, float]:
+    """Evaluate worst-case electrical transfer peak (dBFS relative to 0 dBFS input).
+
+    Returns (peq_peak_db, net_peak_db, peak_freq_hz).
+    """
+    grid = np.geomspace(20.0, 20000.0, 360)
+    h_peq = np.zeros_like(grid)
+    for b in bands:
+        if isinstance(b, dict):
+            fc = float(b.get("freq_hz", 1000.0))
+            gain = float(b.get("gain_db", 0.0))
+            q_val = float(b.get("q", 1.0))
+        else:
+            fc = float(b.freq_hz)
+            gain = float(b.gain_db)
+            q_val = float(b.q)
+        h_peq += rbj_peaking_eq_mag_db(grid, fc, gain, q_val)
+
+    peq_peak = float(np.max(h_peq)) if bands else 0.0
+    net_curve = float(channel_gain_db) + h_peq
+    peak_idx = int(np.argmax(net_curve))
+    net_peak = float(net_curve[peak_idx])
+    peak_freq = float(grid[peak_idx])
+    return (round(peq_peak, 2), round(net_peak, 2), round(peak_freq, 1))
+
+
+def compute_system_headroom_plan(
+    channels: list["ChannelConfig"],
+    peq_bands_by_channel: dict[str, list[dict[str, Any]]],
+) -> SystemHeadroomPlan:
+    """Audit all channels for >0 dBFS electrical boosts and compute uniform master trim."""
+    audits: list[ChannelHeadroomAudit] = []
+    for ch in channels:
+        bands = peq_bands_by_channel.get(ch.id, [])
+        peq_peak, net_peak, peak_freq = evaluate_channel_electrical_peak(
+            bands, channel_gain_db=float(ch.dsp_state.gain_db)
+        )
+        audits.append(
+            ChannelHeadroomAudit(
+                channel_id=ch.id,
+                channel_label=ch.label,
+                peq_peak_db=peq_peak,
+                channel_gain_db=round(float(ch.dsp_state.gain_db), 2),
+                net_peak_db=net_peak,
+                peak_freq_hz=peak_freq,
+                exceeds_zero_dbfs=net_peak > 0.05,
+            )
+        )
+
+    if not audits:
+        return SystemHeadroomPlan(
+            safe=True,
+            max_net_peak_db=0.0,
+            limiting_channel_id=None,
+            limiting_channel_label=None,
+            limiting_freq_hz=None,
+            recommended_uniform_trim_db=0.0,
+            channels=[],
+        )
+
+    worst = max(audits, key=lambda a: a.net_peak_db)
+    if worst.net_peak_db > 0.05:
+        trim_db = -math.ceil(worst.net_peak_db * 10.0) / 10.0
+        safe = False
+    else:
+        trim_db = 0.0
+        safe = True
+
+    return SystemHeadroomPlan(
+        safe=safe,
+        max_net_peak_db=worst.net_peak_db,
+        limiting_channel_id=worst.channel_id,
+        limiting_channel_label=worst.channel_label,
+        limiting_freq_hz=worst.peak_freq_hz,
+        recommended_uniform_trim_db=round(trim_db, 1),
+        channels=audits,
     )

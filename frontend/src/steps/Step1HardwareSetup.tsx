@@ -1,5 +1,6 @@
-import { ChangeEvent, useEffect, useState } from "react";
+import { ChangeEvent, useEffect, useRef, useState } from "react";
 import { api, AudioDeviceInfo, DspMode, TuningSession } from "../api/client";
+import { DetailFlap, InfoTip, StepHeader } from "../components/Disclosure";
 
 interface Props {
   session: TuningSession;
@@ -16,6 +17,7 @@ export function Step1HardwareSetup({ session, onSessionUpdate, onNext }: Props) 
   const [outputDev, setOutputDev] = useState(session.output_device || "");
   const [statusMsg, setStatusMsg] = useState<string | null>(null);
   const [err, setErr] = useState<string | null>(null);
+  const calInputRef = useRef<HTMLInputElement | null>(null);
 
   useEffect(() => {
     api
@@ -38,12 +40,12 @@ export function Step1HardwareSetup({ session, onSessionUpdate, onNext }: Props) 
       const info = await api.uploadCalibration(session.session_id, file.name, content);
       onSessionUpdate({ ...session, calibration_file: info });
       setStatusMsg(
-        `Loaded '${info.filename}' (${info.point_count} pts). REW cal status: ${
+        `Loaded ${info.filename} (${info.point_count} pts) — ${
           info.rew_cal_status === "loaded_in_rew"
             ? "Synced in REW"
             : info.rew_cal_status === "not_loaded_in_rew"
-            ? "Will be applied in software"
-            : "Unverified (confirm below)"
+            ? "Applied in software"
+            : "Confirm status below"
         }.`
       );
     } catch (ex) {
@@ -58,8 +60,8 @@ export function Step1HardwareSetup({ session, onSessionUpdate, onNext }: Props) 
       onSessionUpdate({ ...session, calibration_file: updatedCal });
       setStatusMsg(
         alreadyInRew
-          ? "Confirmed: .cal is loaded inside REW (software double-correction disabled)."
-          : "Confirmed: REW has no .cal active — calibration curve will be applied once in Python software."
+          ? "Confirmed: .cal loaded inside REW (software double-correction disabled)."
+          : "Confirmed: REW has no .cal active — calibration will be applied once in UTT."
       );
     } catch (ex) {
       setErr(ex instanceof Error ? ex.message : String(ex));
@@ -83,22 +85,32 @@ export function Step1HardwareSetup({ session, onSessionUpdate, onNext }: Props) 
   };
 
   return (
-    <div style={{ display: "flex", flexDirection: "column", gap: "1rem" }}>
-      <div className="card">
-        <h2>Step 1: Hardware, Mic Calibration & System Topology</h2>
-        <p className="muted">
-          Select your calibrated measurement microphone, load its `.cal` / `.txt` file, and define your car&apos;s
-          speaker layout.
-        </p>
+    <div style={{ display: "flex", flexDirection: "column", gap: "0.85rem" }}>
+      <div className="card" style={{ display: "flex", flexDirection: "column", gap: "0.9rem" }}>
+        <StepHeader
+          step={1}
+          title="Hardware, Mic & Topology"
+          action="Pick your speaker layout, audio devices, and mic calibration file."
+          tip="Use your serial-specific 90-degree calibration file (e.g. UMIK-1 / UMIK-2). UTT checks REW automatically so calibration is never applied twice."
+        />
 
-        <div className="grid-2" style={{ marginTop: "0.75rem" }}>
+        <div className="grid-2">
+          <label className="field">
+            Speaker Topology Preset
+            <select value={preset} onChange={(e) => setPreset(e.target.value)}>
+              <option value="2way_front_sub">2-Way Active Front + Subwoofer (5 ch)</option>
+              <option value="3way_front_sub">3-Way Active Front + Subwoofer (7 ch)</option>
+              <option value="2way_front">2-Way Active Front Only (4 ch)</option>
+            </select>
+          </label>
+
           <label className="field">
             Microphone / Input Device
             <select value={inputDev} onChange={(e) => setInputDev(e.target.value)}>
               {inputs.length === 0 && <option value="">Default System Input</option>}
               {inputs.map((d) => (
                 <option key={d.index} value={d.name}>
-                  {d.is_recommended_mic ? "★ [Calibrated Mic] " : ""}
+                  {d.is_recommended_mic ? "★ " : ""}
                   {d.name}
                 </option>
               ))}
@@ -117,89 +129,90 @@ export function Step1HardwareSetup({ session, onSessionUpdate, onNext }: Props) 
               ))}
             </select>
           </label>
-        </div>
 
-        <div className="card" style={{ background: "var(--bg-elevated)", marginTop: "1rem" }}>
-          <h3>Microphone Calibration File (.txt / .cal)</h3>
-          <p className="muted">
-            Download your serial-specific 90-degree calibration file from miniDSP (UMIK-1/2) or Dayton Audio before
-            sweeping.
-          </p>
-          <div className="row" style={{ marginTop: "0.5rem" }}>
-            <input type="file" accept=".cal,.txt" onChange={handleCalUpload} />
-            {session.calibration_file && (
-              <span className="badge ok">
-                {session.calibration_file.filename} ({session.calibration_file.point_count} pts)
-              </span>
-            )}
-            {session.calibration_file?.rew_cal_status === "loaded_in_rew" && (
-              <span className="badge ok">Loaded in REW (no double-cal)</span>
-            )}
-            {session.calibration_file?.rew_cal_status === "not_loaded_in_rew" && (
-              <span className="badge info">Software Cal Active</span>
-            )}
-          </div>
-          {session.calibration_file?.rew_cal_status === "unknown" && (
-            <div className="banner warn" style={{ marginTop: "0.65rem", justifyContent: "space-between" }}>
-              <div>
-                <strong>Calibration Guardrail:</strong> Is your <code>{session.calibration_file.filename}</code> file
-                already loaded inside REW&apos;s Cal Files settings? (Prevents double-correcting by 2–4 dB.)
-              </div>
-              <div className="row" style={{ gap: "0.45rem" }}>
-                <button
-                  className={`btn ${session.calibration_file.user_confirmed_loaded_in_rew === true ? "primary" : ""}`}
-                  onClick={() => handleConfirmRewCal(true)}
-                >
-                  Yes, Loaded in REW
-                </button>
-                <button
-                  className={`btn ${session.calibration_file.user_confirmed_loaded_in_rew === false ? "primary" : ""}`}
-                  onClick={() => handleConfirmRewCal(false)}
-                >
-                  No, Apply in Software
-                </button>
-              </div>
+          <div className="field">
+            <span className="row" style={{ gap: "0.35rem" }}>
+              <span>Mic Calibration File (.cal / .txt)</span>
+              <InfoTip
+                label="Calibration file details"
+                text="Download your 90-degree calibration file from miniDSP or Dayton Audio. If loaded in REW already, UTT skips double-correcting in software."
+              />
+            </span>
+            <div className="row" style={{ gap: "0.45rem" }}>
+              <input
+                ref={calInputRef}
+                type="file"
+                accept=".cal,.txt"
+                style={{ display: "none" }}
+                onChange={handleCalUpload}
+              />
+              <button type="button" className="btn" onClick={() => calInputRef.current?.click()}>
+                {session.calibration_file ? "Replace .cal" : "Load .cal File"}
+              </button>
+              {session.calibration_file && (
+                <span className="badge ok">
+                  {session.calibration_file.filename} ({session.calibration_file.point_count} pts)
+                </span>
+              )}
+              {session.calibration_file?.rew_cal_status === "loaded_in_rew" && (
+                <span className="badge ok">REW Active</span>
+              )}
+              {session.calibration_file?.rew_cal_status === "not_loaded_in_rew" && (
+                <span className="badge info">Software Cal</span>
+              )}
             </div>
-          )}
-          {statusMsg && <div style={{ color: "var(--ok)", fontSize: "0.85rem", marginTop: "0.4rem" }}>{statusMsg}</div>}
+          </div>
         </div>
 
-        <div className="grid-2" style={{ marginTop: "1rem" }}>
-          <label className="field">
-            Speaker Topology Preset
-            <select value={preset} onChange={(e) => setPreset(e.target.value)}>
-              <option value="2way_front_sub">2-Way Active Front + Subwoofer (5 ch)</option>
-              <option value="3way_front_sub">3-Way Active Front + Subwoofer (7 ch)</option>
-              <option value="2way_front">2-Way Active Front Only (4 ch)</option>
-            </select>
-          </label>
-
-          <label className="field">
-            DSP Target Mode
-            <select value={dspMode} onChange={(e) => setDspMode(e.target.value as DspMode)}>
-              <option value="manual">Manual / Simple DSP (Step-by-Step Tables)</option>
-              <option value="helix" disabled>
-                Helix DSP Direct Export (Coming Later)
-              </option>
-              <option value="minidsp" disabled>
-                MiniDSP Direct Export (Coming Later)
-              </option>
-            </select>
-          </label>
-        </div>
-
-        {err && (
-          <div className="banner danger" style={{ marginTop: "0.75rem" }}>
-            {err}
+        {session.calibration_file?.rew_cal_status === "unknown" && (
+          <div className="banner warn">
+            <div>
+              <strong>Calibration Guardrail:</strong> Is <code>{session.calibration_file.filename}</code> already loaded
+              in REW?
+            </div>
+            <div className="row" style={{ gap: "0.45rem" }}>
+              <button
+                className={`btn sm ${session.calibration_file.user_confirmed_loaded_in_rew === true ? "primary" : ""}`}
+                onClick={() => handleConfirmRewCal(true)}
+              >
+                Yes, In REW
+              </button>
+              <button
+                className={`btn sm ${session.calibration_file.user_confirmed_loaded_in_rew === false ? "primary" : ""}`}
+                onClick={() => handleConfirmRewCal(false)}
+              >
+                No, Apply Here
+              </button>
+            </div>
           </div>
         )}
 
-        <div className="row" style={{ marginTop: "1rem", justifyContent: "flex-end" }}>
+        {preset !== session.topology_preset && session.completed_steps.some((s) => s >= 2) && (
+          <div className="banner warn">
+            Switching topology resets existing channel crossovers, delays, and calibration assignments.
+          </div>
+        )}
+
+        {statusMsg && <div className="status-line">{statusMsg}</div>}
+        {err && <div className="banner danger">{err}</div>}
+
+        <DetailFlap summary="Advanced DSP Target" badge={dspMode.toUpperCase()}>
+          <label className="field">
+            DSP Workflow Mode
+            <select value={dspMode} onChange={(e) => setDspMode(e.target.value as DspMode)}>
+              <option value="manual">Manual / Standard DSP (Full Export Support in Step 9)</option>
+              <option value="helix">Helix DSP Preset Export (.afpx)</option>
+              <option value="minidsp">MiniDSP Biquad Preset Export</option>
+            </select>
+          </label>
+        </DetailFlap>
+
+        <div className="step-footer">
           <button className="btn" onClick={() => handleSave(false)}>
             Save Setup
           </button>
           <button className="btn primary" onClick={() => handleSave(true)}>
-            Save & Continue to Step 2
+            Save &amp; Continue →
           </button>
         </div>
       </div>

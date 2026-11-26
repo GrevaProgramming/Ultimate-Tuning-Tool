@@ -27,8 +27,8 @@ interface Props {
 }
 
 export function TargetCurveSparkline({ curve, active }: { curve: TargetCurveSpec; active: boolean }) {
-  const W = 130;
-  const H = 38;
+  const W = 124;
+  const H = 34;
   const PAD = 4;
   const freqs = curve.preview_freqs_hz || [];
   const offs = curve.preview_offsets_db || [];
@@ -38,9 +38,14 @@ export function TargetCurveSparkline({ curve, active }: { curve: TargetCurveSpec
   const yOf = (db: number) => H - PAD - ((db - -8) / 20) * (H - 2 * PAD);
   const pts = freqs.map((f, i) => `${xOf(f).toFixed(1)},${yOf(offs[i]).toFixed(1)}`).join(" ");
   return (
-    <svg viewBox={`0 0 ${W} ${H}`} width={W} height={H} style={{ flexShrink: 0, background: "rgba(15,23,42,0.55)", borderRadius: "6px" }}>
-      <line x1={PAD} y1={yOf(0)} x2={W - PAD} y2={yOf(0)} stroke="#334155" strokeDasharray="2 2" />
-      <polyline fill="none" stroke={active ? "#38bdf8" : "#94a3b8"} strokeWidth={active ? "2" : "1.5"} points={pts} />
+    <svg
+      viewBox={`0 0 ${W} ${H}`}
+      width={W}
+      height={H}
+      style={{ flexShrink: 0, background: "#090a0c", border: "1px solid rgba(255,255,255,0.08)", borderRadius: "4px" }}
+    >
+      <line x1={PAD} y1={yOf(0)} x2={W - PAD} y2={yOf(0)} stroke="#262a33" strokeDasharray="2 2" />
+      <polyline fill="none" stroke={active ? "#f5f7fa" : "#6c7480"} strokeWidth={active ? "2" : "1.3"} points={pts} />
     </svg>
   );
 }
@@ -73,22 +78,29 @@ export function AcousticChart({
 
   if (!plot && !hasEqOverlay && !hasPhaseDelta && !hasSpecial) {
     return (
-      <div className="chart-box muted" style={{ minHeight: "190px", display: "grid", placeItems: "center" }}>
+      <div className="chart-box muted" style={{ minHeight: "160px", display: "grid", placeItems: "center" }}>
         Capture or select a trace to inspect its graph.
       </div>
     );
   }
 
   const W = 700;
-  const H = 230;
-  const PAD = 40;
+  const H = 225;
+  const PAD = 38;
   const xOf = (f: number) =>
     PAD + ((Math.log10(Math.max(20, Math.min(20000, f))) - Math.log10(20)) / 3) * (W - 2 * PAD);
 
   const freqGrid = [20, 50, 100, 200, 500, 1000, 2000, 5000, 10000, 20000].map((hz) => (
     <g key={hz}>
-      <line x1={xOf(hz)} y1={PAD} x2={xOf(hz)} y2={H - PAD} stroke="#233044" strokeDasharray="2 3" />
-      <text x={xOf(hz)} y={H - 12} fill="#8ea0b8" fontSize="10" textAnchor="middle">
+      <line x1={xOf(hz)} y1={PAD} x2={xOf(hz)} y2={H - PAD} stroke="#1b1f26" strokeDasharray="2 3" />
+      <text
+        x={xOf(hz)}
+        y={H - 12}
+        fill="#6c7480"
+        fontSize="10"
+        fontFamily="Cascadia Mono, Consolas, monospace"
+        textAnchor="middle"
+      >
         {hz >= 1000 ? `${hz / 1000}k` : hz}
       </text>
     </g>
@@ -124,11 +136,11 @@ export function AcousticChart({
                   y={PAD}
                   width={Math.max(4, x2 - x1)}
                   height={H - 2 * PAD}
-                  fill="rgba(248, 113, 113, 0.18)"
-                  stroke="rgba(248, 113, 113, 0.5)"
+                  fill="rgba(255, 77, 109, 0.14)"
+                  stroke="rgba(255, 77, 109, 0.45)"
                   strokeDasharray="3 2"
                 />
-                <text x={(x1 + x2) / 2} y={PAD + 12} fill="#fca5a5" fontSize="9" textAnchor="middle">
+                <text x={(x1 + x2) / 2} y={PAD + 12} fill="#ff8ca0" fontSize="9" textAnchor="middle">
                   Null Mask
                 </text>
               </g>
@@ -137,20 +149,25 @@ export function AcousticChart({
           {freqGrid}
           {reflectionSpikes.map((sp, idx) => (
             <g key={`spike-${idx}`}>
-              <line x1={xOf(sp.freq_hz)} y1={PAD} x2={xOf(sp.freq_hz)} y2={H - PAD} stroke="#fbbf24" strokeWidth="1.5" strokeDasharray="4 2" />
-              <text x={xOf(sp.freq_hz) + 3} y={PAD + 24} fill="#fde68a" fontSize="9">
+              <line x1={xOf(sp.freq_hz)} y1={PAD} x2={xOf(sp.freq_hz)} y2={H - PAD} stroke="#e5a93b" strokeWidth="1.3" strokeDasharray="4 2" />
+              <text x={xOf(sp.freq_hz) + 3} y={PAD + 24} fill="#e5a93b" fontSize="9">
                 Spike {Math.round(sp.freq_hz)}Hz (Q={sp.q})
               </text>
             </g>
           ))}
-          <polyline fill="none" stroke="#38bdf8" strokeWidth="1.9" opacity={predPts ? 0.65 : 1} points={rawPts} />
-          {tgtPts && <polyline fill="none" stroke="#9fb0c7" strokeWidth="1.6" strokeDasharray="5 4" points={tgtPts} />}
-          {predPts && <polyline fill="none" stroke="#34d399" strokeWidth="2.3" points={predPts} />}
-          <text x={PAD} y={18} fill="#edf2f7" fontSize="11">
+          <polyline
+            fill="none"
+            stroke={predPts ? "#6b7585" : "#f5f7fa"}
+            strokeWidth={predPts ? "1.5" : "2.1"}
+            points={rawPts}
+          />
+          {tgtPts && <polyline fill="none" stroke="#94a3b8" strokeWidth="1.5" strokeDasharray="5 4" points={tgtPts} />}
+          {predPts && <polyline fill="none" stroke="#f5f7fa" strokeWidth="2.3" points={predPts} />}
+          <text x={PAD} y={18} fill="#e4e8ee" fontSize="11" fontFamily="Cascadia Mono, Consolas, monospace">
             {mode === "delta"
-              ? `Before (Blue) vs Target (Dashed) vs After (Green) | ${minDb}..${maxDb} dB`
+              ? `Before (Gray) vs Target (Dashed) vs After (White) | ${minDb}..${maxDb} dB`
               : predPts
-              ? `Raw Unsmoothed (Blue) vs Target (Dashed) vs After-EQ (Green) | ${minDb}..${maxDb} dB`
+              ? `Raw (Gray) vs Target (Dashed) vs After-EQ (White) | ${minDb}..${maxDb} dB`
               : `Raw Unsmoothed FR (${minDb}..${maxDb} dB SPL)`}
           </text>
         </svg>
@@ -169,12 +186,12 @@ export function AcousticChart({
     return (
       <div className="chart-box">
         <svg viewBox={`0 0 ${W} ${H}`} style={{ width: "100%", height: "auto" }}>
-          <line x1={PAD} y1={H / 2} x2={W - PAD} y2={H / 2} stroke="#2c384e" />
+          <line x1={PAD} y1={H / 2} x2={W - PAD} y2={H / 2} stroke="#262a33" />
           {freqGrid}
-          <polyline fill="none" stroke="#f87171" strokeWidth="1.8" strokeDasharray="4 3" points={bPts} />
-          {aPts && <polyline fill="none" stroke="#34d399" strokeWidth="2.2" points={aPts} />}
-          <text x={PAD} y={18} fill="#edf2f7" fontSize="11">
-            Residual Phase (L - R): Before APF (Red Dashed) vs After APF (Green)
+          <polyline fill="none" stroke="#ff4d6d" strokeWidth="1.6" strokeDasharray="4 3" points={bPts} />
+          {aPts && <polyline fill="none" stroke="#f5f7fa" strokeWidth="2.2" points={aPts} />}
+          <text x={PAD} y={18} fill="#e4e8ee" fontSize="11" fontFamily="Cascadia Mono, Consolas, monospace">
+            Residual Phase (L - R): Before APF (Crimson Dashed) vs After APF (White)
           </text>
         </svg>
       </div>
@@ -188,10 +205,10 @@ export function AcousticChart({
     return (
       <div className="chart-box">
         <svg viewBox={`0 0 ${W} ${H}`} style={{ width: "100%", height: "auto" }}>
-          <line x1={PAD} y1={H / 2} x2={W - PAD} y2={H / 2} stroke="#2c384e" />
+          <line x1={PAD} y1={H / 2} x2={W - PAD} y2={H / 2} stroke="#262a33" />
           {freqGrid}
-          <polyline fill="none" stroke="#c084fc" strokeWidth="2.0" points={pts} />
-          <text x={PAD} y={18} fill="#edf2f7" fontSize="11">
+          <polyline fill="none" stroke="#f5f7fa" strokeWidth="2.0" points={pts} />
+          <text x={PAD} y={18} fill="#e4e8ee" fontSize="11" fontFamily="Cascadia Mono, Consolas, monospace">
             Phase Trace (-180° to +180°)
           </text>
         </svg>
@@ -210,10 +227,10 @@ export function AcousticChart({
         <svg viewBox={`0 0 ${W} ${H}`} style={{ width: "100%", height: "auto" }}>
           {freqGrid}
           {markerHz && (
-            <line x1={xOf(markerHz)} y1={PAD} x2={xOf(markerHz)} y2={H - PAD} stroke="#34d399" strokeWidth="2" />
+            <line x1={xOf(markerHz)} y1={PAD} x2={xOf(markerHz)} y2={H - PAD} stroke="#f5f7fa" strokeWidth="1.8" strokeDasharray="3 3" />
           )}
-          <polyline fill="none" stroke="#fbbf24" strokeWidth="2.2" points={pts} />
-          <text x={PAD} y={18} fill="#edf2f7" fontSize="11">
+          <polyline fill="none" stroke="#e5a93b" strokeWidth="2.1" points={pts} />
+          <text x={PAD} y={18} fill="#e4e8ee" fontSize="11" fontFamily="Cascadia Mono, Consolas, monospace">
             Near-Field THD % (0–{maxThd}%) {markerHz ? `| Recommended HPF: ${markerHz} Hz` : ""}
           </text>
         </svg>
@@ -233,9 +250,9 @@ export function AcousticChart({
     return (
       <div className="chart-box">
         <svg viewBox={`0 0 ${W} ${H}`} style={{ width: "100%", height: "auto" }}>
-          <line x1={PAD} y1={H / 2} x2={W - PAD} y2={H / 2} stroke="#2c384e" />
-          <polyline fill="none" stroke="#34d399" strokeWidth="2" points={pts} />
-          <text x={PAD} y={18} fill="#edf2f7" fontSize="11">
+          <line x1={PAD} y1={H / 2} x2={W - PAD} y2={H / 2} stroke="#262a33" />
+          <polyline fill="none" stroke="#f5f7fa" strokeWidth="2" points={pts} />
+          <text x={PAD} y={18} fill="#e4e8ee" fontSize="11" fontFamily="Cascadia Mono, Consolas, monospace">
             Impulse Response | Peak Arrival: {peak_time_ms.toFixed(2)} ms
           </text>
         </svg>
@@ -262,12 +279,12 @@ export function AcousticChart({
       <div className="chart-box">
         <svg viewBox={`0 0 ${W} ${H}`} style={{ width: "100%", height: "auto" }}>
           {freqGrid}
-          {ambPts && <polyline fill="none" stroke="#94a3b8" strokeWidth="1.8" strokeDasharray="4 3" points={ambPts} />}
-          {actPts && <polyline fill="none" stroke="#38bdf8" strokeWidth="2.2" points={actPts} />}
-          <text x={PAD} y={18} fill="#edf2f7" fontSize="11">
+          {ambPts && <polyline fill="none" stroke="#6c7480" strokeWidth="1.6" strokeDasharray="4 3" points={ambPts} />}
+          {actPts && <polyline fill="none" stroke="#f5f7fa" strokeWidth="2.2" points={actPts} />}
+          <text x={PAD} y={18} fill="#e4e8ee" fontSize="11" fontFamily="Cascadia Mono, Consolas, monospace">
             {actPts && ambPts
-              ? `Active MMM (Blue) vs Silent Cabin Noise Floor (Gray Dashed) | ${minDb}..${maxDb} dB`
-              : `Silent Cabin Ambient Baseline Noise Floor (${minDb}..${maxDb} dB)`}
+              ? `Active MMM (White) vs Cabin Noise Floor (Dashed) | ${minDb}..${maxDb} dB`
+              : `Silent Cabin Ambient Floor (${minDb}..${maxDb} dB)`}
           </text>
         </svg>
       </div>
@@ -289,12 +306,12 @@ export function AcousticChart({
       <div className="chart-box">
         <svg viewBox={`0 0 ${W} ${H}`} style={{ width: "100%", height: "auto" }}>
           {freqGrid}
-          <line x1={xOf(corner_hz)} y1={PAD} x2={xOf(corner_hz)} y2={H - PAD} stroke="#fbbf24" strokeDasharray="3 3" />
-          <polyline fill="none" stroke="#38bdf8" strokeWidth="1.6" opacity={0.75} points={rawPts} />
-          <polyline fill="none" stroke="#9fb0c7" strokeWidth="1.7" strokeDasharray="5 4" points={tgtPts} />
-          <polyline fill="none" stroke="#34d399" strokeWidth="2.3" points={combPts} />
-          <text x={PAD} y={18} fill="#edf2f7" fontSize="11">
-            {kind.toUpperCase()} @ {corner_hz} Hz ({slope_db} dB/oct): Raw (Blue) + Electrical = Combined (Green) vs 24 dB LR Target (Dashed)
+          <line x1={xOf(corner_hz)} y1={PAD} x2={xOf(corner_hz)} y2={H - PAD} stroke="#e5a93b" strokeDasharray="3 3" />
+          <polyline fill="none" stroke="#6b7585" strokeWidth="1.5" points={rawPts} />
+          <polyline fill="none" stroke="#94a3b8" strokeWidth="1.6" strokeDasharray="5 4" points={tgtPts} />
+          <polyline fill="none" stroke="#f5f7fa" strokeWidth="2.3" points={combPts} />
+          <text x={PAD} y={18} fill="#e4e8ee" fontSize="11" fontFamily="Cascadia Mono, Consolas, monospace">
+            {kind.toUpperCase()} @ {corner_hz} Hz ({slope_db} dB/oct): Raw (Gray) | Combined (White) | LR24 Target (Dashed)
           </text>
         </svg>
       </div>
@@ -302,31 +319,30 @@ export function AcousticChart({
   }
 
   if (mode === "target_compare" && targetCurves.length > 0) {
-    const palette = ["#38bdf8", "#34d399", "#fbbf24", "#c084fc", "#f87171"];
     const yOf = (db: number) => H - PAD - ((db - -8) / 22) * (H - 2 * PAD);
     return (
       <div className="chart-box">
         <svg viewBox={`0 0 ${W} ${H}`} style={{ width: "100%", height: "auto" }}>
           {freqGrid}
-          <line x1={PAD} y1={yOf(0)} x2={W - PAD} y2={yOf(0)} stroke="#2c384e" strokeDasharray="3 3" />
-          {targetCurves.map((c, idx) => {
+          <line x1={PAD} y1={yOf(0)} x2={W - PAD} y2={yOf(0)} stroke="#262a33" strokeDasharray="3 3" />
+          {targetCurves.map((c) => {
             const active = c.id === selectedCurveId;
+            if (active) return null;
             const pts = c.preview_freqs_hz
               .map((f, i) => `${xOf(f).toFixed(1)},${yOf(c.preview_offsets_db[i]).toFixed(1)}`)
               .join(" ");
-            return (
-              <polyline
-                key={c.id}
-                fill="none"
-                stroke={palette[idx % palette.length]}
-                strokeWidth={active ? "2.8" : "1.5"}
-                opacity={active ? 1 : 0.48}
-                points={pts}
-              />
-            );
+            return <polyline key={c.id} fill="none" stroke="#3a414c" strokeWidth="1.3" points={pts} />;
           })}
-          <text x={PAD} y={18} fill="#edf2f7" fontSize="11">
-            House Target Curve Comparison (-8 to +14 dB tilt; selected curve highlighted)
+          {targetCurves
+            .filter((c) => c.id === selectedCurveId)
+            .map((c) => {
+              const pts = c.preview_freqs_hz
+                .map((f, i) => `${xOf(f).toFixed(1)},${yOf(c.preview_offsets_db[i]).toFixed(1)}`)
+                .join(" ");
+              return <polyline key={c.id} fill="none" stroke="#ffffff" strokeWidth="2.6" points={pts} />;
+            })}
+          <text x={PAD} y={18} fill="#e4e8ee" fontSize="11" fontFamily="Cascadia Mono, Consolas, monospace">
+            House Target Curve Comparison (-8 to +14 dB; active highlighted)
           </text>
         </svg>
       </div>
@@ -346,11 +362,11 @@ export function AcousticChart({
       <div className="chart-box">
         <svg viewBox={`0 0 ${W} ${H}`} style={{ width: "100%", height: "auto" }}>
           {freqGrid}
-          <line x1={xOf(crossoverHz)} y1={PAD} x2={xOf(crossoverHz)} y2={H - PAD} stroke="#fbbf24" strokeDasharray="3 3" />
-          <polyline fill="none" stroke="#f87171" strokeWidth="1.9" strokeDasharray="4 3" points={bPts} />
-          <polyline fill="none" stroke="#34d399" strokeWidth="2.4" points={aPts} />
-          <text x={PAD} y={18} fill="#edf2f7" fontSize="11">
-            {label} Summation @ {crossoverHz} Hz: Before (Red Dashed) vs Aligned (Green, {gainDb >= 0 ? "+" : ""}
+          <line x1={xOf(crossoverHz)} y1={PAD} x2={xOf(crossoverHz)} y2={H - PAD} stroke="#e5a93b" strokeDasharray="3 3" />
+          <polyline fill="none" stroke="#ff4d6d" strokeWidth="1.7" strokeDasharray="4 3" points={bPts} />
+          <polyline fill="none" stroke="#f5f7fa" strokeWidth="2.4" points={aPts} />
+          <text x={PAD} y={18} fill="#e4e8ee" fontSize="11" fontFamily="Cascadia Mono, Consolas, monospace">
+            {label} Sum @ {crossoverHz} Hz: Before (Crimson) vs Aligned (White, {gainDb >= 0 ? "+" : ""}
             {gainDb.toFixed(1)} dB)
           </text>
         </svg>

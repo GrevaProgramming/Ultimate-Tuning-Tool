@@ -10,6 +10,7 @@ import {
   TuningSession,
 } from "../api/client";
 import { AcousticChart } from "../components/AcousticChart";
+import { DetailFlap, StepHeader } from "../components/Disclosure";
 import { ManualDspCard } from "../components/ManualDspCard";
 import { MicDisciplineBanner } from "../components/MicDisciplineBanner";
 
@@ -27,6 +28,7 @@ export function Step3NearfieldCrossover({ session, useMock, onSessionUpdate, onN
   const [dspCard, setDspCard] = useState<DspInstructionCard | null>(null);
   const [clipWarning, setClipWarning] = useState<string | null>(null);
   const [snrResult, setSnrResult] = useState<SnrCheckResult | null>(null);
+  const [solveWarnings, setSolveWarnings] = useState<string[]>([]);
   const [analyses, setAnalyses] = useState<
     Array<{
       pair_key: string;
@@ -78,7 +80,7 @@ export function Step3NearfieldCrossover({ session, useMock, onSessionUpdate, onN
       if (res.clip_check?.clipped || !res.saved || !res.trace) {
         setClipWarning(
           res.clip_check?.warning ||
-            "Your mic clipped at this volume—back your head unit down 1–2 clicks and re-measure."
+            "Mic clipped — back your head unit down 1–2 clicks and re-measure."
         );
         const sessions = await api.listSessions();
         const refreshed = sessions.find((s) => s.session_id === session.session_id);
@@ -103,6 +105,7 @@ export function Step3NearfieldCrossover({ session, useMock, onSessionUpdate, onN
       const res = await api.solveLowerCrossovers(session.session_id);
       setAnalyses(res.analyses);
       setDspCard(res.dsp_card);
+      setSolveWarnings(res.warnings || []);
       onSessionUpdate(res.session);
     } catch (ex) {
       setErr(ex instanceof Error ? ex.message : String(ex));
@@ -110,129 +113,112 @@ export function Step3NearfieldCrossover({ session, useMock, onSessionUpdate, onN
   };
 
   return (
-    <div style={{ display: "flex", flexDirection: "column", gap: "1rem" }}>
+    <div style={{ display: "flex", flexDirection: "column", gap: "0.85rem" }}>
       <MicDisciplineBanner
         technique="Near-Field Mic"
         muteOthers
-        volumeHint="MAX CLEAN VOLUME (Step 0/1 limit — ONLY step run at full clean volume)"
-        instruction={`Place the mic a few inches directly in front of one driver per pair, mute all other speakers, and test at your established Max Clean Volume${
+        volumeHint="Max Clean Volume (ONLY step run at max)"
+        instruction={`Hold the mic a few inches in front of one driver per stereo pair at Max Clean Volume${
           session.gain_staging.head_unit_max_clean_volume
             ? ` (${session.gain_staging.head_unit_max_clean_volume})`
             : ""
-        }. Mic input peak is monitored automatically: if it touches or exceeds -0.5 dBFS, the capture is rejected so you can back your head unit down 1–2 clicks cleanly and conservative crossover margin applies automatically.`}
+        }. If mic peak exceeds -0.5 dBFS, capture rejects cleanly so you can back volume down 1–2 clicks.`}
       />
 
-      <div className="card">
-        <div className="row" style={{ justifyContent: "space-between" }}>
-          <div>
-            <h2>Step 3: Near-Field Distortion & Lower Crossover Solver</h2>
-            <p className="muted">
-              Finds where THD spikes as frequency drops, then solves{" "}
-              <code>Natural Roll-off + Electrical Filter = 24 dB/oct Linkwitz-Riley</code>.
-            </p>
-          </div>
-          <div className="row">
+      <div className="card" style={{ display: "flex", flexDirection: "column", gap: "0.85rem" }}>
+        <StepHeader
+          step={3}
+          title="Near-Field THD & Lower Crossovers"
+          action="Measure one driver per pair up close, then solve 24 dB/oct Linkwitz-Riley HPFs."
+          tip="Finds where low-end distortion spikes, then adds electrical filtering to natural driver roll-off so total acoustic slope hits 24 dB/oct Linkwitz-Riley."
+          right={
             <button className="btn primary" onClick={handleSolve}>
-              Solve 24 dB/oct Lower Crossovers
+              Solve Lower Crossovers
             </button>
-            <button className="btn" onClick={onNext}>
-              Continue to Step 4
-            </button>
-          </div>
-        </div>
+          }
+        />
 
-        {err && (
-          <div className="banner danger" style={{ marginTop: "0.75rem" }}>
-            {err}
-          </div>
-        )}
+        {err && <div className="banner danger">{err}</div>}
         {clipWarning && (
-          <div className="banner danger" style={{ marginTop: "0.75rem" }}>
-            <strong>Mic Clipping Detected:</strong> {clipWarning}
+          <div className="banner danger">
+            <strong>Mic Clipping:</strong> {clipWarning}
           </div>
         )}
-        {snrResult?.warning && (
-          <div className="banner warn" style={{ marginTop: "0.75rem" }}>
-            {snrResult.warning}
+        {snrResult?.warning && <div className="banner warn">{snrResult.warning}</div>}
+        {solveWarnings.map((w, i) => (
+          <div key={`w-${i}`} className="banner warn">
+            {w}
           </div>
-        )}
+        ))}
 
-        <div style={{ display: "flex", flexDirection: "column", gap: "0.6rem", marginTop: "0.85rem" }}>
+        <div style={{ display: "flex", flexDirection: "column", gap: "0.45rem" }}>
           {pairReps.map((ch) => {
             const nfTrace = traces.find((t) => t.channel_id === ch.id);
             const analysis = analyses.find((a) => a.pair_key === ch.pair_key);
             const autoClippedEarlier = Boolean(session.mic_clipped_backoff_pairs?.[ch.pair_key]);
             return (
-              <div
-                key={ch.id}
-                className="row"
-                style={{
-                  justifyContent: "space-between",
-                  padding: "0.65rem 0.85rem",
-                  background: "var(--bg-elevated)",
-                  borderRadius: "8px",
-                  border: "1px solid var(--border)",
-                }}
-              >
-                <div style={{ flex: "1 1 320px" }}>
-                  <strong>{ch.label}</strong>{" "}
-                  <span className="badge muted">Pair: {ch.pair_key}</span>
-                  {nfTrace && (
-                    <span className="badge ok" style={{ marginLeft: "0.4rem" }}>
-                      {nfTrace.label}
-                    </span>
-                  )}
-                  {autoClippedEarlier && (
-                    <span className="badge info" style={{ marginLeft: "0.4rem" }}>
-                      Auto Conservative Margin Active (Mic Clipped Earlier — backed off volume)
-                    </span>
-                  )}
+              <div key={ch.id} className="ch-row">
+                <div style={{ flex: "1 1 280px" }}>
+                  <div className="row" style={{ gap: "0.45rem" }}>
+                    <strong>{ch.label}</strong>
+                    <span className="badge muted">{ch.pair_key}</span>
+                    {nfTrace && <span className="badge ok">Measured</span>}
+                    {autoClippedEarlier && <span className="badge info">Conservative Margin</span>}
+                  </div>
                   {analysis && (
-                    <div className="muted" style={{ marginTop: "0.25rem", fontSize: "0.82rem" }}>
-                      THD spike: {analysis.distortion_spike_hz} Hz | Natural roll-off:{" "}
-                      {analysis.natural_rolloff_db_per_oct} dB/oct →{" "}
-                      <strong>
-                        {analysis.electrical_hpf_hz} Hz @ {analysis.electrical_slope_db} dB/oct{" "}
-                        {analysis.electrical_type}
+                    <div className="muted mono" style={{ marginTop: "0.25rem", fontSize: "0.78rem" }}>
+                      THD spike {analysis.distortion_spike_hz} Hz · Roll-off {analysis.natural_rolloff_db_per_oct} dB/oct →{" "}
+                      <strong style={{ color: "var(--text-heading)" }}>
+                        {analysis.electrical_hpf_hz} Hz @ {analysis.electrical_slope_db} dB/oct {analysis.electrical_type}
                       </strong>
-                      {analysis.mic_clipped_backoff && (
-                        <span className="badge warn" style={{ marginLeft: "0.4rem" }}>
-                          Conservative Margin (+35%)
-                        </span>
-                      )}
+                      {analysis.mic_clipped_backoff ? " (+35% margin)" : ""}
                     </div>
                   )}
                 </div>
                 <button
-                  className="btn primary"
+                  className={`btn ${nfTrace ? "" : "primary"}`}
                   disabled={measuringId !== null}
                   onClick={() => handleMeasureNf(ch)}
                 >
-                  {measuringId === ch.id ? "Measuring..." : "Measure Near-Field"}
+                  {measuringId === ch.id ? "Measuring..." : nfTrace ? "Re-measure" : "Measure Near-Field"}
                 </button>
               </div>
             );
           })}
         </div>
 
-        <div style={{ marginTop: "1rem" }}>
+        {selectedPlot && (
           <AcousticChart
             plot={selectedPlot}
             mode="distortion"
             markerHz={analyses[0]?.electrical_hpf_hz}
           />
-        </div>
+        )}
 
-        {analyses.filter((a) => a.plot).map((a) => (
-          <div key={a.pair_key} style={{ marginTop: "0.75rem" }}>
-            <div className="muted" style={{ fontSize: "0.84rem", marginBottom: "0.25rem" }}>
-              Lower Crossover Curve — <strong>{a.pair_key}</strong>
+        {analyses.some((a) => a.plot) && (
+          <DetailFlap summary="Crossover Filter Curves" badge={`${analyses.filter((a) => a.plot).length} pairs`} defaultOpen>
+            <div style={{ display: "flex", flexDirection: "column", gap: "0.65rem" }}>
+              {analyses
+                .filter((a) => a.plot)
+                .map((a) => (
+                  <div key={a.pair_key}>
+                    <div className="muted mono" style={{ fontSize: "0.78rem", marginBottom: "0.25rem" }}>
+                      {a.pair_key}
+                    </div>
+                    <AcousticChart plot={null} mode="crossover" crossoverPlot={a.plot} />
+                  </div>
+                ))}
             </div>
-            <AcousticChart plot={null} mode="crossover" crossoverPlot={a.plot} />
-          </div>
-        ))}
+          </DetailFlap>
+        )}
 
         {dspCard && <ManualDspCard card={dspCard} />}
+
+        <div className="step-footer">
+          <button className="btn primary" onClick={onNext}>
+            Continue to Step 4 →
+          </button>
+        </div>
       </div>
     </div>
   );

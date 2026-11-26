@@ -237,6 +237,8 @@ class TuningSession(BaseModel):
     peq_bands_by_channel: dict[str, list[dict[str, Any]]] = Field(default_factory=dict)
     change_log: list[dict[str, str]] = Field(default_factory=list)
     apf_recommendations: list[dict[str, Any]] = Field(default_factory=list)
+    last_ta_solve_sig: dict[str, str] = Field(default_factory=dict)
+    last_phase_solve_sig: Optional[str] = None
     notes: str = ""
     created_at: str = Field(default_factory=lambda: datetime.now(timezone.utc).isoformat())
     updated_at: str = Field(default_factory=lambda: datetime.now(timezone.utc).isoformat())

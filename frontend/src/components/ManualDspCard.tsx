@@ -25,15 +25,17 @@ export function ManualDspCard({ card }: Props) {
       <div className="row" style={{ justifyContent: "space-between" }}>
         <div>
           <h3>{card.title}</h3>
-          <div className="muted">{card.subtitle}</div>
+          <div className="muted" style={{ fontSize: "0.82rem" }}>
+            {card.subtitle}
+          </div>
         </div>
-        <button className="btn" onClick={handleCopy}>
-          {copied ? "Copied!" : "Copy DSP Table"}
+        <button type="button" className="btn sm" onClick={handleCopy}>
+          {copied ? "Copied" : "Copy Table"}
         </button>
       </div>
 
       {card.warning_banner && (
-        <div className="banner warn" style={{ marginTop: "0.75rem" }}>
+        <div className="banner warn" style={{ marginTop: "0.65rem" }}>
           <strong>{card.warning_banner}</strong>
         </div>
       )}
@@ -46,7 +48,7 @@ export function ManualDspCard({ card }: Props) {
               <th>Done</th>
               <th>Channel / Slot</th>
               <th>Setting</th>
-              <th>Enter Exact Value</th>
+              <th>Value</th>
               <th>Notes</th>
             </tr>
           </thead>

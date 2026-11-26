@@ -23,7 +23,7 @@ export function UpdateBanner() {
     if (!update.installer_url) return;
     setInstalling(true);
     setErr(null);
-    setStatusMsg("Downloading update installer...");
+    setStatusMsg("Downloading update...");
     try {
       const res = await api.installAppUpdate(
         update.installer_url,
@@ -31,8 +31,8 @@ export function UpdateBanner() {
       );
       setStatusMsg(
         res.launched
-          ? "Installer launched — Ultimate Tuning Tool will close briefly and restart with the new version."
-          : `Downloaded update to ${res.installer_path}. Run it to complete installation.`
+          ? "Installer launched — restarting UTT shortly."
+          : `Downloaded update to ${res.installer_path}.`
       );
     } catch (ex) {
       setErr(ex instanceof Error ? ex.message : String(ex));
@@ -43,37 +43,33 @@ export function UpdateBanner() {
   };
 
   return (
-    <div className="banner info" style={{ justifyContent: "space-between", marginBottom: "0.75rem" }}>
-      <div style={{ flex: "1 1 320px" }}>
-        <strong>New UTT Update Available: v{update.latest_version}</strong>{" "}
-        <span className="badge ok">Current: v{update.current_version}</span>
-        {update.release_name && (
-          <div className="muted" style={{ fontSize: "0.84rem", marginTop: "0.2rem" }}>
-            {update.release_name}
-          </div>
-        )}
-        {statusMsg && <div style={{ color: "var(--ok)", fontSize: "0.85rem", marginTop: "0.25rem" }}>{statusMsg}</div>}
-        {err && <div style={{ color: "var(--danger)", fontSize: "0.85rem", marginTop: "0.25rem" }}>{err}</div>}
+    <div className="banner info">
+      <div className="row" style={{ gap: "0.5rem" }}>
+        <strong className="mono" style={{ color: "var(--text-heading)" }}>
+          UTT v{update.latest_version} available
+        </strong>
+        <span className="badge muted">Current v{update.current_version}</span>
+        {statusMsg && <span style={{ fontSize: "0.82rem", color: "var(--ok-dot)" }}>{statusMsg}</span>}
+        {err && <span style={{ fontSize: "0.82rem", color: "var(--danger)" }}>{err}</span>}
       </div>
-      <div className="row" style={{ gap: "0.45rem" }}>
+      <div className="row" style={{ gap: "0.4rem" }}>
         {update.installer_url && (
-          <button className="btn primary" onClick={handleInstall} disabled={installing}>
-            {installing ? "Updating..." : "Update Now (Auto-Install)"}
+          <button className="btn sm primary" onClick={handleInstall} disabled={installing}>
+            {installing ? "Updating..." : "Update Now"}
           </button>
         )}
         {update.release_url && (
-          <a
-            className="btn"
-            href={update.release_url}
-            target="_blank"
-            rel="noreferrer"
-            style={{ textDecoration: "none" }}
-          >
-            Release Notes
+          <a className="btn sm" href={update.release_url} target="_blank" rel="noreferrer">
+            Notes
           </a>
         )}
-        <button className="btn" onClick={() => setDismissed(true)} disabled={installing}>
-          Dismiss
+        <button
+          className="btn sm"
+          aria-label="Dismiss update"
+          onClick={() => setDismissed(true)}
+          disabled={installing}
+        >
+          ×
         </button>
       </div>
     </div>

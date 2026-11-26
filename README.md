@@ -20,7 +20,7 @@
 
 ## Quick Start
 
-1. Download **`UTT-Setup-1.1.0.exe`** from **[Releases](https://github.com/GrevaProgramming/Ultimate-Tuning-Tool/releases/latest)** and install.
+1. Download **`UTT-Setup-1.2.0.exe`** from **[Releases](https://github.com/GrevaProgramming/Ultimate-Tuning-Tool/releases/latest)** and install.
 2. Open **UTT** — if Room EQ Wizard isn't installed yet, click **Auto-Install REW (1-Click)** inside the app (REW Free & Pro supported).
 3. **Auto-Updater** notifies you on startup whenever a newer version is available.
 
@@ -30,7 +30,8 @@
 
 - **Speaker-Safe Measurements:** Band-limited LR4 pink noise floors, silent cabin SNR checks, live mic-clipping rejection, and `.cal` double-calibration guardrails.
 - **Smart Crossovers & Alignment:** Near-field THD lower crossover solver, acoustic timing-reference impulse TA, click-train Ear Check, and post-EQ phase/polarity summation.
-- **Null-Safe Batch EQ:** Masks cabin cancellation nulls, cuts reflection spikes first, restrains low-end boost, and includes 7 community house curves (Audiofrog, ResoNix, Jazzi, Harman, RAW-Cat, Half-Whitledge) + custom `.txt` import.
+- **Null-Safe Batch EQ & 0 dBFS Headroom Check:** Masks cabin cancellation nulls, cuts reflection spikes first, restrains low-end boost, audits final EQ + gain for `0 dBFS` clipping risk with 1-click uniform trim, and includes 7 community house curves (Audiofrog, ResoNix, Jazzi, Harman, RAW-Cat, Half-Whitledge) + custom `.txt` import.
+- **Beginner Safety Guardrails:** Warns on skipped prerequisites or bad distances, prevents inverted crossovers, and keeps double-clicks on TA/Phase solvers idempotent.
 - **Direct DSP Exports:** Export **REW Generic PEQ (`.txt`)**, **MiniDSP Biquads (`48/96 kHz`)**, **Helix DSP (`.afpx`)**, full-car `.zip` packs, and printable tuning sheets.
 - **Portable Backups:** Export/import complete vehicle sessions + `.npz` traces as `.utt.zip`.
 
