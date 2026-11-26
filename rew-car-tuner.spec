@@ -8,6 +8,7 @@ ROOT = Path(SPECPATH).resolve()
 
 datas = [
     (str(ROOT / "frontend" / "dist"), "frontend/dist"),
+    (str(ROOT / "assets" / "rew-car-tuner.ico"), "assets"),
 ]
 binaries = []
 hiddenimports = [
@@ -57,6 +58,7 @@ exe = EXE(
     [],
     exclude_binaries=True,
     name="RewCarTuner",
+    icon=str(ROOT / "assets" / "rew-car-tuner.ico"),
     debug=False,
     bootloader_ignore_signals=False,
     strip=False,
