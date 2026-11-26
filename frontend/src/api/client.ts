@@ -31,6 +31,9 @@ export interface CalibrationFileInfo {
   min_freq_hz: number;
   max_freq_hz: number;
   sensitivity_offset_db: number | null;
+  saved_path?: string | null;
+  rew_cal_status?: "loaded_in_rew" | "not_loaded_in_rew" | "unknown";
+  user_confirmed_loaded_in_rew?: boolean | null;
 }
 
 export interface GainStagingState {
@@ -73,6 +76,7 @@ export interface TuningSession {
   calibration_file: CalibrationFileInfo | null;
   ambient_baseline_trace_id?: string | null;
   ambient_noise_floor_db?: number | null;
+  timing_ref_channel_id?: string | null;
   mic_clipped_backoff_pairs?: Record<string, boolean>;
   custom_target_curve?: TargetCurveSpec | null;
   current_step: number;
@@ -235,6 +239,29 @@ export interface SolveEqResponse {
   limiting_channel_label?: string | null;
   target_shift_db: number;
   low_end_capped: boolean;
+}
+
+export interface SolveAllEqResponse {
+  results: SolveEqResponse[];
+  solved_channel_ids: string[];
+  skipped_channel_ids: string[];
+  limiting_channel_id?: string | null;
+  limiting_channel_label?: string | null;
+  target_shift_db: number;
+  session: TuningSession;
+}
+
+export interface FullSystemVerifyResponse {
+  trace: TraceRecord;
+  frequencies_hz: number[];
+  measured_db: number[];
+  target_db: number[];
+  target_rms_db: number;
+  passed: boolean;
+  crossover_warnings: string[];
+  lr_balance_warnings: string[];
+  snr_check?: SnrCheckResult | null;
+  session: TuningSession;
 }
 
 export interface IterationSummaryResponse {
@@ -424,6 +451,27 @@ export const api = {
     apiFetch<CalibrationFileInfo>(`/api/sessions/${sessionId}/calibration`, {
       method: "POST",
       body: JSON.stringify({ filename, content }),
+    }),
+  setCalibrationRewStatus: (sessionId: string, user_confirmed_loaded_in_rew: boolean) =>
+    apiFetch<CalibrationFileInfo>(`/api/sessions/${sessionId}/calibration/rew-status`, {
+      method: "PATCH",
+      body: JSON.stringify({ user_confirmed_loaded_in_rew }),
+    }),
+  overrideChannelDsp: (
+    sessionId: string,
+    channelId: string,
+    payload: {
+      hpf_hz?: number | null;
+      lpf_hz?: number | null;
+      delay_ms?: number | null;
+      gain_db?: number | null;
+      inverted?: boolean;
+      clear_lpf?: boolean;
+    }
+  ) =>
+    apiFetch<TuningSession>(`/api/sessions/${sessionId}/channels/${channelId}/dsp`, {
+      method: "PATCH",
+      body: JSON.stringify(payload),
     }),
 
   updateTopology: (
@@ -625,6 +673,19 @@ export const api = {
       method: "POST",
       body: JSON.stringify(payload),
     }),
+  solveAllEq: (
+    sessionId: string,
+    payload: {
+      target_curve_id?: string;
+      max_boost_db?: number;
+      higher_accuracy?: boolean;
+      use_weakest_speaker_leveling?: boolean;
+    }
+  ) =>
+    apiFetch<SolveAllEqResponse>(`/api/sessions/${sessionId}/solve/eq-all`, {
+      method: "POST",
+      body: JSON.stringify(payload),
+    }),
   solveUpperCrossovers: (sessionId: string) =>
     apiFetch<{
       analyses: Array<{
@@ -669,4 +730,17 @@ export const api = {
       method: "POST",
       body: JSON.stringify({ pair_key: pair_key || null }),
     }),
+  verifyFullSystem: (
+    sessionId: string,
+    payload: { duration_s?: number; averages?: number; use_mock: boolean }
+  ) =>
+    apiFetch<FullSystemVerifyResponse>(`/api/sessions/${sessionId}/verify/full-system`, {
+      method: "POST",
+      body: JSON.stringify(payload),
+    }),
+  getTuningSheet: (sessionId: string) =>
+    apiFetch<{ filename: string; content: string }>(`/api/sessions/${sessionId}/export/tuning-sheet`),
+  getChannelPeqUrl: (sessionId: string, channelId: string) =>
+    `/api/sessions/${sessionId}/export/peq/${encodeURIComponent(channelId)}`,
+  getAllPeqZipUrl: (sessionId: string) => `/api/sessions/${sessionId}/export/peq-zip`,
 };

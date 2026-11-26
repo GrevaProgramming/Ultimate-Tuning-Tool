@@ -14,14 +14,23 @@ export function Step7UnsmoothedEq({ session, onSessionUpdate, onNext }: Props) {
   const [channelId, setChannelId] = useState(session.channels[0]?.id || "");
   const [maxBoost, setMaxBoost] = useState(session.max_boost_db || 4.5);
   const [higherAccuracy, setHigherAccuracy] = useState(false);
-  const [result, setResult] = useState<SolveEqResponse | null>(null);
+  const [resultsByCh, setResultsByCh] = useState<Record<string, SolveEqResponse>>({});
+  const [batchSummary, setBatchSummary] = useState<{
+    solved: number;
+    skipped: number;
+    limiting?: string | null;
+    shiftDb: number;
+  } | null>(null);
   const [busy, setBusy] = useState(false);
   const [err, setErr] = useState<string | null>(null);
 
-  const handleSolve = async () => {
+  const result = resultsByCh[channelId] || null;
+
+  const handleSolveOne = async () => {
     if (!channelId) return;
     setBusy(true);
     setErr(null);
+    setBatchSummary(null);
     try {
       const res = await api.solveEq(session.session_id, {
         channel_id: channelId,
@@ -30,7 +39,39 @@ export function Step7UnsmoothedEq({ session, onSessionUpdate, onNext }: Props) {
         higher_accuracy: higherAccuracy,
         use_weakest_speaker_leveling: true,
       });
-      setResult(res);
+      setResultsByCh((prev) => ({ ...prev, [channelId]: res }));
+      onSessionUpdate(res.session);
+    } catch (ex) {
+      setErr(ex instanceof Error ? ex.message : String(ex));
+    } finally {
+      setBusy(false);
+    }
+  };
+
+  const handleSolveAll = async () => {
+    setBusy(true);
+    setErr(null);
+    try {
+      const res = await api.solveAllEq(session.session_id, {
+        target_curve_id: session.selected_target_curve_id,
+        max_boost_db: maxBoost,
+        higher_accuracy: higherAccuracy,
+        use_weakest_speaker_leveling: true,
+      });
+      const nextMap: Record<string, SolveEqResponse> = { ...resultsByCh };
+      for (const item of res.results) {
+        nextMap[item.channel_id] = item;
+      }
+      setResultsByCh(nextMap);
+      if (res.solved_channel_ids.length > 0 && !nextMap[channelId]) {
+        setChannelId(res.solved_channel_ids[0]);
+      }
+      setBatchSummary({
+        solved: res.solved_channel_ids.length,
+        skipped: res.skipped_channel_ids.length,
+        limiting: res.limiting_channel_label,
+        shiftDb: res.target_shift_db,
+      });
       onSessionUpdate(res.session);
     } catch (ex) {
       setErr(ex instanceof Error ? ex.message : String(ex));
@@ -57,18 +98,23 @@ export function Step7UnsmoothedEq({ session, onSessionUpdate, onNext }: Props) {
               <code>+{maxBoost.toFixed(1)} dB</code>
             </p>
           </div>
-          <button className="btn" onClick={onNext}>
-            Continue to Step 8 (Phase)
-          </button>
+          <div className="row" style={{ gap: "0.5rem" }}>
+            <a className="btn" href={api.getAllPeqZipUrl(session.session_id)} download>
+              Export All REW PEQ (.zip)
+            </a>
+            <button className="btn" onClick={onNext}>
+              Continue to Step 8 (Phase)
+            </button>
+          </div>
         </div>
 
-        <div className="row" style={{ marginTop: "0.75rem" }}>
+        <div className="row" style={{ marginTop: "0.75rem", flexWrap: "wrap", gap: "0.65rem" }}>
           <label className="field">
-            Channel to Optimize
+            Channel to Inspect / Solve
             <select value={channelId} onChange={(e) => setChannelId(e.target.value)}>
               {session.channels.map((ch) => (
                 <option key={ch.id} value={ch.id}>
-                  {ch.label}
+                  {ch.label} {resultsByCh[ch.id] ? "✓" : ""}
                 </option>
               ))}
             </select>
@@ -95,8 +141,11 @@ export function Step7UnsmoothedEq({ session, onSessionUpdate, onNext }: Props) {
             Higher Accuracy (2-Measurement Power Average)
           </label>
 
-          <button className="btn primary" onClick={handleSolve} disabled={busy || !channelId}>
-            {busy ? "Optimizing..." : "Run Unsmoothed-Aware EQ"}
+          <button className="btn" onClick={handleSolveOne} disabled={busy || !channelId}>
+            {busy ? "Optimizing..." : "Solve Selected Channel"}
+          </button>
+          <button className="btn primary" onClick={handleSolveAll} disabled={busy}>
+            {busy ? "Solving All..." : "Solve All Measured Channels"}
           </button>
         </div>
 
@@ -106,21 +155,38 @@ export function Step7UnsmoothedEq({ session, onSessionUpdate, onNext }: Props) {
           </div>
         )}
 
+        {batchSummary && (
+          <div className="banner ok" style={{ marginTop: "0.75rem" }}>
+            Solved EQ for <strong>{batchSummary.solved}</strong> channel(s)
+            {batchSummary.skipped > 0 ? ` (${batchSummary.skipped} unmeasured channel(s) skipped)` : ""}
+            {batchSummary.limiting
+              ? ` — Target anchored to weakest speaker '${batchSummary.limiting}' (-${batchSummary.shiftDb.toFixed(1)} dB shift).`
+              : "."}
+          </div>
+        )}
+
         {result && (
           <div style={{ marginTop: "1rem", display: "flex", flexDirection: "column", gap: "0.75rem" }}>
-            <div className="row" style={{ gap: "0.5rem" }}>
-              <span className="badge ok">
-                {result.traces_averaged >= 2 ? `Higher Accuracy (${result.traces_averaged}-Trace Power Avg)` : "Single MMM Trace"}
-              </span>
-              {result.limiting_channel_label && (
-                <span className="badge info">
-                  System Target Anchored to Weakest Speaker: {result.limiting_channel_label} (
-                  -{result.target_shift_db.toFixed(1)} dB shift)
+            <div className="row" style={{ gap: "0.5rem", justifyContent: "space-between" }}>
+              <div className="row" style={{ gap: "0.5rem" }}>
+                <span className="badge ok">
+                  {result.traces_averaged >= 2
+                    ? `Higher Accuracy (${result.traces_averaged}-Trace Power Avg)`
+                    : "Single MMM Trace"}
                 </span>
-              )}
-              {result.low_end_capped && (
-                <span className="badge muted">Low-End Boost Cap Active (&lt;60 Hz ≤ 1.5 dB)</span>
-              )}
+                {result.limiting_channel_label && (
+                  <span className="badge info">
+                    System Target Anchored to Weakest Speaker: {result.limiting_channel_label} (
+                    -{result.target_shift_db.toFixed(1)} dB shift)
+                  </span>
+                )}
+                {result.low_end_capped && (
+                  <span className="badge muted">Low-End Boost Cap Active (&lt;60 Hz ≤ 1.5 dB)</span>
+                )}
+              </div>
+              <a className="btn" href={api.getChannelPeqUrl(session.session_id, result.channel_id)} download>
+                Export {result.channel_id} PEQ (.txt)
+              </a>
             </div>
             <AcousticChart
               plot={null}

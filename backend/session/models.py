@@ -41,6 +41,7 @@ class TraceStage(str, Enum):
     LP_TA_PASS2 = "lp_ta_pass2"
     MMM_EQ = "mmm_eq"
     PHASE = "phase"
+    FULL_SYSTEM_VERIFY = "full_system_verify"
 
 
 STAGE_LABELS: dict[TraceStage, str] = {
@@ -51,6 +52,7 @@ STAGE_LABELS: dict[TraceStage, str] = {
     TraceStage.LP_TA_PASS2: "LP_TA",
     TraceStage.MMM_EQ: "MMM",
     TraceStage.PHASE: "Phase",
+    TraceStage.FULL_SYSTEM_VERIFY: "FullSystem",
 }
 
 
@@ -90,6 +92,9 @@ class CalibrationFileInfo(BaseModel):
     max_freq_hz: float
     sensitivity_offset_db: Optional[float] = None
     raw_content: str = ""
+    saved_path: Optional[str] = None
+    rew_cal_status: str = "unknown"  # "loaded_in_rew" | "not_loaded_in_rew" | "unknown"
+    user_confirmed_loaded_in_rew: Optional[bool] = None
 
 
 class GainStagingState(BaseModel):
@@ -222,6 +227,7 @@ class TuningSession(BaseModel):
     channels: list[ChannelConfig] = Field(default_factory=lambda: build_topology_channels("2way_front_sub"))
     ambient_baseline_trace_id: Optional[str] = None
     ambient_noise_floor_db: Optional[float] = None
+    timing_ref_channel_id: Optional[str] = None
     mic_clipped_backoff_pairs: dict[str, bool] = Field(default_factory=dict)
     custom_target_curve: Optional[dict[str, Any]] = None
     level_checks: list[LevelCheckResult] = Field(default_factory=list)

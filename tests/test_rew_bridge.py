@@ -192,3 +192,23 @@ def test_fastapi_serves_built_frontend_and_health(monkeypatch, tmp_path: Path) -
     asset = client.get("/assets/app.js")
     assert asset.status_code == 200
     assert "console.log('ok')" in asset.text
+
+
+def test_clean_child_env_strips_pyinstaller_internal_paths(monkeypatch, tmp_path: Path) -> None:
+    import os
+    import sys
+    from backend.rew_bridge.launcher import _clean_child_env
+
+    meipass_dir = str(tmp_path / "dist" / "RewCarTuner" / "_internal")
+    keep_dir = str(tmp_path / "Windows" / "System32")
+    monkeypatch.setattr(sys, "_MEIPASS", meipass_dir, raising=False)
+    monkeypatch.setenv("PATH", os.pathsep.join([meipass_dir, meipass_dir + os.sep + "sub", keep_dir]))
+    monkeypatch.setenv("LD_LIBRARY_PATH", meipass_dir)
+    monkeypatch.setenv("_MEIPASS2", meipass_dir)
+
+    cleaned = _clean_child_env()
+    assert meipass_dir not in cleaned["PATH"]
+    assert "_internal" not in cleaned["PATH"].lower()
+    assert keep_dir in cleaned["PATH"]
+    assert "LD_LIBRARY_PATH" not in cleaned
+    assert "_MEIPASS2" not in cleaned

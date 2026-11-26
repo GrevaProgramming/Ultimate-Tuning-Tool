@@ -124,3 +124,72 @@ def test_phase4_iteration_summary_compare_and_apf_routes(monkeypatch, tmp_path: 
     apf_data = apf_resp.json()
     assert len(apf_data["recommendations"]) == 1
     assert "All-Pass" in apf_data["dsp_card"]["title"]
+
+    # Calibration REW-status toggle, timing ref persistence, & manual DSP override
+    cal_up = client.post(
+        f"/api/sessions/{sid}/calibration",
+        json={"filename": "umik.cal", "content": "20 -1.5\n1000 0.0\n20000 2.0\n"},
+    )
+    assert cal_up.status_code == 200
+    cal_confirm = client.patch(
+        f"/api/sessions/{sid}/calibration/rew-status",
+        json={"user_confirmed_loaded_in_rew": False},
+    )
+    assert cal_confirm.status_code == 200
+    assert cal_confirm.json()["user_confirmed_loaded_in_rew"] is False
+
+    upd_sess = client.patch(
+        f"/api/sessions/{sid}",
+        json={"timing_ref_channel_id": "FR_Tweeter"},
+    )
+    assert upd_sess.status_code == 200
+    assert upd_sess.json()["timing_ref_channel_id"] == "FR_Tweeter"
+
+    ovr = client.patch(
+        f"/api/sessions/{sid}/channels/FL_Midbass/dsp",
+        json={"hpf_hz": 80.0, "lpf_hz": 3150.0, "delay_ms": 1.15},
+    )
+    assert ovr.status_code == 200
+    fl_mb = next(c for c in ovr.json()["channels"] if c["id"] == "FL_Midbass")
+    assert fl_mb["dsp_state"]["hpf_hz"] == 80.0
+    assert fl_mb["dsp_state"]["lpf_hz"] == 3150.0
+    assert fl_mb["dsp_state"]["delay_ms"] == 1.15
+
+    # Capture MMM for FR_Midbass too so batch EQ solves multiple channels cleanly
+    mmm_fr = client.post(
+        f"/api/sessions/{sid}/measure/mmm",
+        json={"channel_id": "FR_Midbass", "use_mock": True},
+    )
+    assert mmm_fr.status_code == 200
+
+    # Batch solve all measured channels + REW PEQ exports + tuning sheet
+    batch_eq = client.post(
+        f"/api/sessions/{sid}/solve/eq-all",
+        json={"max_boost_db": 4.5},
+    )
+    assert batch_eq.status_code == 200
+    assert "FL_Midbass" in batch_eq.json()["solved_channel_ids"]
+    assert "FR_Midbass" in batch_eq.json()["solved_channel_ids"]
+
+    peq_txt = client.get(f"/api/sessions/{sid}/export/peq/FL_Midbass")
+    assert peq_txt.status_code == 200
+    assert "Equaliser: Generic" in peq_txt.text
+
+    peq_zip = client.get(f"/api/sessions/{sid}/export/peq-zip")
+    assert peq_zip.status_code == 200
+    assert peq_zip.headers["content-type"] == "application/zip"
+
+    sheet = client.get(f"/api/sessions/{sid}/export/tuning-sheet")
+    assert sheet.status_code == 200
+    assert "FR_Tweeter" in sheet.json()["content"]
+
+    # Final Full-System Verification MMM
+    verify = client.post(
+        f"/api/sessions/{sid}/verify/full-system",
+        json={"use_mock": True},
+    )
+    assert verify.status_code == 200
+    v_data = verify.json()
+    assert v_data["trace"]["stage"] == "full_system_verify"
+    assert len(v_data["frequencies_hz"]) == 240
+    assert v_data["target_rms_db"] >= 0.0

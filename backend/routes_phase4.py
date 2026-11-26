@@ -3,17 +3,39 @@
 from __future__ import annotations
 
 from typing import Optional
+import uuid
 
 from fastapi import APIRouter, HTTPException, Request
+from fastapi.responses import PlainTextResponse, Response
+import httpx
 import numpy as np
 from pydantic import BaseModel, Field
 
+from backend.acoustic.eq_engine import fractional_octave_smooth
 from backend.acoustic.phase import ApfRecommendation, optimize_lr_apf
+from backend.acoustic.snr import SnrCheckResult
 from backend.acoustic.targets import evaluate_target_curve
+from backend.audio.generator import SignalType
 from backend.dsp_targets.base import DspInstructionCard, DspInstructionRow
+from backend.dsp_targets.exporter import (
+    build_peq_export_zip,
+    format_full_car_tuning_sheet,
+    format_rew_generic_peq_txt,
+)
 from backend.dsp_targets.manual_dsp import ManualDspAdapter
-from backend.routes_phase2 import _get_store, _require_session
-from backend.session.models import ChannelConfig, SpeakerSide, TraceRecord, TraceStage, TuningSession
+from backend.rew_bridge.automation import MmmCoordinator, SweepTriggerBackend
+from backend.rew_bridge.client import RewApiClient
+from backend.rew_bridge.mock_rew import create_mock_rew_app
+from backend.rew_bridge.models import FrequencyResponseData, MeasurementBundle, MeasurementSummary
+from backend.routes_phase2 import (
+    _check_trace_snr,
+    _get_player,
+    _get_store,
+    _maybe_apply_software_cal,
+    _require_channel,
+    _require_session,
+)
+from backend.session.models import ChannelConfig, DriverType, SpeakerSide, TraceRecord, TraceStage, TuningSession
 
 router = APIRouter(prefix="/api", tags=["phase4"])
 
@@ -164,7 +186,10 @@ async def compare_traces(
     after_fr = np.interp(grid, fa, ma)
 
     curve_id = payload.target_curve_id or session.selected_target_curve_id
-    rel_target = np.asarray(evaluate_target_curve(curve_id, grid.tolist()), dtype=np.float64)
+    rel_target = np.asarray(
+        evaluate_target_curve(curve_id, grid.tolist(), custom_curve=session.custom_target_curve),
+        dtype=np.float64,
+    )
     # Level-align target to after trace median across 80 Hz - 10 kHz
     mid_mask = (grid >= max(lo, 80.0)) & (grid <= min(hi, 10000.0))
     if not np.any(mid_mask):
@@ -320,5 +345,255 @@ async def solve_optional_apf(
             for r in recs
         ],
         dsp_card=card,
+        session=session,
+    )
+
+
+# ---- PEQ Export (.txt / .zip), Tuning Sheet, and Full-System Verification MMM ----
+
+@router.get("/sessions/{session_id}/export/peq/{channel_id}")
+async def export_channel_peq_txt(request: Request, session_id: str, channel_id: str) -> PlainTextResponse:
+    store = _get_store(request)
+    session = _require_session(store, session_id)
+    ch = _require_channel(session, channel_id)
+    bands = session.peq_bands_by_channel.get(ch.id, [])
+    content = format_rew_generic_peq_txt(ch, bands, session_name=session.name)
+    return PlainTextResponse(
+        content=content,
+        headers={"Content-Disposition": f'attachment; filename="{ch.id}_PEQ.txt"'},
+    )
+
+
+@router.get("/sessions/{session_id}/export/peq-zip")
+async def export_all_peq_zip(request: Request, session_id: str) -> Response:
+    store = _get_store(request)
+    session = _require_session(store, session_id)
+    zip_bytes = build_peq_export_zip(session)
+    safe_sess = "".join(c if c.isalnum() or c in "-_" else "_" for c in session.name).strip("_") or "car_tune"
+    return Response(
+        content=zip_bytes,
+        media_type="application/zip",
+        headers={"Content-Disposition": f'attachment; filename="{safe_sess}_PEQ_Export.zip"'},
+    )
+
+
+@router.get("/sessions/{session_id}/export/tuning-sheet")
+async def export_full_car_tuning_sheet(request: Request, session_id: str) -> dict[str, str]:
+    store = _get_store(request)
+    session = _require_session(store, session_id)
+    safe_sess = "".join(c if c.isalnum() or c in "-_" else "_" for c in session.name).strip("_") or "car_tune"
+    return {
+        "filename": f"{safe_sess}_Tuning_Sheet.txt",
+        "content": format_full_car_tuning_sheet(session),
+    }
+
+
+class FullSystemVerifyRequest(BaseModel):
+    duration_s: float = 8.0
+    averages: int = 30
+    level_dbfs: float = -20.0
+    play_pink_noise: bool = True
+    use_mock: bool = False
+
+
+class FullSystemVerifyResponse(BaseModel):
+    trace: TraceRecord
+    frequencies_hz: list[float]
+    measured_db: list[float]
+    target_db: list[float]
+    target_rms_db: float
+    passed: bool
+    crossover_warnings: list[str] = Field(default_factory=list)
+    lr_balance_warnings: list[str] = Field(default_factory=list)
+    snr_check: Optional[SnrCheckResult] = None
+    session: TuningSession
+
+
+class _MockVerifyTrigger(SweepTriggerBackend):
+    def __init__(self, mock_app: object) -> None:
+        self.mock_app = mock_app
+
+    def dismiss_blocking_dialogs(self) -> int:
+        return 0
+
+    def trigger_rew_measure(self) -> None:
+        pass
+
+    def trigger_rew_rta(self, action: str = "toggle") -> None:
+        rta = getattr(self.mock_app, "state").rta_state
+        if action == "start":
+            rta["running"] = True
+            rta["has_data"] = True
+        elif action == "stop":
+            rta["running"] = False
+
+
+def _synthesize_full_system_bundle(session: TuningSession, label: str) -> MeasurementBundle:
+    """Create realistic combined all-speakers-unmuted MMM trace following selected target curve."""
+    freqs = (20.0 * np.power(2.0, np.arange(480, dtype=np.float64) / 48.0)).tolist()
+    rel = np.asarray(
+        evaluate_target_curve(
+            session.selected_target_curve_id,
+            freqs,
+            custom_curve=session.custom_target_curve,
+        ),
+        dtype=np.float64,
+    )
+    rng = np.random.default_rng(77)
+    mags = 78.0 + rel + rng.normal(0.0, 0.7, size=len(freqs))
+    return MeasurementBundle(
+        summary=MeasurementSummary(id=str(uuid.uuid4()), title=label),
+        frequency_response=FrequencyResponseData(
+            frequencies_hz=[round(f, 2) for f in freqs],
+            magnitude_db=np.round(mags, 2).tolist(),
+            phase_deg=[0.0] * len(freqs),
+            start_freq_hz=20.0,
+            ppo=48,
+            smoothing="None",
+            unit="SPL",
+        ),
+    )
+
+
+@router.post("/sessions/{session_id}/verify/full-system", response_model=FullSystemVerifyResponse)
+async def verify_full_system_mmm(
+    request: Request,
+    session_id: str,
+    payload: FullSystemVerifyRequest,
+) -> FullSystemVerifyResponse:
+    """Capture an all-speakers-unmuted MMM sweep and evaluate combined car fit vs target curve."""
+    store = _get_store(request)
+    session = _require_session(store, session_id)
+    pass_num = store.next_pass_number(session_id, "full_system", TraceStage.FULL_SYSTEM_VERIFY)
+    label = f"Full_System_Verify_Pass{pass_num}"
+    player = _get_player(request)
+
+    if payload.use_mock:
+        mock_app = create_mock_rew_app(pro_licensed=False)
+        transport = httpx.ASGITransport(app=mock_app)
+        async with RewApiClient(base_url="http://rew.mock", transport=transport) as client:
+            coord = MmmCoordinator(
+                client=client,
+                config=request.app.state.config,
+                signal_player=None,
+                uia_trigger=_MockVerifyTrigger(mock_app),
+            )
+            result, _ = await coord.capture_mmm(
+                label=label,
+                duration_s=0.05,
+                averages=payload.averages,
+                play_pink_noise=False,
+            )
+        bundle = _synthesize_full_system_bundle(session, label)
+        trigger_method = result.trigger_method
+    else:
+        try:
+            async with RewApiClient(base_url=request.app.state.config.rew_base_url) as client:
+                coord = MmmCoordinator(
+                    client=client,
+                    config=request.app.state.config,
+                    signal_player=player if payload.play_pink_noise else None,
+                )
+                result, bundle = await coord.capture_mmm(
+                    label=label,
+                    duration_s=payload.duration_s,
+                    averages=payload.averages,
+                    level_dbfs=payload.level_dbfs,
+                    signal_type=SignalType.UNCORRELATED_PINK,
+                    output_device=session.output_device,
+                    play_pink_noise=payload.play_pink_noise,
+                    highpass_hz=20.0,
+                )
+            trigger_method = result.trigger_method
+        except Exception as exc:
+            raise HTTPException(status_code=502, detail=f"REW Full-System Verification failed: {exc}") from exc
+
+    _maybe_apply_software_cal(session, bundle)
+    trace = store.save_trace(
+        session_id=session_id,
+        channel_id="full_system",
+        stage=TraceStage.FULL_SYSTEM_VERIFY,
+        bundle=bundle,
+        trigger_method=trigger_method,
+        pass_number=pass_num,
+    )
+    snr_check = _check_trace_snr(store, session, bundle, None)
+
+    fr = bundle.frequency_response
+    assert fr is not None
+    raw_f = np.asarray(fr.frequencies_hz, dtype=np.float64)
+    raw_m = np.asarray(fr.magnitude_db, dtype=np.float64)
+    grid = np.geomspace(max(20.0, float(raw_f[0])), min(20000.0, float(raw_f[-1])), 240)
+    meas_smooth = fractional_octave_smooth(grid, np.interp(grid, raw_f, raw_m), 1.0 / 6.0)
+    rel_target = np.asarray(
+        evaluate_target_curve(
+            session.selected_target_curve_id,
+            grid.tolist(),
+            custom_curve=session.custom_target_curve,
+        ),
+        dtype=np.float64,
+    )
+    mid_mask = (grid >= 60.0) & (grid <= 12000.0)
+    if not np.any(mid_mask):
+        mid_mask = np.ones_like(grid, dtype=bool)
+    offset = float(np.median(meas_smooth[mid_mask] - rel_target[mid_mask]))
+    target_aligned = rel_target + offset
+    rms_err = float(np.sqrt(np.mean((meas_smooth[mid_mask] - target_aligned[mid_mask]) ** 2)))
+
+    # Flag crossover-region dips > 3.5 dB below target across adjacent active crossovers
+    xover_warnings: list[str] = []
+    seen_xos: list[float] = []
+    for ch in session.channels:
+        for xo in (ch.dsp_state.hpf_hz, ch.dsp_state.lpf_hz):
+            if xo and 40.0 <= xo <= 10000.0 and not any(abs(xo - s) < 10.0 for s in seen_xos):
+                seen_xos.append(xo)
+                mask = (grid >= xo * 0.78) & (grid <= xo * 1.28)
+                if np.any(mask):
+                    min_err = float(np.min(meas_smooth[mask] - target_aligned[mask]))
+                    if min_err <= -3.5:
+                        xover_warnings.append(
+                            f"Crossover dip near {xo:.0f} Hz ({min_err:.1f} dB below target) — re-check Step 8 Inter-Pair Phase/Delay."
+                        )
+
+    # Check L vs R tonal balance from latest MMM traces if both sides were captured
+    lr_warnings: list[str] = []
+    all_traces = store.list_traces(session_id)
+    pairs: dict[str, list[ChannelConfig]] = {}
+    for ch in session.channels:
+        pairs.setdefault(ch.pair_key, []).append(ch)
+    for pk, pchs in pairs.items():
+        left = next((c for c in pchs if c.side == SpeakerSide.LEFT), None)
+        right = next((c for c in pchs if c.side == SpeakerSide.RIGHT), None)
+        if not left or not right:
+            continue
+        tr_l = next((t for t in reversed(all_traces) if t.channel_id == left.id and t.stage == TraceStage.MMM_EQ and t.has_fr), None)
+        tr_r = next((t for t in reversed(all_traces) if t.channel_id == right.id and t.stage == TraceStage.MMM_EQ and t.has_fr), None)
+        if tr_l and tr_r:
+            al = store.load_trace_arrays(tr_l.trace_id)
+            ar = store.load_trace_arrays(tr_r.trace_id)
+            lo_b = left.dsp_state.hpf_hz or left.min_safe_hz
+            hi_b = left.dsp_state.lpf_hz or 16000.0
+            pm = (grid >= lo_b) & (grid <= hi_b)
+            if np.any(pm):
+                ml = np.interp(grid[pm], al["fr_freqs"], al["fr_mag"])
+                mr = np.interp(grid[pm], ar["fr_freqs"], ar["fr_mag"])
+                lr_delta = float(np.median(ml - mr))
+                if abs(lr_delta) >= 2.0:
+                    louder = "Left" if lr_delta > 0 else "Right"
+                    lr_warnings.append(
+                        f"Pair '{pk}' L/R median level differs by {abs(lr_delta):.1f} dB ({louder} louder) — verify gain balance."
+                    )
+
+    passed = rms_err <= 3.0 and len(xover_warnings) == 0
+    return FullSystemVerifyResponse(
+        trace=trace,
+        frequencies_hz=np.round(grid, 2).tolist(),
+        measured_db=np.round(meas_smooth, 2).tolist(),
+        target_db=np.round(target_aligned, 2).tolist(),
+        target_rms_db=round(rms_err, 2),
+        passed=passed,
+        crossover_warnings=xover_warnings,
+        lr_balance_warnings=lr_warnings,
+        snr_check=snr_check,
         session=session,
     )

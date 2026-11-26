@@ -22,9 +22,30 @@ export function Step8PhaseAlignment({ session, useMock, onSessionUpdate }: Props
   const [traces, setTraces] = useState<TraceRecord[]>([]);
   const [measuringId, setMeasuringId] = useState<string | null>(null);
   const [selectedPlot, setSelectedPlot] = useState<TracePlotData | null>(null);
+  const defaultTimingRef =
+    session.timing_ref_channel_id ||
+    session.channels.find((c) => c.side === "right" && c.driver_type === "tweeter")?.id ||
+    session.channels.find((c) => c.driver_type === "tweeter")?.id ||
+    "loopback";
+  const [timingRefId, setTimingRefId] = useState<string>(defaultTimingRef);
   const [snrResult, setSnrResult] = useState<SnrCheckResult | null>(null);
   const [phaseReport, setPhaseReport] = useState<SolvePhaseResponse | null>(null);
   const [err, setErr] = useState<string | null>(null);
+
+  const timingRefLabel =
+    timingRefId === "loopback"
+      ? "Loopback"
+      : session.channels.find((c) => c.id === timingRefId)?.label || timingRefId;
+
+  const handleTimingRefChange = async (nextId: string) => {
+    setTimingRefId(nextId);
+    try {
+      const updated = await api.updateSession(session.session_id, { timing_ref_channel_id: nextId });
+      onSessionUpdate(updated);
+    } catch {
+      // keep local selection
+    }
+  };
 
   const loadTraces = async () => {
     const all = await api.listTraces(session.session_id);
@@ -74,12 +95,32 @@ export function Step8PhaseAlignment({ session, useMock, onSessionUpdate }: Props
       <MicDisciplineBanner
         technique="Stationary Mic"
         muteOthers
+        timingRefChannelLabel={timingRefLabel}
         volumeLockReminder
         volumeHint="Post-EQ Stationary Sweeps | Sub ↔ Midbass Fine-Tuned Here"
-        instruction="Mount the mic stationary at the exact listening position with EQ & crossovers active. Measure each channel individually so we can align Intra-Pair (L vs R) phase and Inter-Pair crossover summation (maximizing Sub ↔ Midbass summed amplitude across the crossover)."
+        instruction={`Mount the mic stationary at the listening position with EQ & crossovers active. ${
+          timingRefId === "loopback"
+            ? "Using hardware loopback timing reference — mute all other speakers per sweep."
+            : `Acoustic Timing Reference is '${timingRefLabel}' — KEEP ${timingRefLabel} UNMUTED alongside the active channel (mute everything else) so phase delay locks accurately.`
+        } Solves Intra-Pair (L vs R) phase and Inter-Pair crossover amplitude summation.`}
       />
 
       <div className="card">
+        <div className="row" style={{ justifyContent: "space-between", marginBottom: "0.75rem" }}>
+          <label className="field" style={{ flexDirection: "row", alignItems: "center", gap: "0.6rem" }}>
+            <span>Acoustic Timing Reference:</span>
+            <select value={timingRefId} onChange={(e) => handleTimingRefChange(e.target.value)}>
+              <option value="loopback">Hardware Loopback (no ref speaker needed)</option>
+              {session.channels
+                .filter((c) => c.driver_type !== "subwoofer")
+                .map((c) => (
+                  <option key={c.id} value={c.id}>
+                    {c.label} (keep unmuted as REW Timing Ref)
+                  </option>
+                ))}
+            </select>
+          </label>
+        </div>
         <div className="row" style={{ justifyContent: "space-between" }}>
           <div>
             <h2>Step 8: Post-EQ Phase Alignment</h2>

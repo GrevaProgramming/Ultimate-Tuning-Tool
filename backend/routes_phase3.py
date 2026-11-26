@@ -43,6 +43,7 @@ from backend.routes_phase2 import (
     _check_trace_snr,
     _get_player,
     _get_store,
+    _maybe_apply_software_cal,
     _require_channel,
     _require_session,
     _synthesize_driver_mock_bundle,
@@ -388,6 +389,7 @@ async def measure_mmm(
         except Exception as exc:
             raise HTTPException(status_code=502, detail=f"REW MMM/RTA capture failed: {exc}") from exc
 
+    _maybe_apply_software_cal(session, bundle)
     trace = store.save_trace(
         session_id=session_id,
         channel_id=channel.id,
@@ -573,6 +575,175 @@ async def solve_unsmoothed_eq(
     )
 
 
+class SolveAllEqRequest(BaseModel):
+    target_curve_id: Optional[str] = None
+    max_boost_db: Optional[float] = None
+    max_bands: int = 10
+    higher_accuracy: bool = False
+    use_weakest_speaker_leveling: bool = True
+
+
+class SolveAllEqResponse(BaseModel):
+    results: list[SolveEqResponse]
+    solved_channel_ids: list[str]
+    skipped_channel_ids: list[str]
+    limiting_channel_id: Optional[str] = None
+    limiting_channel_label: Optional[str] = None
+    target_shift_db: float = 0.0
+    session: TuningSession
+
+
+@router.post("/sessions/{session_id}/solve/eq-all", response_model=SolveAllEqResponse)
+async def solve_all_eq(
+    request: Request,
+    session_id: str,
+    payload: SolveAllEqRequest,
+) -> SolveAllEqResponse:
+    """Solve unsmoothed-aware EQ across every measured channel in one pass."""
+    store = _get_store(request)
+    session = _require_session(store, session_id)
+    all_traces = store.list_traces(session_id)
+
+    curve_id = payload.target_curve_id or session.selected_target_curve_id
+    max_boost = payload.max_boost_db if payload.max_boost_db is not None else session.max_boost_db
+
+    per_channel_data: dict[str, tuple[list[float], list[float], Optional[list[float]], int]] = {}
+    skipped: list[str] = []
+    specs: list[tuple[str, str, list[float], list[float], Optional[float], Optional[float]]] = []
+
+    for ch in session.channels:
+        ch_traces = [t for t in all_traces if t.channel_id == ch.id and t.has_fr]
+        chosen_list: list[TraceRecord] = []
+        for st in (TraceStage.MMM_EQ, TraceStage.LP_TA_PASS2, TraceStage.LP_TA_PASS1, TraceStage.RAW):
+            matches = [t for t in ch_traces if t.stage == st]
+            if matches:
+                chosen_list = matches[-2:] if payload.higher_accuracy else [matches[-1]]
+                break
+        if not chosen_list:
+            skipped.append(ch.id)
+            continue
+
+        loaded_for_avg: list[tuple[list[float], list[float], Optional[list[float]]]] = []
+        for tr in chosen_list:
+            arrs = store.load_trace_arrays(tr.trace_id)
+            f_tr = arrs["fr_freqs"].tolist()
+            m_tr = arrs["fr_mag"].tolist()
+            p_tr = (
+                arrs["fr_phase"].tolist()
+                if "fr_phase" in arrs and len(arrs["fr_phase"]) == len(f_tr)
+                else None
+            )
+            loaded_for_avg.append((f_tr, m_tr, p_tr))
+
+        if len(loaded_for_avg) >= 2:
+            freqs, mags, avg_phase = average_fr_traces(loaded_for_avg)
+            phase: Optional[list[float]] = avg_phase if avg_phase else None
+        else:
+            freqs, mags, phase = loaded_for_avg[0]
+
+        per_channel_data[ch.id] = (freqs, mags, phase, len(chosen_list))
+        specs.append((ch.id, ch.label, freqs, mags, ch.dsp_state.hpf_hz or ch.min_safe_hz, ch.dsp_state.lpf_hz))
+
+    if not per_channel_data:
+        raise HTTPException(
+            status_code=400,
+            detail="No channel frequency response traces found yet. Measure at least one channel first.",
+        )
+
+    limiting_id: Optional[str] = None
+    limiting_label: Optional[str] = None
+    target_shift_db = 0.0
+    forced_offset: Optional[float] = None
+    if payload.use_weakest_speaker_leveling and len(specs) >= 2:
+        plan = compute_weakest_speaker_target_shift(
+            specs,
+            target_curve_id=curve_id,
+            max_boost_db=max_boost,
+            custom_target_curve=session.custom_target_curve,
+        )
+        if plan is not None:
+            forced_offset = plan.system_offset_db
+            limiting_id = plan.limiting_channel_id
+            limiting_label = plan.limiting_channel_label
+            target_shift_db = plan.downward_shift_db
+
+    results: list[SolveEqResponse] = []
+    solved_ids: list[str] = []
+    session.selected_target_curve_id = curve_id
+    adapter = ManualDspAdapter()
+
+    for ch in session.channels:
+        if ch.id not in per_channel_data:
+            continue
+        freqs, mags, phase, avg_cnt = per_channel_data[ch.id]
+        eq_res = run_unsmoothed_eq_engine(
+            frequencies_hz=freqs,
+            magnitude_db=mags,
+            target_curve_id=curve_id,
+            phase_deg=phase,
+            hpf_hz=ch.dsp_state.hpf_hz or ch.min_safe_hz,
+            lpf_hz=ch.dsp_state.lpf_hz,
+            max_boost_db=max_boost,
+            max_bands=payload.max_bands,
+            forced_target_offset_db=forced_offset,
+            custom_target_curve=session.custom_target_curve,
+        )
+        session.max_boost_db = eq_res.max_boost_db
+        band_dicts = [
+            {"freq_hz": b.freq_hz, "gain_db": b.gain_db, "q": b.q, "role": b.role, "notes": b.notes}
+            for b in eq_res.bands
+        ]
+        session.peq_bands_by_channel[ch.id] = band_dicts
+        solved_ids.append(ch.id)
+        card = adapter.format_peq_bands(ch.label, ch.id, band_dicts, max_boost_db=eq_res.max_boost_db)
+        results.append(
+            SolveEqResponse(
+                channel_id=ch.id,
+                target_curve_id=eq_res.target_curve_id,
+                max_boost_db=eq_res.max_boost_db,
+                frequencies_hz=eq_res.frequencies_hz,
+                raw_db=eq_res.raw_db,
+                smoothed_db=eq_res.smoothed_db,
+                target_db=eq_res.target_db,
+                predicted_db=eq_res.predicted_db,
+                null_masks=[
+                    NullMaskDto(center_hz=n.center_hz, low_hz=n.low_hz, high_hz=n.high_hz, depth_db=n.depth_db, reason=n.reason)
+                    for n in eq_res.null_masks
+                ],
+                reflection_spikes=[
+                    ReflectionSpikeDto(freq_hz=s.freq_hz, prominence_db=s.prominence_db, q=s.q, cut_db=s.cut_db, reason=s.reason)
+                    for s in eq_res.reflection_spikes
+                ],
+                bands=[PeqBandDto(**bd) for bd in band_dicts],
+                dsp_card=card,
+                session=session,
+                traces_averaged=avg_cnt,
+                limiting_channel_id=limiting_id,
+                limiting_channel_label=limiting_label,
+                target_shift_db=target_shift_db,
+                low_end_capped=eq_res.low_end_capped,
+            )
+        )
+
+    if 7 not in session.completed_steps:
+        session.completed_steps.append(7)
+    record_change_and_flag_downstream(session, "eq", detail=f"Batch solved {len(solved_ids)} channels")
+    session.current_step = max(session.current_step, 7)
+    store.save_session(session)
+    for res in results:
+        res.session = session
+
+    return SolveAllEqResponse(
+        results=results,
+        solved_channel_ids=solved_ids,
+        skipped_channel_ids=skipped,
+        limiting_channel_id=limiting_id,
+        limiting_channel_label=limiting_label,
+        target_shift_db=target_shift_db,
+        session=session,
+    )
+
+
 _BAND_ORDER: dict[DriverType, int] = {
     DriverType.SUBWOOFER: 0,
     DriverType.MIDBASS: 1,
@@ -720,6 +891,7 @@ async def measure_phase(
         except Exception as exc:
             raise HTTPException(status_code=502, detail=f"REW phase capture failed: {exc}") from exc
 
+    _maybe_apply_software_cal(session, bundle)
     trace = store.save_trace(
         session_id=session_id,
         channel_id=channel.id,

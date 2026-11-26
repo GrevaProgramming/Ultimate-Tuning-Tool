@@ -5,6 +5,7 @@ from __future__ import annotations
 import re
 from typing import Optional
 
+import numpy as np
 from pydantic import BaseModel
 
 from backend.session.models import CalibrationFileInfo
@@ -75,9 +76,9 @@ def list_audio_devices() -> dict[str, list[AudioDeviceInfo]]:
     return {"inputs": inputs, "outputs": outputs}
 
 
-def parse_calibration_file(content: str, filename: str = "mic.cal") -> CalibrationFileInfo:
-    """Parse and validate a REW / UMIK / Dayton microphone calibration file (.txt/.cal)."""
-    freqs: list[float] = []
+def parse_calibration_points(content: str) -> tuple[list[float], list[float], Optional[float]]:
+    """Extract sorted (frequencies_hz, offsets_db, sens_offset_db) from a REW .cal/.txt string."""
+    pts: list[tuple[float, float]] = []
     sens_offset: Optional[float] = None
 
     for raw_line in content.splitlines():
@@ -97,11 +98,19 @@ def parse_calibration_file(content: str, filename: str = "mic.cal") -> Calibrati
             continue
         try:
             freq = float(parts[0])
-            _db = float(parts[1])
+            db = float(parts[1])
             if 1.0 <= freq <= 100000.0:
-                freqs.append(freq)
+                pts.append((freq, db))
         except ValueError:
             continue
+
+    pts.sort(key=lambda p: p[0])
+    return [p[0] for p in pts], [p[1] for p in pts], sens_offset
+
+
+def parse_calibration_file(content: str, filename: str = "mic.cal") -> CalibrationFileInfo:
+    """Parse and validate a REW / UMIK / Dayton microphone calibration file (.txt/.cal)."""
+    freqs, _offsets, sens_offset = parse_calibration_points(content)
 
     if len(freqs) < 2:
         raise ValueError(
@@ -116,3 +125,35 @@ def parse_calibration_file(content: str, filename: str = "mic.cal") -> Calibrati
         sensitivity_offset_db=sens_offset,
         raw_content=content,
     )
+
+
+def should_apply_software_cal(cal: Optional[CalibrationFileInfo]) -> bool:
+    """Guardrail: only apply software .cal correction when REW is confirmed NOT using it."""
+    if cal is None or not cal.raw_content.strip():
+        return False
+    if cal.rew_cal_status == "loaded_in_rew":
+        return False
+    if cal.rew_cal_status == "not_loaded_in_rew":
+        return True
+    # Unknown REW status (e.g., Free-tier API): only apply if user explicitly confirmed REW does NOT have it
+    return cal.user_confirmed_loaded_in_rew is False
+
+
+def apply_calibration_correction(
+    frequencies_hz: list[float],
+    magnitude_db: list[float],
+    raw_cal_content: str,
+) -> list[float]:
+    """Subtract mic calibration offset curve (measured - cal_offset) on log-frequency axis."""
+    if not frequencies_hz or not magnitude_db or len(frequencies_hz) != len(magnitude_db):
+        return list(magnitude_db)
+    cal_f, cal_off, _ = parse_calibration_points(raw_cal_content)
+    if len(cal_f) < 2:
+        return list(magnitude_db)
+
+    log_cf = np.log10(np.asarray(cal_f, dtype=np.float64))
+    c_off = np.asarray(cal_off, dtype=np.float64)
+    log_q = np.log10(np.clip(np.asarray(frequencies_hz, dtype=np.float64), cal_f[0], cal_f[-1]))
+    interp_off = np.interp(log_q, log_cf, c_off)
+    corrected = np.asarray(magnitude_db, dtype=np.float64) - interp_off
+    return np.round(corrected, 3).tolist()

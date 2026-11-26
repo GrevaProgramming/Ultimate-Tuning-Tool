@@ -38,7 +38,28 @@ export function Step1HardwareSetup({ session, onSessionUpdate, onNext }: Props) 
       const info = await api.uploadCalibration(session.session_id, file.name, content);
       onSessionUpdate({ ...session, calibration_file: info });
       setStatusMsg(
-        `Loaded calibration '${info.filename}' (${info.point_count} points, ${info.min_freq_hz.toFixed(1)}–${info.max_freq_hz.toFixed(0)} Hz).`
+        `Loaded '${info.filename}' (${info.point_count} pts). REW cal status: ${
+          info.rew_cal_status === "loaded_in_rew"
+            ? "Synced in REW"
+            : info.rew_cal_status === "not_loaded_in_rew"
+            ? "Will be applied in software"
+            : "Unverified (confirm below)"
+        }.`
+      );
+    } catch (ex) {
+      setErr(ex instanceof Error ? ex.message : String(ex));
+    }
+  };
+
+  const handleConfirmRewCal = async (alreadyInRew: boolean) => {
+    setErr(null);
+    try {
+      const updatedCal = await api.setCalibrationRewStatus(session.session_id, alreadyInRew);
+      onSessionUpdate({ ...session, calibration_file: updatedCal });
+      setStatusMsg(
+        alreadyInRew
+          ? "Confirmed: .cal is loaded inside REW (software double-correction disabled)."
+          : "Confirmed: REW has no .cal active — calibration curve will be applied once in Python software."
       );
     } catch (ex) {
       setErr(ex instanceof Error ? ex.message : String(ex));
@@ -111,7 +132,35 @@ export function Step1HardwareSetup({ session, onSessionUpdate, onNext }: Props) 
                 {session.calibration_file.filename} ({session.calibration_file.point_count} pts)
               </span>
             )}
+            {session.calibration_file?.rew_cal_status === "loaded_in_rew" && (
+              <span className="badge ok">Loaded in REW (no double-cal)</span>
+            )}
+            {session.calibration_file?.rew_cal_status === "not_loaded_in_rew" && (
+              <span className="badge info">Software Cal Active</span>
+            )}
           </div>
+          {session.calibration_file?.rew_cal_status === "unknown" && (
+            <div className="banner warn" style={{ marginTop: "0.65rem", justifyContent: "space-between" }}>
+              <div>
+                <strong>Calibration Guardrail:</strong> Is your <code>{session.calibration_file.filename}</code> file
+                already loaded inside REW&apos;s Cal Files settings? (Prevents double-correcting by 2–4 dB.)
+              </div>
+              <div className="row" style={{ gap: "0.45rem" }}>
+                <button
+                  className={`btn ${session.calibration_file.user_confirmed_loaded_in_rew === true ? "primary" : ""}`}
+                  onClick={() => handleConfirmRewCal(true)}
+                >
+                  Yes, Loaded in REW
+                </button>
+                <button
+                  className={`btn ${session.calibration_file.user_confirmed_loaded_in_rew === false ? "primary" : ""}`}
+                  onClick={() => handleConfirmRewCal(false)}
+                >
+                  No, Apply in Software
+                </button>
+              </div>
+            </div>
+          )}
           {statusMsg && <div style={{ color: "var(--ok)", fontSize: "0.85rem", marginTop: "0.4rem" }}>{statusMsg}</div>}
         </div>
 

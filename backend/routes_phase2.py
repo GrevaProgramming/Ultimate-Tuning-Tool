@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 from dataclasses import asdict
+from pathlib import Path
 from typing import Any, Optional
 import uuid
 
@@ -25,7 +26,12 @@ from backend.acoustic.time_align import (
     compute_ruler_delays,
     evaluate_ear_check,
 )
-from backend.audio.devices import list_audio_devices, parse_calibration_file
+from backend.audio.devices import (
+    apply_calibration_correction,
+    list_audio_devices,
+    parse_calibration_file,
+    should_apply_software_cal,
+)
 from backend.audio.generator import SignalType, TestSignalPlayer, get_driver_pink_noise_hpf
 from backend.audio.monitor import (
     CLIP_THRESHOLD_DBFS,
@@ -35,6 +41,7 @@ from backend.audio.monitor import (
 )
 from backend.dsp_targets.base import DspInstructionCard
 from backend.dsp_targets.manual_dsp import ManualDspAdapter
+from backend.paths import get_user_data_dir
 from backend.rew_bridge.automation import (
     MmmCoordinator,
     SweepCoordinator,
@@ -82,12 +89,30 @@ class UpdateSessionRequest(BaseModel):
     vehicle: Optional[str] = None
     current_step: Optional[int] = None
     completed_steps: Optional[list[int]] = None
+    timing_ref_channel_id: Optional[str] = None
     notes: Optional[str] = None
 
 
 class CalibrationUploadRequest(BaseModel):
     filename: str = "mic.cal"
     content: str
+
+
+class CalibrationRewStatusRequest(BaseModel):
+    user_confirmed_loaded_in_rew: bool
+
+
+class ChannelDspOverrideRequest(BaseModel):
+    hpf_hz: Optional[float] = None
+    hpf_slope_db: Optional[int] = None
+    hpf_type: Optional[str] = None
+    lpf_hz: Optional[float] = None
+    lpf_slope_db: Optional[int] = None
+    lpf_type: Optional[str] = None
+    delay_ms: Optional[float] = None
+    gain_db: Optional[float] = None
+    inverted: Optional[bool] = None
+    clear_lpf: bool = False
 
 
 class TopologyUpdateRequest(BaseModel):
@@ -281,6 +306,17 @@ def _snr_band_for_channel(channel: Optional[ChannelConfig]) -> tuple[float, floa
     if channel.driver_type == DriverType.TWEETER:
         return (1500.0, 14000.0)
     return (80.0, 12000.0)
+
+
+def _maybe_apply_software_cal(session: TuningSession, bundle: MeasurementBundle) -> None:
+    """Apply mic .cal curve in Python ONLY when confirmed REW did not already apply it."""
+    if bundle.frequency_response and should_apply_software_cal(session.calibration_file):
+        assert session.calibration_file is not None
+        bundle.frequency_response.magnitude_db = apply_calibration_correction(
+            bundle.frequency_response.frequencies_hz,
+            bundle.frequency_response.magnitude_db,
+            session.calibration_file.raw_content,
+        )
 
 
 def _check_trace_snr(
@@ -517,6 +553,7 @@ async def _capture_channel_measurement(
             impulse_blurred=False,
         )
 
+    _maybe_apply_software_cal(session, bundle)
     trace = store.save_trace(
         session_id=session.session_id,
         channel_id=channel.id,
@@ -583,6 +620,8 @@ async def update_session(
         session.current_step = payload.current_step
     if payload.completed_steps is not None:
         session.completed_steps = payload.completed_steps
+    if payload.timing_ref_channel_id is not None:
+        session.timing_ref_channel_id = payload.timing_ref_channel_id
     if payload.notes is not None:
         session.notes = payload.notes
     return store.save_session(session)
@@ -633,9 +672,93 @@ async def upload_calibration(
         cal_info = parse_calibration_file(payload.content, filename=payload.filename)
     except ValueError as exc:
         raise HTTPException(status_code=400, detail=str(exc)) from exc
+
+    cal_dir = get_user_data_dir() / "calibrations"
+    cal_dir.mkdir(parents=True, exist_ok=True)
+    safe_name = "".join(c if c.isalnum() or c in "._-" else "_" for c in Path(payload.filename).name) or "mic.cal"
+    cal_path = cal_dir / f"{session_id}_{safe_name}"
+    cal_path.write_text(payload.content, encoding="utf-8")
+    cal_info.saved_path = str(cal_path)
+
+    rew_status = "unknown"
+    try:
+        async with RewApiClient(base_url=request.app.state.config.rew_base_url, timeout=1.5) as client:
+            rew_status = await client.push_input_calibration(str(cal_path))
+    except Exception:
+        rew_status = "unknown"
+    cal_info.rew_cal_status = rew_status
+
     session.calibration_file = cal_info
     store.save_session(session)
     return cal_info
+
+
+@router.patch("/sessions/{session_id}/calibration/rew-status", response_model=CalibrationFileInfo)
+async def set_calibration_rew_status(
+    request: Request,
+    session_id: str,
+    payload: CalibrationRewStatusRequest,
+) -> CalibrationFileInfo:
+    store = _get_store(request)
+    session = _require_session(store, session_id)
+    if session.calibration_file is None:
+        raise HTTPException(status_code=400, detail="Upload a calibration file first.")
+    session.calibration_file.user_confirmed_loaded_in_rew = payload.user_confirmed_loaded_in_rew
+    store.save_session(session)
+    return session.calibration_file
+
+
+@router.patch("/sessions/{session_id}/channels/{channel_id}/dsp", response_model=TuningSession)
+async def override_channel_dsp(
+    request: Request,
+    session_id: str,
+    channel_id: str,
+    payload: ChannelDspOverrideRequest,
+) -> TuningSession:
+    """Allow manual entry of the actual DSP HPF/LPF/delay/gain/polarity values."""
+    store = _get_store(request)
+    session = _require_session(store, session_id)
+    ch = _require_channel(session, channel_id)
+
+    st = ch.dsp_state
+    xover_changed = False
+    ta_changed = False
+
+    if payload.hpf_hz is not None:
+        st.hpf_hz = float(payload.hpf_hz)
+        xover_changed = True
+    if payload.hpf_slope_db is not None:
+        st.hpf_slope_db = int(payload.hpf_slope_db)
+        xover_changed = True
+    if payload.hpf_type is not None:
+        st.hpf_type = payload.hpf_type
+    if payload.clear_lpf:
+        st.lpf_hz = None
+        st.lpf_slope_db = None
+        st.lpf_type = None
+        xover_changed = True
+    else:
+        if payload.lpf_hz is not None:
+            st.lpf_hz = float(payload.lpf_hz)
+            xover_changed = True
+        if payload.lpf_slope_db is not None:
+            st.lpf_slope_db = int(payload.lpf_slope_db)
+            xover_changed = True
+        if payload.lpf_type is not None:
+            st.lpf_type = payload.lpf_type
+    if payload.delay_ms is not None:
+        st.delay_ms = max(0.0, round(float(payload.delay_ms), 2))
+        ta_changed = True
+    if payload.gain_db is not None:
+        st.gain_db = round(float(payload.gain_db), 2)
+    if payload.inverted is not None:
+        st.inverted = bool(payload.inverted)
+
+    if xover_changed:
+        record_change_and_flag_downstream(session, "upper_crossovers", detail=f"Manual override on {ch.id}")
+    elif ta_changed:
+        record_change_and_flag_downstream(session, "impulse_ta", detail=f"Manual delay override on {ch.id}")
+    return store.save_session(session)
 
 
 @router.patch("/sessions/{session_id}/topology", response_model=TuningSession)
@@ -713,6 +836,7 @@ async def measure_ambient_baseline(
         except Exception as exc:
             raise HTTPException(status_code=502, detail=f"REW Ambient RTA capture failed: {exc}") from exc
 
+    _maybe_apply_software_cal(session, bundle)
     trace = store.save_trace(
         session_id=session_id,
         channel_id="cabin_ambient",
@@ -809,6 +933,7 @@ async def measure_raw_driver(
         except Exception as exc:
             raise HTTPException(status_code=502, detail=f"REW Raw MMM capture failed: {exc}") from exc
 
+    _maybe_apply_software_cal(session, bundle)
     trace = store.save_trace(
         session_id=session.session_id,
         channel_id=channel.id,

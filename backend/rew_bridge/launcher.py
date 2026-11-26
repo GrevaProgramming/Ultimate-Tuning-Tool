@@ -7,6 +7,7 @@ import os
 import re
 import shutil
 import subprocess
+import sys
 from pathlib import Path
 from typing import Optional
 
@@ -22,6 +23,31 @@ class RewNotFoundError(FileNotFoundError):
 
 class RewVersionUnsupportedError(RuntimeError):
     """Raised when the installed REW version predates the v5.40 REST API."""
+
+
+def _clean_child_env() -> dict[str, str]:
+    """Return process env with PyInstaller _MEIPASS/_internal stripped so REW never locks app DLLs."""
+    env = os.environ.copy()
+    meipass = getattr(sys, "_MEIPASS", None)
+    meipass_norm = os.path.normcase(os.path.normpath(str(meipass))) if meipass else None
+
+    path_val = env.get("PATH", "")
+    if path_val:
+        kept: list[str] = []
+        for entry in path_val.split(os.pathsep):
+            if not entry:
+                continue
+            norm = os.path.normcase(os.path.normpath(entry))
+            if meipass_norm and (norm == meipass_norm or norm.startswith(meipass_norm + os.sep)):
+                continue
+            if norm.endswith(os.sep + "_internal") or os.path.basename(norm) == "_internal":
+                continue
+            kept.append(entry)
+        env["PATH"] = os.pathsep.join(kept)
+
+    for var in ("LD_LIBRARY_PATH", "_MEIPASS", "_MEIPASS2"):
+        env.pop(var, None)
+    return env
 
 
 def parse_version_tuple(version_str: Optional[str]) -> Optional[tuple[int, ...]]:
@@ -256,6 +282,7 @@ async def ensure_rew_running(
     subprocess.Popen(
         args,
         cwd=str(exe.parent),
+        env=_clean_child_env(),
         stdout=subprocess.DEVNULL,
         stderr=subprocess.DEVNULL,
         creationflags=creationflags,

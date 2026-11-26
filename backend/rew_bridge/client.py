@@ -330,6 +330,31 @@ class RewApiClient:
             distortion=distortion,
         )
 
+    async def get_input_calibration_status(self) -> str:
+        """Query REW for active input mic calibration status: loaded_in_rew | not_loaded_in_rew | unknown."""
+        try:
+            resp = await self.client.get("/audio/input-cal")
+            if _is_pro_error(resp) or resp.status_code in (404, 405, 501):
+                return "unknown"
+            if resp.status_code == 200:
+                data = resp.json() if resp.content else {}
+                if isinstance(data, dict):
+                    has_file = bool(data.get("file") or data.get("filename") or data.get("calFile") or data.get("enabled"))
+                    return "loaded_in_rew" if has_file else "not_loaded_in_rew"
+        except Exception:
+            pass
+        return "unknown"
+
+    async def push_input_calibration(self, cal_file_path: str) -> str:
+        """Best-effort push of a local mic .cal file path into REW; returns status string."""
+        try:
+            resp = await self.client.post("/audio/input-cal", json={"file": cal_file_path})
+            if 200 <= resp.status_code < 300:
+                return "loaded_in_rew"
+        except Exception:
+            pass
+        return await self.get_input_calibration_status()
+
     # ---- RTA / Moving Mic Method (MMM) endpoints ----
 
     async def get_rta_status(self) -> dict[str, Any]:

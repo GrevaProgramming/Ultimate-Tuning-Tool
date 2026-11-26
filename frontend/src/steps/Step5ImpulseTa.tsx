@@ -28,10 +28,31 @@ export function Step5ImpulseTa({ session, useMock, onSessionUpdate, onJumpToStep
   const [dspCard, setDspCard] = useState<DspInstructionCard | null>(null);
   const [midbassSkipped, setMidbassSkipped] = useState<boolean>(false);
   const [midbassBlurred, setMidbassBlurred] = useState<boolean>(false);
+  const defaultTimingRef =
+    session.timing_ref_channel_id ||
+    session.channels.find((c) => c.side === "right" && c.driver_type === "tweeter")?.id ||
+    session.channels.find((c) => c.driver_type === "tweeter")?.id ||
+    "loopback";
+  const [timingRefId, setTimingRefId] = useState<string>(defaultTimingRef);
   const [snrResult, setSnrResult] = useState<SnrCheckResult | null>(null);
   const [earPair, setEarPair] = useState<string>("tweeter");
   const [earResult, setEarResult] = useState<EarCheckResult | null>(null);
   const [err, setErr] = useState<string | null>(null);
+
+  const timingRefLabel =
+    timingRefId === "loopback"
+      ? "Loopback"
+      : session.channels.find((c) => c.id === timingRefId)?.label || timingRefId;
+
+  const handleTimingRefChange = async (nextId: string) => {
+    setTimingRefId(nextId);
+    try {
+      const updated = await api.updateSession(session.session_id, { timing_ref_channel_id: nextId });
+      onSessionUpdate(updated);
+    } catch {
+      // keep local selection if offline
+    }
+  };
 
   const loadTraces = async () => {
     const all = await api.listTraces(session.session_id);
@@ -113,12 +134,32 @@ export function Step5ImpulseTa({ session, useMock, onSessionUpdate, onJumpToStep
       <MicDisciplineBanner
         technique="Stationary Mic"
         muteOthers
+        timingRefChannelLabel={timingRefLabel}
         volumeLockReminder
         volumeHint="Moderate-to-Loud Comfortable Volume | Lower Xovers ON, Upper Xovers OFF"
-        instruction="Keep the mic stationary at the exact listening position. Align Tweeters & Midranges via Impulse Peak TA. Midbass impulse TA is optional (door reflections often blur low peaks—skip & keep Ruler Baseline if noisy). Subwoofers stay on Step 4 Ruler Baseline until Step 8 Crossover Summation."
+        instruction={`Keep the mic stationary at the exact listening position. ${
+          timingRefId === "loopback"
+            ? "Using hardware loopback timing reference — mute all other speakers while sweeping each channel."
+            : `Acoustic Timing Reference is set to '${timingRefLabel}' — KEEP ${timingRefLabel} UNMUTED alongside the channel you are measuring (mute everything else), otherwise REW cannot lock arrival time.`
+        } Align Tweeters & Midranges via Impulse Peak TA (Midbass optional; Subwoofers stay on Step 4 Ruler Baseline until Step 8).`}
       />
 
       <div className="card">
+        <div className="row" style={{ justifyContent: "space-between", marginBottom: "0.75rem" }}>
+          <label className="field" style={{ flexDirection: "row", alignItems: "center", gap: "0.6rem" }}>
+            <span>Acoustic Timing Reference:</span>
+            <select value={timingRefId} onChange={(e) => handleTimingRefChange(e.target.value)}>
+              <option value="loopback">Hardware Loopback (no ref speaker needed)</option>
+              {session.channels
+                .filter((c) => c.driver_type !== "subwoofer")
+                .map((c) => (
+                  <option key={c.id} value={c.id}>
+                    {c.label} (keep unmuted as REW Timing Ref)
+                  </option>
+                ))}
+            </select>
+          </label>
+        </div>
         <div className="row" style={{ justifyContent: "space-between" }}>
           <div>
             <h2>Step 5: Listening-Position 2-Pass Impulse Time Alignment</h2>

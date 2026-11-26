@@ -211,3 +211,49 @@ def test_auto_mic_clipping_and_impulse_clarity() -> None:
     blurred_ir[145] = 0.85  # ~0.94 ms delayed reflection nearly as strong as direct peak
     is_blurred, _ = assess_impulse_clarity(blurred_ir.tolist(), sample_rate_hz=sr)
     assert is_blurred is True
+
+
+def test_calibration_guardrail_never_double_applies_and_peq_exporter() -> None:
+    import io
+    import zipfile
+    from backend.audio.devices import apply_calibration_correction, parse_calibration_file, should_apply_software_cal
+    from backend.dsp_targets.exporter import build_peq_export_zip, format_full_car_tuning_sheet, format_rew_generic_peq_txt
+    from backend.session.models import TuningSession
+
+    cal_txt = "* Test cal\n20.0 -2.0\n1000.0 0.0\n20000.0 3.0\n"
+    cal = parse_calibration_file(cal_txt, filename="umik_test.cal")
+
+    cal.rew_cal_status = "loaded_in_rew"
+    assert should_apply_software_cal(cal) is False
+
+    cal.rew_cal_status = "not_loaded_in_rew"
+    assert should_apply_software_cal(cal) is True
+
+    cal.rew_cal_status = "unknown"
+    cal.user_confirmed_loaded_in_rew = None
+    assert should_apply_software_cal(cal) is False
+    cal.user_confirmed_loaded_in_rew = True
+    assert should_apply_software_cal(cal) is False
+    cal.user_confirmed_loaded_in_rew = False
+    assert should_apply_software_cal(cal) is True
+
+    corr = apply_calibration_correction([20.0, 1000.0, 20000.0], [70.0, 75.0, 75.0], cal_txt)
+    assert corr == [72.0, 75.0, 72.0]
+
+    sess = TuningSession(name="Export Test", vehicle="Civic", topology_preset="2way_front")
+    sess.peq_bands_by_channel["FL_Tweeter"] = [
+        {"freq_hz": 3200.0, "gain_db": -3.5, "q": 4.2, "role": "surgical_cut"}
+    ]
+    peq_txt = format_rew_generic_peq_txt(sess.channels[0], sess.peq_bands_by_channel["FL_Tweeter"], session_name=sess.name)
+    assert "Equaliser: Generic" in peq_txt
+    assert "Fc   3200.0 Hz  Gain  -3.50 dB  Q  4.20" in peq_txt
+
+    sheet = format_full_car_tuning_sheet(sess)
+    assert "FULL-CAR DSP TUNING SHEET" in sheet
+    assert "FL_Tweeter" in sheet
+
+    zbytes = build_peq_export_zip(sess)
+    with zipfile.ZipFile(io.BytesIO(zbytes), "r") as zf:
+        names = zf.namelist()
+        assert "FL_Tweeter_PEQ.txt" in names
+        assert "Full_Car_Tuning_Sheet.txt" in names

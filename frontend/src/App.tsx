@@ -211,6 +211,7 @@ export function App() {
         {activeSession && activeStep === 9 && (
           <Step9IterationHub
             session={activeSession}
+            useMock={useMock}
             onSessionUpdate={handleSessionUpdate}
             onJumpToStep={(s) => setActiveStep(s)}
           />
