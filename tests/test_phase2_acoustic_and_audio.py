@@ -1,0 +1,129 @@
+"""Unit tests for Phase 2 acoustic solvers, safety locks, and audio test signals."""
+
+from __future__ import annotations
+
+import numpy as np
+import pytest
+
+from backend.acoustic.crossovers import (
+    estimate_natural_rolloff_db_per_oct,
+    solve_lower_crossover,
+)
+from backend.acoustic.distortion import analyze_nearfield_distortion
+from backend.acoustic.safety import SafetyViolationError, validate_sweep_range
+from backend.acoustic.time_align import (
+    compute_impulse_ta_pass,
+    compute_ruler_delays,
+    evaluate_ear_check,
+)
+from backend.audio.devices import parse_calibration_file
+from backend.audio.generator import SignalType, generate_signal_block
+from backend.session.models import ChannelConfig, DriverType, SpeakerSide, build_topology_channels
+
+
+def test_speaker_protection_safety_locks() -> None:
+    channels = build_topology_channels("3way_front_sub")
+    tweeter = next(c for c in channels if c.id == "FL_Tweeter")
+    midrange = next(c for c in channels if c.id == "FL_Midrange")
+
+    with pytest.raises(SafetyViolationError):
+        validate_sweep_range(tweeter, start_freq_hz=400.0, end_freq_hz=20000.0, crossovers_active=False)
+
+    with pytest.raises(SafetyViolationError):
+        validate_sweep_range(midrange, start_freq_hz=80.0, end_freq_hz=12000.0, crossovers_active=False)
+
+    # Allowed once crossovers are active or above safe floor
+    validate_sweep_range(tweeter, start_freq_hz=800.0, end_freq_hz=20000.0, crossovers_active=False)
+    validate_sweep_range(tweeter, start_freq_hz=500.0, end_freq_hz=20000.0, crossovers_active=True)
+
+
+def test_nearfield_distortion_and_24db_crossover_solver() -> None:
+    freqs = np.geomspace(20.0, 20000.0, 300)
+    # Driver with natural 12 dB/oct rolloff below 75 Hz and sharp THD spike below 65 Hz
+    mags = 82.0 - 12.0 * np.maximum(0.0, np.log2(75.0 / freqs))
+    thd = 0.4 + (15.0 / (1.0 + (freqs / 62.0) ** 4))
+
+    dist_res = analyze_nearfield_distortion(
+        frequencies_hz=freqs.tolist(),
+        thd_percent=thd.tolist(),
+        driver_type=DriverType.MIDBASS,
+        min_safe_hz=40.0,
+    )
+    assert 55.0 <= dist_res.distortion_spike_hz <= 85.0
+    assert dist_res.recommended_hpf_hz >= 65.0
+
+    midbass = ChannelConfig(
+        id="FL_Midbass",
+        label="Front Left Midbass",
+        driver_type=DriverType.MIDBASS,
+        side=SpeakerSide.LEFT,
+        pair_key="midbass",
+        min_safe_hz=40.0,
+    )
+    rolloff = estimate_natural_rolloff_db_per_oct(freqs.tolist(), mags.tolist(), target_hz=70.0)
+    assert 9.0 <= rolloff <= 13.5
+
+    xover = solve_lower_crossover(midbass, freqs.tolist(), mags.tolist(), target_hpf_hz=75.0)
+    assert xover.electrical_slope_db == 12
+    assert xover.electrical_type == "Butterworth"
+    assert "Upper Crossover (LPF) OFF" in xover.notes
+
+
+def test_ruler_and_2pass_impulse_ta_and_ear_check() -> None:
+    channels = build_topology_channels("2way_front")
+    # FL tweeter at 90 cm, FR tweeter at 130 cm, FL midbass at 105 cm, FR midbass at 140 cm
+    delays = compute_ruler_delays(
+        {"FL_Tweeter": 90.0, "FR_Tweeter": 130.0, "FL_Midbass": 105.0, "FR_Midbass": 140.0},
+        channels,
+    )
+    assert delays["FR_Midbass"] == 0.0
+    assert delays["FL_Tweeter"] > delays["FR_Tweeter"]
+
+    for ch in channels:
+        ch.dsp_state.delay_ms = delays[ch.id]
+
+    pass1_delays, notes1 = compute_impulse_ta_pass(
+        channels,
+        {"FL_Tweeter": 3.10, "FR_Tweeter": 3.45, "FL_Midbass": 3.30, "FR_Midbass": 3.50},
+        pass_number=1,
+    )
+    assert pass1_delays["FL_Tweeter"] > delays["FL_Tweeter"]
+    assert "midbass" in notes1["FL_Midbass"].lower()
+
+    ear_bad = evaluate_ear_check("tweeter", left_delay_ms=1.50, right_delay_ms=0.30, perception="left")
+    assert ear_bad.strong_disagreement is True
+    assert ear_bad.recommend_level_recheck is True
+
+    ear_ok = evaluate_ear_check("tweeter", left_delay_ms=1.50, right_delay_ms=0.30, perception="centered")
+    assert ear_ok.strong_disagreement is False
+
+
+def test_uncorrelated_pink_noise_channels_are_independent_and_safe() -> None:
+    rng = np.random.default_rng(42)
+    block = generate_signal_block(
+        SignalType.UNCORRELATED_PINK,
+        frames=48000,
+        sample_rate=48000,
+        level_dbfs=0.0,  # Should be clamped to -6.0 dBFS ceiling
+        rng=rng,
+    )
+    assert block.shape == (48000, 2)
+    corr = float(np.corrcoef(block[:, 0], block[:, 1])[0, 1])
+    assert abs(corr) < 0.15
+    rms_db = 20.0 * np.log10(float(np.sqrt(np.mean(block[:, 0] ** 2))))
+    assert rms_db <= -5.5
+
+
+def test_parse_calibration_file() -> None:
+    sample = (
+        '"Sens Factor = -1.25 dB"\n'
+        "* UMIK-1 Cal File\n"
+        "10.0 -3.2 0.0\n"
+        "100.0 0.1 0.0\n"
+        "20000.0 1.4 0.0\n"
+    )
+    info = parse_calibration_file(sample, filename="umik1.txt")
+    assert info.point_count == 3
+    assert info.min_freq_hz == 10.0
+    assert info.max_freq_hz == 20000.0
+    assert info.sensitivity_offset_db == -1.25

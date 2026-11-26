@@ -1,0 +1,297 @@
+"""SQLite + compressed NPZ session and trace store under %LOCALAPPDATA%\\RewCarTuner."""
+
+from __future__ import annotations
+
+import json
+import sqlite3
+from datetime import datetime, timezone
+from pathlib import Path
+from typing import Optional
+
+import numpy as np
+
+from backend.paths import get_projects_dir, get_user_data_dir
+from backend.rew_bridge.models import MeasurementBundle
+from backend.session.models import (
+    DspMode,
+    STAGE_LABELS,
+    TraceRecord,
+    TraceStage,
+    TuningSession,
+    build_topology_channels,
+)
+
+
+class SessionStore:
+    """Persists tuning sessions in SQLite and measurement arrays as .npz blobs."""
+
+    def __init__(
+        self,
+        db_path: Optional[Path] = None,
+        projects_dir: Optional[Path] = None,
+    ) -> None:
+        self.db_path = db_path or (get_user_data_dir() / "sessions.db")
+        self.projects_dir = projects_dir or get_projects_dir()
+        self.db_path.parent.mkdir(parents=True, exist_ok=True)
+        self.projects_dir.mkdir(parents=True, exist_ok=True)
+        self._init_schema()
+
+    def _connect(self) -> sqlite3.Connection:
+        conn = sqlite3.connect(str(self.db_path))
+        conn.row_factory = sqlite3.Row
+        conn.execute("PRAGMA foreign_keys = ON;")
+        return conn
+
+    def _init_schema(self) -> None:
+        with self._connect() as conn:
+            conn.executescript(
+                """
+                CREATE TABLE IF NOT EXISTS sessions (
+                    session_id TEXT PRIMARY KEY,
+                    name TEXT NOT NULL,
+                    updated_at TEXT NOT NULL,
+                    payload_json TEXT NOT NULL
+                );
+                CREATE TABLE IF NOT EXISTS traces (
+                    trace_id TEXT PRIMARY KEY,
+                    session_id TEXT NOT NULL,
+                    channel_id TEXT NOT NULL,
+                    stage TEXT NOT NULL,
+                    pass_number INTEGER NOT NULL,
+                    label TEXT NOT NULL,
+                    rew_measurement_id TEXT,
+                    trigger_method TEXT NOT NULL,
+                    has_fr INTEGER NOT NULL,
+                    has_impulse INTEGER NOT NULL,
+                    has_distortion INTEGER NOT NULL,
+                    peak_time_ms REAL,
+                    npz_path TEXT NOT NULL,
+                    created_at TEXT NOT NULL,
+                    FOREIGN KEY (session_id) REFERENCES sessions(session_id) ON DELETE CASCADE
+                );
+                CREATE INDEX IF NOT EXISTS idx_traces_session ON traces(session_id, created_at);
+                """
+            )
+
+    def create_session(
+        self,
+        name: str,
+        vehicle: str = "",
+        topology_preset: str = "2way_front_sub",
+        dsp_mode: DspMode = DspMode.MANUAL,
+    ) -> TuningSession:
+        session = TuningSession(
+            name=name.strip() or "New Car Audio Tune",
+            vehicle=vehicle.strip(),
+            topology_preset=topology_preset,
+            dsp_mode=dsp_mode,
+            channels=build_topology_channels(topology_preset),
+        )
+        return self.save_session(session)
+
+    def save_session(self, session: TuningSession) -> TuningSession:
+        session.updated_at = datetime.now(timezone.utc).isoformat()
+        payload = session.model_dump_json()
+        with self._connect() as conn:
+            conn.execute(
+                """
+                INSERT INTO sessions (session_id, name, updated_at, payload_json)
+                VALUES (?, ?, ?, ?)
+                ON CONFLICT(session_id) DO UPDATE SET
+                    name = excluded.name,
+                    updated_at = excluded.updated_at,
+                    payload_json = excluded.payload_json
+                """,
+                (session.session_id, session.name, session.updated_at, payload),
+            )
+        return session
+
+    def get_session(self, session_id: str) -> Optional[TuningSession]:
+        with self._connect() as conn:
+            row = conn.execute(
+                "SELECT payload_json FROM sessions WHERE session_id = ?",
+                (session_id,),
+            ).fetchone()
+        if not row:
+            return None
+        return TuningSession.model_validate_json(row["payload_json"])
+
+    def list_sessions(self) -> list[TuningSession]:
+        with self._connect() as conn:
+            rows = conn.execute(
+                "SELECT payload_json FROM sessions ORDER BY updated_at DESC"
+            ).fetchall()
+        return [TuningSession.model_validate_json(r["payload_json"]) for r in rows]
+
+    def delete_session(self, session_id: str) -> bool:
+        with self._connect() as conn:
+            cur = conn.execute("DELETE FROM sessions WHERE session_id = ?", (session_id,))
+            deleted = cur.rowcount > 0
+        if deleted:
+            session_dir = self.projects_dir / session_id
+            if session_dir.exists():
+                for p in session_dir.rglob("*"):
+                    if p.is_file():
+                        p.unlink(missing_ok=True)
+                for p in sorted(session_dir.rglob("*"), reverse=True):
+                    if p.is_dir():
+                        p.rmdir()
+                session_dir.rmdir()
+        return deleted
+
+    def next_pass_number(self, session_id: str, channel_id: str, stage: TraceStage) -> int:
+        with self._connect() as conn:
+            row = conn.execute(
+                """
+                SELECT COALESCE(MAX(pass_number), 0) AS max_pass
+                FROM traces
+                WHERE session_id = ? AND channel_id = ? AND stage = ?
+                """,
+                (session_id, channel_id, stage.value),
+            ).fetchone()
+        return int(row["max_pass"]) + 1 if row else 1
+
+    def format_trace_label(self, channel_id: str, stage: TraceStage, pass_number: int) -> str:
+        stage_tag = STAGE_LABELS[stage]
+        return f"{channel_id}_{stage_tag}_Pass{pass_number}"
+
+    def save_trace(
+        self,
+        session_id: str,
+        channel_id: str,
+        stage: TraceStage,
+        bundle: MeasurementBundle,
+        trigger_method: str = "mock",
+        pass_number: Optional[int] = None,
+    ) -> TraceRecord:
+        """Persist measurement arrays into .npz and register structured trace metadata."""
+        resolved_pass = pass_number
+        if resolved_pass is None:
+            if stage == TraceStage.LP_TA_PASS2:
+                resolved_pass = 2
+            elif stage == TraceStage.LP_TA_PASS1:
+                existing = self.next_pass_number(session_id, channel_id, stage)
+                resolved_pass = existing
+            else:
+                resolved_pass = self.next_pass_number(session_id, channel_id, stage)
+
+        label = self.format_trace_label(channel_id, stage, resolved_pass)
+        record = TraceRecord(
+            session_id=session_id,
+            channel_id=channel_id,
+            stage=stage,
+            pass_number=resolved_pass,
+            label=label,
+            rew_measurement_id=bundle.summary.id,
+            trigger_method=trigger_method,
+            has_fr=bundle.frequency_response is not None,
+            has_impulse=bundle.impulse_response is not None,
+            has_distortion=bundle.distortion is not None,
+            peak_time_ms=bundle.impulse_response.peak_time_ms if bundle.impulse_response else None,
+        )
+
+        traces_dir = self.projects_dir / session_id / "traces"
+        traces_dir.mkdir(parents=True, exist_ok=True)
+        npz_path = traces_dir / f"{record.trace_id}.npz"
+
+        arrays: dict[str, np.ndarray] = {}
+        if bundle.frequency_response is not None:
+            fr = bundle.frequency_response
+            arrays["fr_freqs"] = np.asarray(fr.frequencies_hz, dtype=np.float64)
+            arrays["fr_mag"] = np.asarray(fr.magnitude_db, dtype=np.float32)
+            arrays["fr_phase"] = np.asarray(fr.phase_deg, dtype=np.float32)
+        if bundle.impulse_response is not None:
+            ir = bundle.impulse_response
+            arrays["ir_samples"] = np.asarray(ir.samples, dtype=np.float32)
+            arrays["ir_meta"] = np.asarray(
+                [ir.sample_interval_s, ir.start_time_s, ir.peak_time_ms or 0.0, ir.timing_offset_ms or 0.0],
+                dtype=np.float64,
+            )
+        if bundle.distortion is not None:
+            dist = bundle.distortion
+            arrays["dist_freqs"] = np.asarray(dist.frequencies_hz, dtype=np.float64)
+            arrays["dist_thd_pct"] = np.asarray(dist.thd_percent, dtype=np.float32)
+            arrays["dist_fund_db"] = np.asarray(dist.fundamental_db, dtype=np.float32)
+            arrays["dist_headers"] = np.asarray(json.dumps(dist.headers))
+
+        np.savez_compressed(str(npz_path), **arrays)
+
+        with self._connect() as conn:
+            conn.execute(
+                """
+                INSERT INTO traces (
+                    trace_id, session_id, channel_id, stage, pass_number, label,
+                    rew_measurement_id, trigger_method, has_fr, has_impulse,
+                    has_distortion, peak_time_ms, npz_path, created_at
+                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                """,
+                (
+                    record.trace_id,
+                    record.session_id,
+                    record.channel_id,
+                    record.stage.value,
+                    record.pass_number,
+                    record.label,
+                    record.rew_measurement_id,
+                    record.trigger_method,
+                    int(record.has_fr),
+                    int(record.has_impulse),
+                    int(record.has_distortion),
+                    record.peak_time_ms,
+                    str(npz_path),
+                    record.created_at,
+                ),
+            )
+        return record
+
+    def list_traces(
+        self,
+        session_id: str,
+        channel_id: Optional[str] = None,
+        stage: Optional[TraceStage] = None,
+    ) -> list[TraceRecord]:
+        query = "SELECT * FROM traces WHERE session_id = ?"
+        params: list[object] = [session_id]
+        if channel_id is not None:
+            query += " AND channel_id = ?"
+            params.append(channel_id)
+        if stage is not None:
+            query += " AND stage = ?"
+            params.append(stage.value)
+        query += " ORDER BY created_at ASC"
+
+        with self._connect() as conn:
+            rows = conn.execute(query, params).fetchall()
+
+        return [
+            TraceRecord(
+                trace_id=r["trace_id"],
+                session_id=r["session_id"],
+                channel_id=r["channel_id"],
+                stage=TraceStage(r["stage"]),
+                pass_number=r["pass_number"],
+                label=r["label"],
+                rew_measurement_id=r["rew_measurement_id"],
+                trigger_method=r["trigger_method"],
+                has_fr=bool(r["has_fr"]),
+                has_impulse=bool(r["has_impulse"]),
+                has_distortion=bool(r["has_distortion"]),
+                peak_time_ms=r["peak_time_ms"],
+                created_at=r["created_at"],
+            )
+            for r in rows
+        ]
+
+    def load_trace_arrays(self, trace_id: str) -> dict[str, np.ndarray]:
+        with self._connect() as conn:
+            row = conn.execute(
+                "SELECT npz_path FROM traces WHERE trace_id = ?",
+                (trace_id,),
+            ).fetchone()
+        if not row:
+            raise FileNotFoundError(f"Trace '{trace_id}' not found.")
+        npz_path = Path(row["npz_path"])
+        if not npz_path.is_file():
+            raise FileNotFoundError(f"Trace array file missing: {npz_path}")
+        with np.load(str(npz_path), allow_pickle=False) as data:
+            return {key: data[key].copy() for key in data.files}

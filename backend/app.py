@@ -15,6 +15,7 @@ from fastapi.responses import FileResponse
 from fastapi.staticfiles import StaticFiles
 from pydantic import BaseModel
 
+from backend.audio.generator import TestSignalPlayer
 from backend.config import AppConfig, load_config, save_config
 from backend.paths import get_frontend_dist_dir, get_user_data_dir, is_frozen
 from backend.rew_bridge.automation import SweepCoordinator
@@ -26,6 +27,8 @@ from backend.rew_bridge.launcher import (
     ensure_rew_running,
 )
 from backend.rew_bridge.models import MeasurementSummary, RewDetectionStatus, SweepRequest, SweepResult
+from backend.routes_phase2 import router as phase2_router
+from backend.session.store import SessionStore
 
 
 class RewPathUpdateRequest(BaseModel):
@@ -36,8 +39,10 @@ class RewPathUpdateRequest(BaseModel):
 
 def create_app(config: Optional[AppConfig] = None) -> FastAPI:
     """Create and configure the FastAPI application instance."""
-    app = FastAPI(title="REW Car Tuner", version="0.1.0")
+    app = FastAPI(title="REW Car Tuner", version="0.2.0")
     app.state.config = config or load_config()
+    app.state.store = SessionStore()
+    app.state.signal_player = TestSignalPlayer()
 
     app.add_middleware(
         CORSMiddleware,
@@ -51,7 +56,7 @@ def create_app(config: Optional[AppConfig] = None) -> FastAPI:
     async def health() -> dict[str, object]:
         return {
             "status": "ok",
-            "version": "0.1.0",
+            "version": "0.2.0",
             "frozen": is_frozen(),
             "user_data_dir": str(get_user_data_dir()),
         }
@@ -91,6 +96,8 @@ def create_app(config: Optional[AppConfig] = None) -> FastAPI:
             coordinator = SweepCoordinator(client=client, config=app.state.config)
             result, _ = await coordinator.capture_sweep(request)
             return result
+
+    app.include_router(phase2_router)
 
     dist_dir = get_frontend_dist_dir()
     if dist_dir.is_dir():

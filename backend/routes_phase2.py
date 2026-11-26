@@ -1,0 +1,860 @@
+"""Phase 2 FastAPI routes for Steps 0-5, audio I/O, session management, and trace plotting."""
+
+from __future__ import annotations
+
+from typing import Any, Optional
+import uuid
+
+from fastapi import APIRouter, HTTPException, Request
+import httpx
+import numpy as np
+from pydantic import BaseModel, Field
+
+from backend.acoustic.crossovers import solve_lower_crossover
+from backend.acoustic.distortion import analyze_nearfield_distortion
+from backend.acoustic.safety import SafetyViolationError, validate_sweep_range
+from backend.acoustic.time_align import (
+    compute_impulse_ta_pass,
+    compute_ruler_delays,
+    evaluate_ear_check,
+)
+from backend.audio.devices import list_audio_devices, parse_calibration_file
+from backend.audio.generator import SignalType, TestSignalPlayer
+from backend.dsp_targets.base import DspInstructionCard
+from backend.dsp_targets.manual_dsp import ManualDspAdapter
+from backend.rew_bridge.automation import SweepCoordinator, SweepTriggerBackend
+from backend.rew_bridge.client import RewApiClient
+from backend.rew_bridge.mock_rew import create_mock_rew_app
+from backend.rew_bridge.models import (
+    DistortionData,
+    FrequencyResponseData,
+    ImpulseResponseData,
+    MeasurementBundle,
+    MeasurementSummary,
+    SweepRequest,
+)
+from backend.session.models import (
+    CalibrationFileInfo,
+    ChannelConfig,
+    DriverType,
+    DspMode,
+    EarCheckResult,
+    GainStagingState,
+    LevelCheckResult,
+    SpeakerSide,
+    TraceRecord,
+    TraceStage,
+    TuningSession,
+    build_topology_channels,
+)
+from backend.session.store import SessionStore
+
+router = APIRouter(prefix="/api", tags=["phase2"])
+
+
+class CreateSessionRequest(BaseModel):
+    name: str = "My Car Audio Tune"
+    vehicle: str = ""
+    topology_preset: str = "2way_front_sub"
+    dsp_mode: DspMode = DspMode.MANUAL
+
+
+class UpdateSessionRequest(BaseModel):
+    name: Optional[str] = None
+    vehicle: Optional[str] = None
+    current_step: Optional[int] = None
+    completed_steps: Optional[list[int]] = None
+    notes: Optional[str] = None
+
+
+class CalibrationUploadRequest(BaseModel):
+    filename: str = "mic.cal"
+    content: str
+
+
+class TopologyUpdateRequest(BaseModel):
+    topology_preset: str
+    dsp_mode: DspMode = DspMode.MANUAL
+    input_device: Optional[str] = None
+    output_device: Optional[str] = None
+    channels: Optional[list[ChannelConfig]] = None
+
+
+class ChannelMeasureRequest(BaseModel):
+    channel_id: str
+    start_freq_hz: float
+    end_freq_hz: float
+    level_dbfs: float = -25.0
+    crossovers_active: bool = False
+    pass_number: Optional[int] = None
+    use_mock: bool = False
+    use_acoustic_timing_ref: bool = False
+
+
+class MeasureResponse(BaseModel):
+    trace: TraceRecord
+    measurement_title: str
+    trigger_method: str
+    fr_points: int
+    peak_time_ms: Optional[float] = None
+
+
+class SolveLowerCrossoversRequest(BaseModel):
+    channel_ids: Optional[list[str]] = None
+
+
+class PairCrossoverAnalysis(BaseModel):
+    pair_key: str
+    measured_channel_id: str
+    distortion_spike_hz: float
+    passband_thd_pct: float
+    natural_rolloff_db_per_oct: float
+    electrical_hpf_hz: float
+    electrical_slope_db: int
+    electrical_type: str
+    rationale: str
+
+
+class SolveLowerCrossoversResponse(BaseModel):
+    analyses: list[PairCrossoverAnalysis]
+    dsp_card: DspInstructionCard
+    session: TuningSession
+
+
+class RulerTaRequest(BaseModel):
+    distances_cm: dict[str, float]
+    speed_of_sound_mps: float = 343.0
+
+
+class RulerTaResponse(BaseModel):
+    delays_ms: dict[str, float]
+    dsp_card: DspInstructionCard
+    session: TuningSession
+
+
+class SignalStartRequest(BaseModel):
+    signal_type: SignalType
+    level_dbfs: float = -20.0
+    output_device: Optional[int | str] = None
+
+
+class LevelCheckRequest(BaseModel):
+    target_key: str
+    signal_type: str = "uncorrelated_pink"
+    perception: str  # "centered" | "left" | "right"
+
+
+class SolveImpulseTaRequest(BaseModel):
+    pass_number: int = 1
+    measured_peaks_ms: Optional[dict[str, float]] = None
+
+
+class SolveImpulseTaResponse(BaseModel):
+    pass_number: int
+    delays_ms: dict[str, float]
+    dsp_card: DspInstructionCard
+    session: TuningSession
+
+
+class EarCheckRequest(BaseModel):
+    pair_key: str
+    perception: str  # "centered" | "left" | "right"
+
+
+def _get_store(request: Request) -> SessionStore:
+    store = getattr(request.app.state, "store", None)
+    if store is None:
+        store = SessionStore()
+        request.app.state.store = store
+    return store
+
+
+def _get_player(request: Request) -> TestSignalPlayer:
+    player = getattr(request.app.state, "signal_player", None)
+    if player is None:
+        player = TestSignalPlayer()
+        request.app.state.signal_player = player
+    return player
+
+
+def _require_session(store: SessionStore, session_id: str) -> TuningSession:
+    session = store.get_session(session_id)
+    if session is None:
+        raise HTTPException(status_code=404, detail=f"Session '{session_id}' not found.")
+    return session
+
+
+def _require_channel(session: TuningSession, channel_id: str) -> ChannelConfig:
+    for ch in session.channels:
+        if ch.id == channel_id:
+            return ch
+    raise HTTPException(status_code=404, detail=f"Channel '{channel_id}' not found in session.")
+
+
+class _MockTrigger(SweepTriggerBackend):
+    def __init__(self, mock_app: Any, title: str) -> None:
+        self.mock_app = mock_app
+        self.title = title
+
+    def dismiss_blocking_dialogs(self) -> int:
+        return 0
+
+    def trigger_rew_measure(self) -> None:
+        self.mock_app.state.add_synthetic_measurement(title=self.title)
+
+
+def _synthesize_driver_mock_bundle(
+    channel: ChannelConfig,
+    label: str,
+    pass_number: int = 1,
+) -> MeasurementBundle:
+    """Create driver-realistic synthetic measurements for offline/demo runs."""
+    ppo = 48
+    start_freq = 20.0
+    point_count = 480
+    freqs = start_freq * np.power(2.0, np.arange(point_count, dtype=np.float64) / float(ppo))
+
+    if channel.driver_type == DriverType.TWEETER:
+        f_lo, f_hi, peak_ms = 1400.0, 19500.0, 2.10
+    elif channel.driver_type == DriverType.MIDRANGE:
+        f_lo, f_hi, peak_ms = 240.0, 6500.0, 2.65
+    elif channel.driver_type == DriverType.SUBWOOFER:
+        f_lo, f_hi, peak_ms = 26.0, 140.0, 5.80
+    else:
+        f_lo, f_hi, peak_ms = 68.0, 3400.0, 3.20
+
+    # Left/right slight arrival difference so Impulse TA produces realistic alignment
+    if channel.side == SpeakerSide.LEFT:
+        peak_ms -= 0.35
+    elif channel.side == SpeakerSide.RIGHT:
+        peak_ms += 0.20
+
+    if pass_number >= 2 and channel.dsp_state.delay_ms > 0:
+        peak_ms = 3.55 + (0.04 if channel.side == SpeakerSide.LEFT else -0.02)
+
+    lf_rolloff = -12.0 * np.maximum(0.0, np.log2(f_lo / np.maximum(freqs, 10.0)))
+    hf_rolloff = -12.0 * np.maximum(0.0, np.log2(np.maximum(freqs, 10.0) / f_hi))
+    null_dip = -11.0 * np.exp(-0.5 * ((freqs - max(f_lo * 2.2, 185.0)) / max(f_lo * 0.12, 9.0)) ** 2)
+    spike_peak = 7.0 * np.exp(-0.5 * ((freqs - min(f_hi * 0.45, 620.0)) / 25.0) ** 2)
+
+    mags = (80.0 + lf_rolloff + hf_rolloff + null_dip + spike_peak).tolist()
+    phases = (-180.0 * np.sin(np.log2(freqs / 100.0) * 1.4)).tolist()
+
+    sr = 48000
+    n_samples = 2048
+    peak_idx = int((peak_ms / 1000.0) * sr)
+    t_rel = np.arange(n_samples) - peak_idx
+    impulse = np.where(
+        t_rel >= 0,
+        95.0 * np.exp(-t_rel / 18.0) * np.cos(t_rel * 0.45),
+        0.05 * np.sin(t_rel),
+    ).tolist()
+
+    dist_freqs: list[float] = []
+    thd_pct: list[float] = []
+    fund_db: list[float] = []
+    for k in range(110):
+        f = 20.0 * (2.0 ** (k / 12.0))
+        if f > 20000.0:
+            break
+        dist_freqs.append(round(f, 2))
+        thd = 0.35 + (14.0 / (1.0 + (f / f_lo) ** 4))
+        thd_pct.append(round(thd, 3))
+        fund_db.append(round(80.0 - max(0.0, f_lo - f) * 0.15, 2))
+
+    return MeasurementBundle(
+        summary=MeasurementSummary(id=str(uuid.uuid4()), title=label),
+        frequency_response=FrequencyResponseData(
+            frequencies_hz=freqs.tolist(),
+            magnitude_db=mags,
+            phase_deg=phases,
+            start_freq_hz=start_freq,
+            ppo=ppo,
+            smoothing="None",
+            unit="SPL",
+        ),
+        impulse_response=ImpulseResponseData(
+            samples=impulse,
+            sample_interval_s=1.0 / sr,
+            start_time_s=0.0,
+            sample_rate_hz=sr,
+            peak_time_ms=peak_ms,
+            unit="percent",
+        ),
+        distortion=DistortionData(
+            frequencies_hz=dist_freqs,
+            fundamental_db=fund_db,
+            thd_percent=thd_pct,
+            headers=["Frequency", "Fundamental (dB)", "THD (%)"],
+        ),
+    )
+
+
+async def _capture_channel_measurement(
+    request: Request,
+    session: TuningSession,
+    channel: ChannelConfig,
+    stage: TraceStage,
+    req: ChannelMeasureRequest,
+) -> MeasureResponse:
+    store = _get_store(request)
+    try:
+        validate_sweep_range(
+            channel=channel,
+            start_freq_hz=req.start_freq_hz,
+            end_freq_hz=req.end_freq_hz,
+            crossovers_active=req.crossovers_active,
+        )
+    except SafetyViolationError as exc:
+        raise HTTPException(status_code=422, detail=str(exc)) from exc
+
+    pass_num = req.pass_number
+    if pass_num is None:
+        if stage == TraceStage.LP_TA_PASS2:
+            pass_num = 2
+        elif stage == TraceStage.LP_TA_PASS1:
+            pass_num = 1
+        else:
+            pass_num = store.next_pass_number(session.session_id, channel.id, stage)
+
+    trace_label = store.format_trace_label(channel.id, stage, pass_num)
+
+    if req.use_mock:
+        mock_app = create_mock_rew_app(pro_licensed=False)
+        transport = httpx.ASGITransport(app=mock_app)
+        async with RewApiClient(base_url="http://rew.mock", transport=transport) as client:
+            coord = SweepCoordinator(
+                client=client,
+                config=request.app.state.config,
+                uia_trigger=_MockTrigger(mock_app, title=trace_label),
+                poll_interval_s=0.01,
+            )
+            result, _ = await coord.capture_sweep(
+                SweepRequest(
+                    label=trace_label,
+                    start_freq_hz=req.start_freq_hz,
+                    end_freq_hz=req.end_freq_hz,
+                    level_dbfs=req.level_dbfs,
+                    use_acoustic_timing_ref=req.use_acoustic_timing_ref,
+                )
+            )
+        bundle = _synthesize_driver_mock_bundle(channel, trace_label, pass_number=pass_num)
+        trigger_method = result.trigger_method
+    else:
+        try:
+            async with RewApiClient(base_url=request.app.state.config.rew_base_url) as client:
+                coord = SweepCoordinator(client=client, config=request.app.state.config)
+                result, bundle = await coord.capture_sweep(
+                    SweepRequest(
+                        label=trace_label,
+                        start_freq_hz=req.start_freq_hz,
+                        end_freq_hz=req.end_freq_hz,
+                        level_dbfs=req.level_dbfs,
+                        use_acoustic_timing_ref=req.use_acoustic_timing_ref,
+                    )
+                )
+            trigger_method = result.trigger_method
+        except Exception as exc:
+            raise HTTPException(status_code=502, detail=f"REW capture failed: {exc}") from exc
+
+    trace = store.save_trace(
+        session_id=session.session_id,
+        channel_id=channel.id,
+        stage=stage,
+        bundle=bundle,
+        trigger_method=trigger_method,
+        pass_number=pass_num,
+    )
+    return MeasureResponse(
+        trace=trace,
+        measurement_title=bundle.summary.title or trace.label,
+        trigger_method=trigger_method,
+        fr_points=len(bundle.frequency_response.frequencies_hz) if bundle.frequency_response else 0,
+        peak_time_ms=trace.peak_time_ms,
+    )
+
+
+# ---- Session CRUD ----
+
+@router.get("/sessions", response_model=list[TuningSession])
+async def list_sessions(request: Request) -> list[TuningSession]:
+    return _get_store(request).list_sessions()
+
+
+@router.post("/sessions", response_model=TuningSession)
+async def create_session(request: Request, payload: CreateSessionRequest) -> TuningSession:
+    return _get_store(request).create_session(
+        name=payload.name,
+        vehicle=payload.vehicle,
+        topology_preset=payload.topology_preset,
+        dsp_mode=payload.dsp_mode,
+    )
+
+
+@router.get("/sessions/{session_id}", response_model=TuningSession)
+async def get_session(request: Request, session_id: str) -> TuningSession:
+    return _require_session(_get_store(request), session_id)
+
+
+@router.patch("/sessions/{session_id}", response_model=TuningSession)
+async def update_session(
+    request: Request,
+    session_id: str,
+    payload: UpdateSessionRequest,
+) -> TuningSession:
+    store = _get_store(request)
+    session = _require_session(store, session_id)
+    if payload.name is not None:
+        session.name = payload.name
+    if payload.vehicle is not None:
+        session.vehicle = payload.vehicle
+    if payload.current_step is not None:
+        session.current_step = payload.current_step
+    if payload.completed_steps is not None:
+        session.completed_steps = payload.completed_steps
+    if payload.notes is not None:
+        session.notes = payload.notes
+    return store.save_session(session)
+
+
+@router.delete("/sessions/{session_id}")
+async def delete_session(request: Request, session_id: str) -> dict[str, bool]:
+    deleted = _get_store(request).delete_session(session_id)
+    if not deleted:
+        raise HTTPException(status_code=404, detail=f"Session '{session_id}' not found.")
+    return {"deleted": True}
+
+
+# ---- Step 0: Gain Staging ----
+
+@router.patch("/sessions/{session_id}/gain-staging", response_model=TuningSession)
+async def update_gain_staging(
+    request: Request,
+    session_id: str,
+    payload: GainStagingState,
+) -> TuningSession:
+    store = _get_store(request)
+    session = _require_session(store, session_id)
+    session.gain_staging = payload
+    if payload.head_unit_verified and payload.dsp_verified and payload.amps_verified:
+        if 0 not in session.completed_steps:
+            session.completed_steps.append(0)
+        session.current_step = max(session.current_step, 1)
+    return store.save_session(session)
+
+
+# ---- Step 1: Hardware, Mic Cal & Topology ----
+
+@router.get("/audio/devices")
+async def get_audio_devices() -> dict[str, Any]:
+    return list_audio_devices()
+
+
+@router.post("/sessions/{session_id}/calibration", response_model=CalibrationFileInfo)
+async def upload_calibration(
+    request: Request,
+    session_id: str,
+    payload: CalibrationUploadRequest,
+) -> CalibrationFileInfo:
+    store = _get_store(request)
+    session = _require_session(store, session_id)
+    try:
+        cal_info = parse_calibration_file(payload.content, filename=payload.filename)
+    except ValueError as exc:
+        raise HTTPException(status_code=400, detail=str(exc)) from exc
+    session.calibration_file = cal_info
+    store.save_session(session)
+    return cal_info
+
+
+@router.patch("/sessions/{session_id}/topology", response_model=TuningSession)
+async def update_topology(
+    request: Request,
+    session_id: str,
+    payload: TopologyUpdateRequest,
+) -> TuningSession:
+    store = _get_store(request)
+    session = _require_session(store, session_id)
+    session.topology_preset = payload.topology_preset
+    session.dsp_mode = payload.dsp_mode
+    session.input_device = payload.input_device
+    session.output_device = payload.output_device
+    if payload.channels is not None:
+        session.channels = payload.channels
+    else:
+        session.channels = build_topology_channels(
+            payload.topology_preset,
+            limits=request.app.state.config.safety_limits,
+        )
+    if 1 not in session.completed_steps:
+        session.completed_steps.append(1)
+    session.current_step = max(session.current_step, 2)
+    return store.save_session(session)
+
+
+# ---- Step 2: Raw Driver Measurements ----
+
+@router.post("/sessions/{session_id}/measure/raw", response_model=MeasureResponse)
+async def measure_raw_driver(
+    request: Request,
+    session_id: str,
+    payload: ChannelMeasureRequest,
+) -> MeasureResponse:
+    store = _get_store(request)
+    session = _require_session(store, session_id)
+    channel = _require_channel(session, payload.channel_id)
+    return await _capture_channel_measurement(request, session, channel, TraceStage.RAW, payload)
+
+
+# ---- Step 3: Near-Field Distortion & Lower Crossover Solver ----
+
+@router.post("/sessions/{session_id}/measure/nearfield", response_model=MeasureResponse)
+async def measure_nearfield(
+    request: Request,
+    session_id: str,
+    payload: ChannelMeasureRequest,
+) -> MeasureResponse:
+    store = _get_store(request)
+    session = _require_session(store, session_id)
+    channel = _require_channel(session, payload.channel_id)
+    return await _capture_channel_measurement(
+        request,
+        session,
+        channel,
+        TraceStage.NEARFIELD_DISTORTION,
+        payload,
+    )
+
+
+@router.post("/sessions/{session_id}/solve/lower-crossovers", response_model=SolveLowerCrossoversResponse)
+async def solve_lower_crossovers(
+    request: Request,
+    session_id: str,
+    payload: SolveLowerCrossoversRequest,
+) -> SolveLowerCrossoversResponse:
+    store = _get_store(request)
+    session = _require_session(store, session_id)
+
+    traces = store.list_traces(session_id)
+    raw_by_ch = {t.channel_id: t for t in traces if t.stage == TraceStage.RAW}
+    nf_by_ch = {t.channel_id: t for t in traces if t.stage == TraceStage.NEARFIELD_DISTORTION}
+
+    # Group channels by pair_key (defaulting to Left/Driver's side when both exist)
+    pairs: dict[str, list[ChannelConfig]] = {}
+    for ch in session.channels:
+        if payload.channel_ids and ch.id not in payload.channel_ids:
+            continue
+        pairs.setdefault(ch.pair_key, []).append(ch)
+
+    analyses: list[PairCrossoverAnalysis] = []
+    notes_by_id: dict[str, str] = {}
+
+    for pair_key, pair_channels in pairs.items():
+        # Prefer channel with an NF trace, else Left/driver side, else first in pair
+        rep = next((c for c in pair_channels if c.id in nf_by_ch), None)
+        if rep is None:
+            rep = next((c for c in pair_channels if c.side == SpeakerSide.LEFT), pair_channels[0])
+
+        dist_freqs: list[float] = []
+        dist_thd: list[float] = []
+        if rep.id in nf_by_ch:
+            arrs = store.load_trace_arrays(nf_by_ch[rep.id].trace_id)
+            dist_freqs = arrs.get("dist_freqs", np.array([])).tolist()
+            dist_thd = arrs.get("dist_thd_pct", np.array([])).tolist()
+
+        floor_res = analyze_nearfield_distortion(
+            frequencies_hz=dist_freqs,
+            thd_percent=dist_thd,
+            driver_type=rep.driver_type,
+            min_safe_hz=rep.min_safe_hz,
+        )
+
+        raw_freqs: list[float] = []
+        raw_mag: list[float] = []
+        raw_rec = raw_by_ch.get(rep.id) or next((raw_by_ch[c.id] for c in pair_channels if c.id in raw_by_ch), None)
+        if raw_rec is not None:
+            raw_arrs = store.load_trace_arrays(raw_rec.trace_id)
+            raw_freqs = raw_arrs.get("fr_freqs", np.array([])).tolist()
+            raw_mag = raw_arrs.get("fr_mag", np.array([])).tolist()
+
+        xover = solve_lower_crossover(
+            channel=rep,
+            raw_frequencies_hz=raw_freqs,
+            raw_magnitude_db=raw_mag,
+            target_hpf_hz=floor_res.recommended_hpf_hz,
+        )
+
+        # Apply identical lower HPF to all drivers in the pair; keep LPF OFF until Step 6
+        for ch in pair_channels:
+            ch.dsp_state.hpf_hz = xover.electrical_hpf_hz
+            ch.dsp_state.hpf_slope_db = xover.electrical_slope_db
+            ch.dsp_state.hpf_type = xover.electrical_type
+            ch.dsp_state.lpf_hz = None
+            ch.dsp_state.lpf_slope_db = None
+            ch.dsp_state.lpf_type = None
+            notes_by_id[ch.id] = xover.notes
+
+        analyses.append(
+            PairCrossoverAnalysis(
+                pair_key=pair_key,
+                measured_channel_id=rep.id,
+                distortion_spike_hz=floor_res.distortion_spike_hz,
+                passband_thd_pct=floor_res.passband_thd_pct,
+                natural_rolloff_db_per_oct=xover.natural_rolloff_db_per_oct,
+                electrical_hpf_hz=xover.electrical_hpf_hz,
+                electrical_slope_db=xover.electrical_slope_db,
+                electrical_type=xover.electrical_type,
+                rationale=floor_res.rationale,
+            )
+        )
+
+    if 3 not in session.completed_steps:
+        session.completed_steps.append(3)
+    session.current_step = max(session.current_step, 4)
+    store.save_session(session)
+
+    adapter = ManualDspAdapter()
+    card = adapter.format_lower_crossovers(session.channels, notes_by_id)
+    return SolveLowerCrossoversResponse(analyses=analyses, dsp_card=card, session=session)
+
+
+# ---- Step 4: Ruler Baseline TA & Level Matching ----
+
+@router.post("/sessions/{session_id}/ruler-ta", response_model=RulerTaResponse)
+async def solve_ruler_ta(
+    request: Request,
+    session_id: str,
+    payload: RulerTaRequest,
+) -> RulerTaResponse:
+    store = _get_store(request)
+    session = _require_session(store, session_id)
+    delays = compute_ruler_delays(
+        distances_cm=payload.distances_cm,
+        channels=session.channels,
+        speed_of_sound_mps=payload.speed_of_sound_mps,
+    )
+    notes: dict[str, str] = {}
+    for ch in session.channels:
+        if ch.id in payload.distances_cm:
+            ch.distance_cm = float(payload.distances_cm[ch.id])
+        if ch.id in delays:
+            ch.dsp_state.delay_ms = delays[ch.id]
+            notes[ch.id] = f"Measured distance {ch.distance_cm:.1f} cm"
+    store.save_session(session)
+
+    card = ManualDspAdapter().format_delays(
+        title="Manual DSP: Enter Baseline Ruler Time Alignment",
+        subtitle="Enter these rough distance-derived delays as a starting point before Step 5 Impulse TA.",
+        channels=[c for c in session.channels if c.id in delays],
+        notes_by_id=notes,
+    )
+    return RulerTaResponse(delays_ms=delays, dsp_card=card, session=session)
+
+
+@router.post("/audio/signal/start")
+async def start_test_signal(request: Request, payload: SignalStartRequest) -> dict[str, Any]:
+    player = _get_player(request)
+    try:
+        return player.start(
+            signal_type=payload.signal_type,
+            level_dbfs=payload.level_dbfs,
+            output_device=payload.output_device,
+        )
+    except RuntimeError as exc:
+        raise HTTPException(status_code=503, detail=str(exc)) from exc
+
+
+@router.post("/audio/signal/stop")
+async def stop_test_signal(request: Request) -> dict[str, Any]:
+    return _get_player(request).stop()
+
+
+@router.post("/sessions/{session_id}/level-check", response_model=TuningSession)
+async def record_level_check(
+    request: Request,
+    session_id: str,
+    payload: LevelCheckRequest,
+) -> TuningSession:
+    store = _get_store(request)
+    session = _require_session(store, session_id)
+    perc = payload.perception.strip().lower()
+
+    if perc == "centered":
+        trim_db = 0.0
+        guidance = f"'{payload.target_key}' sounds centered. Proceed to the next pair or Step 5."
+    elif perc == "left":
+        trim_db = -0.5
+        guidance = f"'{payload.target_key}' pulls Left — reduce Left channel gain by 0.5–1.0 dB in DSP and re-check."
+    else:
+        trim_db = -0.5
+        guidance = f"'{payload.target_key}' pulls Right — reduce Right channel gain by 0.5–1.0 dB in DSP and re-check."
+
+    session.level_checks.append(
+        LevelCheckResult(
+            target_key=payload.target_key,
+            signal_type=payload.signal_type,
+            perception=perc,
+            recommended_trim_db=trim_db,
+            guidance=guidance,
+        )
+    )
+    if perc == "centered" and 4 not in session.completed_steps:
+        session.completed_steps.append(4)
+        session.current_step = max(session.current_step, 5)
+    return store.save_session(session)
+
+
+# ---- Step 5: Listening-Position Sweeps, 2-Pass Impulse TA & Ear-Check ----
+
+@router.post("/sessions/{session_id}/measure/listening-position", response_model=MeasureResponse)
+async def measure_listening_position(
+    request: Request,
+    session_id: str,
+    payload: ChannelMeasureRequest,
+) -> MeasureResponse:
+    store = _get_store(request)
+    session = _require_session(store, session_id)
+    channel = _require_channel(session, payload.channel_id)
+    stage = TraceStage.LP_TA_PASS2 if payload.pass_number == 2 else TraceStage.LP_TA_PASS1
+    return await _capture_channel_measurement(request, session, channel, stage, payload)
+
+
+@router.post("/sessions/{session_id}/solve/impulse-ta", response_model=SolveImpulseTaResponse)
+async def solve_impulse_ta(
+    request: Request,
+    session_id: str,
+    payload: SolveImpulseTaRequest,
+) -> SolveImpulseTaResponse:
+    store = _get_store(request)
+    session = _require_session(store, session_id)
+
+    peaks: dict[str, float] = dict(payload.measured_peaks_ms or {})
+    if not peaks:
+        stage = TraceStage.LP_TA_PASS2 if payload.pass_number >= 2 else TraceStage.LP_TA_PASS1
+        traces = store.list_traces(session_id, stage=stage)
+        for tr in traces:
+            if tr.peak_time_ms is not None:
+                peaks[tr.channel_id] = tr.peak_time_ms
+
+    if not peaks:
+        raise HTTPException(
+            status_code=400,
+            detail=f"No Pass {payload.pass_number} listening-position impulse measurements found.",
+        )
+
+    updated_delays, notes = compute_impulse_ta_pass(
+        channels=session.channels,
+        measured_peaks_ms=peaks,
+        pass_number=payload.pass_number,
+    )
+    for ch in session.channels:
+        if ch.id in updated_delays:
+            ch.dsp_state.delay_ms = updated_delays[ch.id]
+
+    if payload.pass_number >= 2 and 5 not in session.completed_steps:
+        session.completed_steps.append(5)
+    store.save_session(session)
+
+    card = ManualDspAdapter().format_delays(
+        title=f"Manual DSP: Impulse Time Alignment (Pass {payload.pass_number})",
+        subtitle=(
+            "Enter these refined delays into your DSP, then run Pass 2 verification."
+            if payload.pass_number == 1
+            else "Pass 2 micro-refined delays applied. Perform the Ear-Check Sanity Loop below."
+        ),
+        channels=[c for c in session.channels if c.id in updated_delays],
+        notes_by_id=notes,
+        warning_banner=(
+            "CRITICAL: Do NOT perform Phase Alignment yet! Step 6 EQ alters phase response — "
+            "phase alignment happens in Step 8 after rough EQ."
+        ),
+    )
+    return SolveImpulseTaResponse(
+        pass_number=payload.pass_number,
+        delays_ms=updated_delays,
+        dsp_card=card,
+        session=session,
+    )
+
+
+@router.post("/sessions/{session_id}/ear-check", response_model=EarCheckResult)
+async def submit_ear_check(
+    request: Request,
+    session_id: str,
+    payload: EarCheckRequest,
+) -> EarCheckResult:
+    store = _get_store(request)
+    session = _require_session(store, session_id)
+
+    left = next(
+        (c for c in session.channels if c.pair_key == payload.pair_key and c.side == SpeakerSide.LEFT),
+        None,
+    )
+    right = next(
+        (c for c in session.channels if c.pair_key == payload.pair_key and c.side == SpeakerSide.RIGHT),
+        None,
+    )
+    res = evaluate_ear_check(
+        pair_key=payload.pair_key,
+        left_delay_ms=left.dsp_state.delay_ms if left else 0.0,
+        right_delay_ms=right.dsp_state.delay_ms if right else 0.0,
+        perception=payload.perception,
+    )
+    session.ear_checks.append(res)
+    if res.recommend_level_recheck and 4 not in session.dirty_steps:
+        session.dirty_steps.append(4)
+    store.save_session(session)
+    return res
+
+
+# ---- Trace Listing & Plotting ----
+
+@router.get("/sessions/{session_id}/traces", response_model=list[TraceRecord])
+async def list_session_traces(request: Request, session_id: str) -> list[TraceRecord]:
+    store = _get_store(request)
+    _require_session(store, session_id)
+    return store.list_traces(session_id)
+
+
+@router.get("/sessions/{session_id}/traces/{trace_id}/plot")
+async def get_trace_plot(request: Request, session_id: str, trace_id: str) -> dict[str, Any]:
+    store = _get_store(request)
+    _require_session(store, session_id)
+    try:
+        arrays = store.load_trace_arrays(trace_id)
+    except FileNotFoundError as exc:
+        raise HTTPException(status_code=404, detail=str(exc)) from exc
+
+    result: dict[str, Any] = {"trace_id": trace_id}
+    if "fr_freqs" in arrays and "fr_mag" in arrays:
+        freqs = arrays["fr_freqs"]
+        mags = arrays["fr_mag"]
+        # Resample onto 240 log-spaced bins (20 Hz - 20 kHz) for smooth UI charts
+        mask = (freqs >= 18.0) & (freqs <= 20500.0) & np.isfinite(mags)
+        if np.any(mask):
+            grid = np.geomspace(20.0, 20000.0, 240)
+            interp_mag = np.interp(grid, freqs[mask], mags[mask])
+            result["fr"] = {
+                "frequencies_hz": np.round(grid, 2).tolist(),
+                "magnitude_db": np.round(interp_mag, 2).tolist(),
+            }
+    if "dist_freqs" in arrays and "dist_thd_pct" in arrays:
+        result["distortion"] = {
+            "frequencies_hz": np.round(arrays["dist_freqs"], 2).tolist(),
+            "thd_percent": np.round(arrays["dist_thd_pct"], 3).tolist(),
+        }
+    if "ir_samples" in arrays:
+        samples = arrays["ir_samples"]
+        meta = arrays.get("ir_meta", np.array([1.0 / 48000.0, 0.0, 0.0, 0.0]))
+        dt_ms = float(meta[0]) * 1000.0
+        start_ms = float(meta[1]) * 1000.0
+        peak_idx = int(np.argmax(np.abs(samples))) if len(samples) > 0 else 0
+        lo = max(0, peak_idx - 120)
+        hi = min(len(samples), peak_idx + 240)
+        times_ms = (start_ms + np.arange(lo, hi) * dt_ms).tolist()
+        result["impulse"] = {
+            "times_ms": [round(t, 3) for t in times_ms],
+            "samples": np.round(samples[lo:hi], 3).tolist(),
+            "peak_time_ms": round(float(meta[2]), 3),
+        }
+    return result

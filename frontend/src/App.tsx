@@ -1,0 +1,185 @@
+import { useEffect, useState } from "react";
+import { api, RewDetectionStatus, TuningSession } from "./api/client";
+import { FirstRunRewBanner } from "./components/FirstRunRewBanner";
+import { Step0GainStaging } from "./steps/Step0GainStaging";
+import { Step1HardwareSetup } from "./steps/Step1HardwareSetup";
+import { Step2RawSweeps } from "./steps/Step2RawSweeps";
+import { Step3NearfieldCrossover } from "./steps/Step3NearfieldCrossover";
+import { Step4RulerAndLevels } from "./steps/Step4RulerAndLevels";
+import { Step5ImpulseTa } from "./steps/Step5ImpulseTa";
+
+const STEPS = [
+  { id: 0, title: "0. Gain Staging", phase: "P2" },
+  { id: 1, title: "1. Hardware & Topology", phase: "P2" },
+  { id: 2, title: "2. Raw Driver Sweeps", phase: "P2" },
+  { id: 3, title: "3. Near-Field & Lower Xover", phase: "P2" },
+  { id: 4, title: "4. Ruler TA & Level Match", phase: "P2" },
+  { id: 5, title: "5. 2-Pass Impulse TA", phase: "P2" },
+  { id: 6, title: "6. Target Curve & Upper Xover", phase: "Phase 3" },
+  { id: 7, title: "7. Unsmoothed EQ Engine", phase: "Phase 3" },
+  { id: 8, title: "8. Phase Alignment", phase: "Phase 3" },
+  { id: 9, title: "9. Iteration Hub & APF", phase: "Phase 4" },
+];
+
+export function App() {
+  const [rewStatus, setRewStatus] = useState<RewDetectionStatus | null>(null);
+  const [sessions, setSessions] = useState<TuningSession[]>([]);
+  const [activeSession, setActiveSession] = useState<TuningSession | null>(null);
+  const [activeStep, setActiveStep] = useState<number>(0);
+  const [newVehicle, setNewVehicle] = useState("");
+  const [useMock, setUseMock] = useState<boolean>(false);
+
+  const bootstrap = async () => {
+    const [status, list] = await Promise.all([api.getRewStatus(), api.listSessions()]);
+    setRewStatus(status);
+    if (list.length > 0) {
+      setSessions(list);
+      setActiveSession(list[0]);
+      setActiveStep(Math.min(5, list[0].current_step));
+    } else {
+      const created = await api.createSession("Daily Driver Tune", "My Vehicle");
+      setSessions([created]);
+      setActiveSession(created);
+      setActiveStep(0);
+    }
+  };
+
+  useEffect(() => {
+    bootstrap();
+  }, []);
+
+  const handleCreateSession = async () => {
+    const label = newVehicle.trim() || `Vehicle Tune ${sessions.length + 1}`;
+    const created = await api.createSession(label, label);
+    setSessions([created, ...sessions]);
+    setActiveSession(created);
+    setActiveStep(0);
+    setNewVehicle("");
+  };
+
+  const handleSessionUpdate = (updated: TuningSession) => {
+    setActiveSession(updated);
+    setSessions((prev) => prev.map((s) => (s.session_id === updated.session_id ? updated : s)));
+  };
+
+  return (
+    <div className="app-shell">
+      <aside className="sidebar">
+        <div className="brand">
+          <h1>REW Car Tuner</h1>
+          <p>Guided DSP &amp; Acoustic Workflow</p>
+        </div>
+
+        <div className="session-box">
+          <label className="field">
+            Vehicle Session
+            <select
+              value={activeSession?.session_id || ""}
+              onChange={(e) => {
+                const found = sessions.find((s) => s.session_id === e.target.value);
+                if (found) {
+                  setActiveSession(found);
+                  setActiveStep(Math.min(5, found.current_step));
+                }
+              }}
+            >
+              {sessions.map((s) => (
+                <option key={s.session_id} value={s.session_id}>
+                  {s.name}
+                </option>
+              ))}
+            </select>
+          </label>
+          <div className="row" style={{ gap: "0.4rem" }}>
+            <input
+              type="text"
+              placeholder="New vehicle name"
+              value={newVehicle}
+              onChange={(e) => setNewVehicle(e.target.value)}
+              style={{ flex: 1, minWidth: 0 }}
+            />
+            <button className="btn" onClick={handleCreateSession}>
+              New
+            </button>
+          </div>
+          <label className="row" style={{ fontSize: "0.82rem", cursor: "pointer" }}>
+            <input type="checkbox" checked={useMock} onChange={(e) => setUseMock(e.target.checked)} />
+            <span>Demo / Offline Mock REW Sweeps</span>
+          </label>
+        </div>
+
+        <nav className="step-nav" aria-label="Tuning Workflow Steps">
+          {STEPS.map((st) => {
+            const locked = st.id > 5;
+            const done = activeSession?.completed_steps.includes(st.id);
+            const dirty = activeSession?.dirty_steps.includes(st.id);
+            return (
+              <button
+                key={st.id}
+                className={`step-btn ${activeStep === st.id ? "active" : ""}`}
+                disabled={locked}
+                onClick={() => setActiveStep(st.id)}
+              >
+                <span>{st.title}</span>
+                {locked ? (
+                  <span className="badge muted">{st.phase}</span>
+                ) : dirty ? (
+                  <span className="badge warn">Recheck</span>
+                ) : done ? (
+                  <span className="badge ok">Done</span>
+                ) : null}
+              </button>
+            );
+          })}
+        </nav>
+      </aside>
+
+      <main className="main-scroll">
+        <FirstRunRewBanner status={rewStatus} onStatusChange={setRewStatus} />
+
+        {activeSession && activeStep === 0 && (
+          <Step0GainStaging
+            session={activeSession}
+            onSessionUpdate={handleSessionUpdate}
+            onNext={() => setActiveStep(1)}
+          />
+        )}
+        {activeSession && activeStep === 1 && (
+          <Step1HardwareSetup
+            session={activeSession}
+            onSessionUpdate={handleSessionUpdate}
+            onNext={() => setActiveStep(2)}
+          />
+        )}
+        {activeSession && activeStep === 2 && (
+          <Step2RawSweeps session={activeSession} useMock={useMock} onNext={() => setActiveStep(3)} />
+        )}
+        {activeSession && activeStep === 3 && (
+          <Step3NearfieldCrossover
+            session={activeSession}
+            useMock={useMock}
+            onSessionUpdate={handleSessionUpdate}
+            onNext={() => setActiveStep(4)}
+          />
+        )}
+        {activeSession && activeStep === 4 && (
+          <Step4RulerAndLevels
+            session={activeSession}
+            onSessionUpdate={handleSessionUpdate}
+            onNext={() => setActiveStep(5)}
+          />
+        )}
+        {activeSession && activeStep === 5 && (
+          <Step5ImpulseTa
+            session={activeSession}
+            useMock={useMock}
+            onSessionUpdate={handleSessionUpdate}
+            onJumpToStep={(s) => setActiveStep(s)}
+          />
+        )}
+      </main>
+    </div>
+  );
+}
+
+export default App;
