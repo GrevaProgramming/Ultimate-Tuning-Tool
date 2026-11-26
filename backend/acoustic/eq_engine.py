@@ -3,7 +3,7 @@
 from __future__ import annotations
 
 from dataclasses import dataclass, field
-from typing import Optional
+from typing import Any, Optional
 
 import numpy as np
 
@@ -133,6 +133,7 @@ def compute_weakest_speaker_target_shift(
     channel_specs: list[tuple[str, str, list[float], list[float], Optional[float], Optional[float]]],
     target_curve_id: str,
     max_boost_db: float = 4.5,
+    custom_target_curve: Optional[dict[str, Any]] = None,
 ) -> Optional[WeakestSpeakerTargetPlan]:
     """Shift system target level downward to anchor on the weakest channel (avoiding boost clipping)."""
     if not channel_specs:
@@ -155,7 +156,10 @@ def compute_weakest_speaker_target_shift(
             lo, hi = max(20.0, float(rf[0])), min(20000.0, float(rf[-1]))
         grid = np.geomspace(lo, hi, 96)
         smooth = fractional_octave_smooth(grid, np.interp(grid, rf, rm), 1.0 / 3.0)
-        rel_target = np.asarray(evaluate_target_curve(target_curve_id, grid.tolist()), dtype=np.float64)
+        rel_target = np.asarray(
+            evaluate_target_curve(target_curve_id, grid.tolist(), custom_curve=custom_target_curve),
+            dtype=np.float64,
+        )
         diff = smooth - rel_target
         med_offset = float(np.median(diff))
         p30_offset = float(np.percentile(diff, 30)) + min(float(max_boost_db), 3.0) * 0.35
@@ -317,6 +321,7 @@ def run_unsmoothed_eq_engine(
     max_boost_db: float = 4.5,
     max_bands: int = 10,
     forced_target_offset_db: Optional[float] = None,
+    custom_target_curve: Optional[dict[str, Any]] = None,
 ) -> EqEngineResult:
     """Analyze raw unsmoothed FR, mask cancellations, cut reflection spikes, and shape to target."""
     if not frequencies_hz or not magnitude_db or len(frequencies_hz) != len(magnitude_db):
@@ -351,7 +356,10 @@ def run_unsmoothed_eq_engine(
     nulls, spikes = _detect_nulls_and_spikes(grid, raw_db, smooth_db, phase_grid, lo_band, hi_band)
 
     # Level-align target curve to the driver's median passband SPL (ignoring nulls)
-    rel_target = np.asarray(evaluate_target_curve(target_curve_id, grid.tolist()), dtype=np.float64)
+    rel_target = np.asarray(
+        evaluate_target_curve(target_curve_id, grid.tolist(), custom_curve=custom_target_curve),
+        dtype=np.float64,
+    )
     pass_mask = (grid >= lo_band) & (grid <= hi_band)
     for n in nulls:
         pass_mask &= ~((grid >= n.low_hz) & (grid <= n.high_hz))

@@ -1,4 +1,4 @@
-import { useEffect, useState } from "react";
+import { ChangeEvent, useEffect, useRef, useState } from "react";
 import {
   api,
   CrossoverPlotData,
@@ -30,6 +30,7 @@ export function Step6TargetAndMmm({ session, useMock, onSessionUpdate, onNext }:
   const [lpfCard, setLpfCard] = useState<DspInstructionCard | null>(null);
   const [lpfPlots, setLpfPlots] = useState<Array<{ channel_id: string; plot: CrossoverPlotData }>>([]);
   const [err, setErr] = useState<string | null>(null);
+  const fileInputRef = useRef<HTMLInputElement | null>(null);
 
   const loadTraces = async () => {
     const all = await api.listTraces(session.session_id);
@@ -37,9 +38,35 @@ export function Step6TargetAndMmm({ session, useMock, onSessionUpdate, onNext }:
   };
 
   useEffect(() => {
-    api.getTargets().then(setCurves).catch(() => {});
+    api
+      .getTargets()
+      .then((list) => {
+        if (session.custom_target_curve) {
+          setCurves([...list, session.custom_target_curve]);
+        } else {
+          setCurves(list);
+        }
+      })
+      .catch(() => {});
     loadTraces();
-  }, [session.session_id]);
+  }, [session.session_id, session.custom_target_curve]);
+
+  const handleImportCustomCurve = async (e: ChangeEvent<HTMLInputElement>) => {
+    const file = e.target.files?.[0];
+    if (!file) return;
+    setErr(null);
+    try {
+      const content = await file.text();
+      const res = await api.importTargetCurve(session.session_id, file.name, content);
+      setCurves((prev) => [...prev.filter((c) => c.id !== "custom"), res.curve]);
+      setSelectedCurve("custom");
+      onSessionUpdate(res.session);
+    } catch (ex) {
+      setErr(ex instanceof Error ? ex.message : String(ex));
+    } finally {
+      if (fileInputRef.current) fileInputRef.current.value = "";
+    }
+  };
 
   const handleSelectCurve = async (curveId: string) => {
     setSelectedCurve(curveId);
@@ -95,8 +122,24 @@ export function Step6TargetAndMmm({ session, useMock, onSessionUpdate, onNext }:
       />
 
       <div className="card">
-        <h2>Step 6A: Select Car Audio Target House Curve</h2>
-        <p className="muted">Ranked by car audio SQ popularity. Compare curve shapes and pick your tonal balance:</p>
+        <div className="row" style={{ justifyContent: "space-between" }}>
+          <div>
+            <h2>Step 6A: Select Car Audio Target House Curve</h2>
+            <p className="muted">Community-tested SQ target curves. Compare shapes or import your own REW .txt file:</p>
+          </div>
+          <div>
+            <input
+              ref={fileInputRef}
+              type="file"
+              accept=".txt,.cal,text/plain"
+              style={{ display: "none" }}
+              onChange={handleImportCustomCurve}
+            />
+            <button className="btn" onClick={() => fileInputRef.current?.click()}>
+              Import Custom REW Curve (.txt)
+            </button>
+          </div>
+        </div>
 
         <div style={{ marginTop: "0.75rem" }}>
           <AcousticChart plot={null} mode="target_compare" targetCurves={curves} selectedCurveId={selectedCurve} />

@@ -92,7 +92,23 @@ def test_phase2_end_to_end_steps_0_to_5_and_persistence(monkeypatch, tmp_path: P
     assert raw_mb.json()["snr_check"]["baseline_available"] is True
     assert raw_mb.json()["snr_check"]["passed"] is True
 
-    # Step 3: Near-field distortion + Lower Crossover solver
+    # Step 3: Automatic mic-clip rejection + persistent conservative backoff, then clean recapture
+    clipped_nf = client.post(
+        f"/api/sessions/{session_id}/measure/nearfield",
+        json={
+            "channel_id": "FL_Midbass",
+            "start_freq_hz": 40.0,
+            "end_freq_hz": 20000.0,
+            "level_dbfs": -10.0,
+            "use_mock": True,
+            "simulate_clip": True,
+        },
+    )
+    assert clipped_nf.status_code == 200
+    assert clipped_nf.json()["saved"] is False
+    assert clipped_nf.json()["trace"] is None
+    assert clipped_nf.json()["clip_check"]["clipped"] is True
+
     nf_mb = client.post(
         f"/api/sessions/{session_id}/measure/nearfield",
         json={
@@ -104,11 +120,14 @@ def test_phase2_end_to_end_steps_0_to_5_and_persistence(monkeypatch, tmp_path: P
         },
     )
     assert nf_mb.status_code == 200
+    assert nf_mb.json()["saved"] is True
     assert nf_mb.json()["trace"]["label"] == "FL_Midbass_NF_Distortion_Pass1"
+    assert nf_mb.json()["clip_check"]["clipped"] is False
 
+    # Solve automatically remembers midbass clipping backoff from session without manual flag
     xover_resp = client.post(
         f"/api/sessions/{session_id}/solve/lower-crossovers",
-        json={"mic_clipped_by_pair": {"midbass": True}},
+        json={},
     )
     assert xover_resp.status_code == 200
     xover_data = xover_resp.json()

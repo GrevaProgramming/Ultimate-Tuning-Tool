@@ -25,7 +25,7 @@ export function Step3NearfieldCrossover({ session, useMock, onSessionUpdate, onN
   const [selectedPlot, setSelectedPlot] = useState<TracePlotData | null>(null);
   const [measuringId, setMeasuringId] = useState<string | null>(null);
   const [dspCard, setDspCard] = useState<DspInstructionCard | null>(null);
-  const [micClipped, setMicClipped] = useState<Record<string, boolean>>({});
+  const [clipWarning, setClipWarning] = useState<string | null>(null);
   const [snrResult, setSnrResult] = useState<SnrCheckResult | null>(null);
   const [analyses, setAnalyses] = useState<
     Array<{
@@ -44,7 +44,6 @@ export function Step3NearfieldCrossover({ session, useMock, onSessionUpdate, onN
   >([]);
   const [err, setErr] = useState<string | null>(null);
 
-  // One representative driver per pair (defaulting to driver's side / Left)
   const pairReps: ChannelConfig[] = [];
   const seenPairs = new Set<string>();
   for (const ch of session.channels) {
@@ -65,6 +64,7 @@ export function Step3NearfieldCrossover({ session, useMock, onSessionUpdate, onN
 
   const handleMeasureNf = async (ch: ChannelConfig) => {
     setErr(null);
+    setClipWarning(null);
     setMeasuringId(ch.id);
     try {
       const res = await api.measureNearfield(session.session_id, {
@@ -74,6 +74,18 @@ export function Step3NearfieldCrossover({ session, useMock, onSessionUpdate, onN
         level_dbfs: -12,
         use_mock: useMock,
       });
+
+      if (res.clip_check?.clipped || !res.saved || !res.trace) {
+        setClipWarning(
+          res.clip_check?.warning ||
+            "Your mic clipped at this volume—back your head unit down 1–2 clicks and re-measure."
+        );
+        const sessions = await api.listSessions();
+        const refreshed = sessions.find((s) => s.session_id === session.session_id);
+        if (refreshed) onSessionUpdate(refreshed);
+        return;
+      }
+
       setSnrResult(res.snr_check || null);
       await loadTraces();
       const plot = await api.getTracePlot(session.session_id, res.trace.trace_id);
@@ -88,7 +100,7 @@ export function Step3NearfieldCrossover({ session, useMock, onSessionUpdate, onN
   const handleSolve = async () => {
     setErr(null);
     try {
-      const res = await api.solveLowerCrossovers(session.session_id, micClipped);
+      const res = await api.solveLowerCrossovers(session.session_id);
       setAnalyses(res.analyses);
       setDspCard(res.dsp_card);
       onSessionUpdate(res.session);
@@ -107,7 +119,7 @@ export function Step3NearfieldCrossover({ session, useMock, onSessionUpdate, onN
           session.gain_staging.head_unit_max_clean_volume
             ? ` (${session.gain_staging.head_unit_max_clean_volume})`
             : ""
-        }. A driver can play deeper quietly than cleanly at full power. If your mic clips, lower volume slightly and check the Mic Clipped toggle below.`}
+        }. Mic input peak is monitored automatically: if it touches or exceeds -0.5 dBFS, the capture is rejected so you can back your head unit down 1–2 clicks cleanly and conservative crossover margin applies automatically.`}
       />
 
       <div className="card">
@@ -134,6 +146,11 @@ export function Step3NearfieldCrossover({ session, useMock, onSessionUpdate, onN
             {err}
           </div>
         )}
+        {clipWarning && (
+          <div className="banner danger" style={{ marginTop: "0.75rem" }}>
+            <strong>Mic Clipping Detected:</strong> {clipWarning}
+          </div>
+        )}
         {snrResult?.warning && (
           <div className="banner warn" style={{ marginTop: "0.75rem" }}>
             {snrResult.warning}
@@ -144,7 +161,7 @@ export function Step3NearfieldCrossover({ session, useMock, onSessionUpdate, onN
           {pairReps.map((ch) => {
             const nfTrace = traces.find((t) => t.channel_id === ch.id);
             const analysis = analyses.find((a) => a.pair_key === ch.pair_key);
-            const clipped = Boolean(micClipped[ch.pair_key]);
+            const autoClippedEarlier = Boolean(session.mic_clipped_backoff_pairs?.[ch.pair_key]);
             return (
               <div
                 key={ch.id}
@@ -165,14 +182,11 @@ export function Step3NearfieldCrossover({ session, useMock, onSessionUpdate, onN
                       {nfTrace.label}
                     </span>
                   )}
-                  <label style={{ display: "inline-flex", alignItems: "center", gap: "0.35rem", marginLeft: "0.75rem", fontSize: "0.82rem", cursor: "pointer" }}>
-                    <input
-                      type="checkbox"
-                      checked={clipped}
-                      onChange={(e) => setMicClipped({ ...micClipped, [ch.pair_key]: e.target.checked })}
-                    />
-                    My mic clipped / had to back off volume
-                  </label>
+                  {autoClippedEarlier && (
+                    <span className="badge info" style={{ marginLeft: "0.4rem" }}>
+                      Auto Conservative Margin Active (Mic Clipped Earlier — backed off volume)
+                    </span>
+                  )}
                   {analysis && (
                     <div className="muted" style={{ marginTop: "0.25rem", fontSize: "0.82rem" }}>
                       THD spike: {analysis.distortion_spike_hz} Hz | Natural roll-off:{" "}

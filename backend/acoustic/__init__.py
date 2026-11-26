@@ -37,8 +37,10 @@ from backend.acoustic.targets import (
     evaluate_target_curve,
     get_target_curve,
     list_target_curves,
+    parse_rew_house_curve_txt,
 )
 from backend.acoustic.time_align import (
+    assess_impulse_clarity,
     compute_impulse_ta_pass,
     compute_ruler_delays,
     evaluate_ear_check,
@@ -62,6 +64,7 @@ __all__ = [
     "UpperCrossoverRecommendation",
     "WeakestSpeakerTargetPlan",
     "analyze_nearfield_distortion",
+    "assess_impulse_clarity",
     "average_fr_traces",
     "build_crossover_plot",
     "compute_impulse_ta_pass",
@@ -75,6 +78,7 @@ __all__ = [
     "get_target_curve",
     "list_target_curves",
     "optimize_lr_apf",
+    "parse_rew_house_curve_txt",
     "run_unsmoothed_eq_engine",
     "solve_inter_pair_phase",
     "solve_intra_pair_phase",

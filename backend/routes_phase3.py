@@ -23,7 +23,12 @@ from backend.acoustic.phase import (
     solve_intra_pair_phase,
 )
 from backend.acoustic.safety import SafetyViolationError, validate_sweep_range
-from backend.acoustic.targets import evaluate_target_curve, get_target_curve, list_target_curves
+from backend.acoustic.targets import (
+    evaluate_target_curve,
+    get_target_curve,
+    list_target_curves,
+    parse_rew_house_curve_txt,
+)
 from backend.audio.generator import SignalType, get_driver_pink_noise_hpf
 from backend.dsp_targets.base import DspInstructionCard, DspInstructionRow
 from backend.dsp_targets.manual_dsp import ManualDspAdapter
@@ -68,6 +73,17 @@ class TargetCurveResponse(BaseModel):
 class UpdateTargetCurveRequest(BaseModel):
     target_curve_id: str
     max_boost_db: float = 4.5
+
+
+class ImportTargetCurveRequest(BaseModel):
+    filename: str = "house_curve.txt"
+    content: str
+    name: Optional[str] = None
+
+
+class ImportTargetCurveResponse(BaseModel):
+    curve: TargetCurveResponse
+    session: TuningSession
 
 
 class MmmMeasureRequest(BaseModel):
@@ -243,13 +259,72 @@ async def update_target_curve(
 ) -> TuningSession:
     store = _get_store(request)
     session = _require_session(store, session_id)
-    try:
-        get_target_curve(payload.target_curve_id)
-    except ValueError as exc:
-        raise HTTPException(status_code=400, detail=str(exc)) from exc
-    session.selected_target_curve_id = payload.target_curve_id
+    if payload.target_curve_id == "custom":
+        if not session.custom_target_curve:
+            raise HTTPException(status_code=400, detail="No custom house curve imported for this session yet.")
+    else:
+        try:
+            spec = get_target_curve(payload.target_curve_id)
+            payload_id = spec.id
+        except ValueError as exc:
+            raise HTTPException(status_code=400, detail=str(exc)) from exc
+        session.selected_target_curve_id = payload_id
+        session.max_boost_db = float(np.clip(payload.max_boost_db, 0.0, 6.0))
+        return store.save_session(session)
+    session.selected_target_curve_id = "custom"
     session.max_boost_db = float(np.clip(payload.max_boost_db, 0.0, 6.0))
     return store.save_session(session)
+
+
+@router.post("/sessions/{session_id}/target-curve/import", response_model=ImportTargetCurveResponse)
+async def import_target_curve(
+    request: Request,
+    session_id: str,
+    payload: ImportTargetCurveRequest,
+) -> ImportTargetCurveResponse:
+    """Import a custom REW house curve (.txt) into the active tuning session."""
+    store = _get_store(request)
+    session = _require_session(store, session_id)
+    base_name = payload.name or payload.filename.rsplit(".", 1)[0]
+    try:
+        spec = parse_rew_house_curve_txt(payload.content, name=base_name)
+    except ValueError as exc:
+        raise HTTPException(status_code=400, detail=str(exc)) from exc
+
+    preview_freqs = np.geomspace(20.0, 20000.0, 64).round(1).tolist()
+    preview_offsets = [
+        round(v, 2)
+        for v in evaluate_target_curve(
+            "custom",
+            preview_freqs,
+            custom_curve={"anchor_freqs_hz": list(spec.anchor_freqs_hz), "anchor_offsets_db": list(spec.anchor_offsets_db)},
+        )
+    ]
+    custom_dict = {
+        "id": "custom",
+        "name": spec.name,
+        "rank": spec.rank,
+        "sound_tag": spec.sound_tag,
+        "description": spec.description,
+        "anchor_freqs_hz": list(spec.anchor_freqs_hz),
+        "anchor_offsets_db": list(spec.anchor_offsets_db),
+        "preview_freqs_hz": preview_freqs,
+        "preview_offsets_db": preview_offsets,
+    }
+    session.custom_target_curve = custom_dict
+    session.selected_target_curve_id = "custom"
+    store.save_session(session)
+
+    curve_dto = TargetCurveResponse(
+        id=spec.id,
+        name=spec.name,
+        rank=spec.rank,
+        sound_tag=spec.sound_tag,
+        description=spec.description,
+        preview_freqs_hz=preview_freqs,
+        preview_offsets_db=preview_offsets,
+    )
+    return ImportTargetCurveResponse(curve=curve_dto, session=session)
 
 
 @router.post("/sessions/{session_id}/measure/mmm", response_model=MeasureResponse)
@@ -408,7 +483,12 @@ async def solve_unsmoothed_eq(
                             sch.dsp_state.lpf_hz,
                         ))
         if len(specs) >= 2:
-            plan = compute_weakest_speaker_target_shift(specs, target_curve_id=curve_id, max_boost_db=max_boost)
+            plan = compute_weakest_speaker_target_shift(
+                specs,
+                target_curve_id=curve_id,
+                max_boost_db=max_boost,
+                custom_target_curve=session.custom_target_curve,
+            )
             if plan is not None:
                 forced_offset = plan.system_offset_db
                 limiting_id = plan.limiting_channel_id
@@ -425,6 +505,7 @@ async def solve_unsmoothed_eq(
         max_boost_db=max_boost,
         max_bands=payload.max_bands,
         forced_target_offset_db=forced_offset,
+        custom_target_curve=session.custom_target_curve,
     )
 
     band_dicts = [

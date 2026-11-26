@@ -73,6 +73,8 @@ export interface TuningSession {
   calibration_file: CalibrationFileInfo | null;
   ambient_baseline_trace_id?: string | null;
   ambient_noise_floor_db?: number | null;
+  mic_clipped_backoff_pairs?: Record<string, boolean>;
+  custom_target_curve?: TargetCurveSpec | null;
   current_step: number;
   completed_steps: number[];
   dirty_steps: number[];
@@ -93,6 +95,14 @@ export interface SnrCheckResult {
   snr_margin_db: number | null;
   min_required_margin_db: number;
   eval_band_hz: [number, number];
+  warning: string | null;
+}
+
+export interface MicClipCheckResult {
+  monitored: boolean;
+  peak_dbfs: number | null;
+  clipped: boolean;
+  threshold_dbfs: number;
   warning: string | null;
 }
 
@@ -475,13 +485,16 @@ export const api = {
       end_freq_hz: number;
       level_dbfs: number;
       use_mock: boolean;
+      simulate_clip?: boolean;
     }
   ) =>
     apiFetch<{
-      trace: TraceRecord;
+      trace: TraceRecord | null;
+      saved: boolean;
       measurement_title: string;
       trigger_method: string;
       snr_check?: SnrCheckResult | null;
+      clip_check?: MicClipCheckResult | null;
     }>(`/api/sessions/${sessionId}/measure/nearfield`, {
       method: "POST",
       body: JSON.stringify({ ...payload, crossovers_active: false }),
@@ -539,7 +552,12 @@ export const api = {
       use_mock: boolean;
     }
   ) =>
-    apiFetch<{ trace: TraceRecord; peak_time_ms: number | null; snr_check?: SnrCheckResult | null }>(
+    apiFetch<{
+      trace: TraceRecord | null;
+      peak_time_ms: number | null;
+      snr_check?: SnrCheckResult | null;
+      impulse_blurred?: boolean;
+    }>(
       `/api/sessions/${sessionId}/measure/listening-position`,
       {
         method: "POST",
@@ -573,6 +591,11 @@ export const api = {
     apiFetch<TracePlotData>(`/api/sessions/${sessionId}/traces/${traceId}/plot`),
 
   getTargets: () => apiFetch<TargetCurveSpec[]>("/api/targets"),
+  importTargetCurve: (sessionId: string, filename: string, content: string, name?: string) =>
+    apiFetch<{ curve: TargetCurveSpec; session: TuningSession }>(
+      `/api/sessions/${sessionId}/target-curve/import`,
+      { method: "POST", body: JSON.stringify({ filename, content, name }) }
+    ),
   updateTargetCurve: (sessionId: string, target_curve_id: string, max_boost_db: number) =>
     apiFetch<TuningSession>(`/api/sessions/${sessionId}/target-curve`, {
       method: "PATCH",

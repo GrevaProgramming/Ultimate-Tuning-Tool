@@ -16,7 +16,12 @@ from backend.acoustic.eq_engine import (
     run_unsmoothed_eq_engine,
 )
 from backend.acoustic.phase import solve_inter_pair_phase, solve_intra_pair_phase
-from backend.acoustic.targets import evaluate_target_curve, list_target_curves
+from backend.acoustic.targets import (
+    evaluate_target_curve,
+    get_target_curve,
+    list_target_curves,
+    parse_rew_house_curve_txt,
+)
 from backend.app import create_app
 from backend.config import AppConfig, TriggerMode
 from backend.rew_bridge.automation import MmmCoordinator, SweepTriggerBackend
@@ -70,10 +75,30 @@ async def test_mmm_coordinator_free_tier_rta_fallback() -> None:
 
 def test_target_curves_ranked_and_interpolated() -> None:
     curves = list_target_curves()
-    assert [c.rank for c in curves] == [1, 2, 3, 4, 5]
-    assert curves[0].id == "audiofrog_wehmeyer"
+    assert [c.rank for c in curves] == [1, 2, 3, 4, 5, 6, 7]
+    ids = [c.id for c in curves]
+    assert ids == [
+        "audiofrog_wehmeyer",
+        "resonix_accurate",
+        "resonix_laid_back",
+        "jazzi_v2",
+        "harman_car",
+        "raw_cat",
+        "half_whitledge",
+    ]
+    with pytest.raises(ValueError):
+        get_target_curve("neutral_studio")
+    with pytest.raises(ValueError):
+        get_target_curve("bright_sq")
+
     offsets = evaluate_target_curve("audiofrog_wehmeyer", [30.0, 1000.0, 16000.0])
     assert offsets[0] > offsets[1] > offsets[2]
+
+    custom_txt = "* Custom REW house curve\n20 9.0\n80 4.0\n1000 0.0\n20000 -4.5\n"
+    spec = parse_rew_house_curve_txt(custom_txt, name="My Test Curve")
+    assert spec.id == "custom"
+    assert spec.name == "My Test Curve"
+    assert len(spec.anchor_freqs_hz) == 4
 
 
 def test_unsmoothed_eq_engine_masks_nulls_cuts_spikes_and_caps_boost() -> None:
@@ -252,6 +277,22 @@ def test_phase3_steps_6_to_8_api_flow(monkeypatch, tmp_path: Path) -> None:
     assert eq2.json()["traces_averaged"] == 2
     assert eq2.json()["low_end_capped"] is True
     assert any(a["plot"] is not None for a in up_x.json()["analyses"] if a["electrical_lpf_hz"] is not None)
+
+    # Custom REW house curve .txt import & EQ solve
+    imp = client.post(
+        f"/api/sessions/{sid}/target-curve/import",
+        json={"filename": "my_house.txt", "content": "* House curve\n20 7.5\n100 3.0\n1000 0.0\n20000 -3.5\n"},
+    )
+    assert imp.status_code == 200
+    assert imp.json()["curve"]["id"] == "custom"
+    assert imp.json()["session"]["selected_target_curve_id"] == "custom"
+
+    eq_custom = client.post(
+        f"/api/sessions/{sid}/solve/eq",
+        json={"channel_id": "FL_Midbass", "target_curve_id": "custom"},
+    )
+    assert eq_custom.status_code == 200
+    assert eq_custom.json()["target_curve_id"] == "custom"
 
 
 def test_low_end_boost_restraint_and_weakest_speaker_leveling() -> None:

@@ -18,12 +18,14 @@ from backend.acoustic.safety import (
 )
 from backend.acoustic.snr import LOW_SNR_WARNING, evaluate_snr
 from backend.acoustic.time_align import (
+    assess_impulse_clarity,
     compute_impulse_ta_pass,
     compute_ruler_delays,
     evaluate_ear_check,
 )
 from backend.audio.devices import parse_calibration_file
 from backend.audio.generator import SignalType, generate_signal_block
+from backend.audio.monitor import MIC_CLIP_WARNING, evaluate_peak_clipping
 from backend.session.models import ChannelConfig, DriverType, SpeakerSide, build_topology_channels
 
 
@@ -184,3 +186,28 @@ def test_snr_evaluation_and_mic_clipping_backoff() -> None:
     assert plot is not None
     assert len(plot.frequencies_hz) == len(plot.combined_acoustic_db) == len(plot.target_lr24_db)
     assert plot.combined_acoustic_db[0] < plot.raw_db[0]
+
+
+def test_auto_mic_clipping_and_impulse_clarity() -> None:
+    clipped = evaluate_peak_clipping(-0.4, monitored=True)
+    assert clipped.monitored is True
+    assert clipped.clipped is True
+    assert clipped.warning == MIC_CLIP_WARNING
+
+    clean = evaluate_peak_clipping(-5.2, monitored=True)
+    assert clean.clipped is False
+    assert clean.warning is None
+
+    # Clean direct impulse
+    sr = 48000.0
+    clean_ir = np.zeros(512, dtype=np.float64)
+    clean_ir[100] = 1.0
+    is_blurred_clean, crest_clean = assess_impulse_clarity(clean_ir.tolist(), sample_rate_hz=sr)
+    assert is_blurred_clean is False
+    assert crest_clean > 10.0
+
+    # Blurred door-reflection impulse (strong delayed secondary arrival)
+    blurred_ir = clean_ir.copy()
+    blurred_ir[145] = 0.85  # ~0.94 ms delayed reflection nearly as strong as direct peak
+    is_blurred, _ = assess_impulse_clarity(blurred_ir.tolist(), sample_rate_hz=sr)
+    assert is_blurred is True

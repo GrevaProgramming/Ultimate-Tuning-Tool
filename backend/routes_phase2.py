@@ -20,12 +20,19 @@ from backend.acoustic.safety import (
 )
 from backend.acoustic.snr import SnrCheckResult, evaluate_snr
 from backend.acoustic.time_align import (
+    assess_impulse_clarity,
     compute_impulse_ta_pass,
     compute_ruler_delays,
     evaluate_ear_check,
 )
 from backend.audio.devices import list_audio_devices, parse_calibration_file
 from backend.audio.generator import SignalType, TestSignalPlayer, get_driver_pink_noise_hpf
+from backend.audio.monitor import (
+    CLIP_THRESHOLD_DBFS,
+    MicClipCheckResult,
+    MicPeakMonitor,
+    evaluate_peak_clipping,
+)
 from backend.dsp_targets.base import DspInstructionCard
 from backend.dsp_targets.manual_dsp import ManualDspAdapter
 from backend.rew_bridge.automation import (
@@ -100,6 +107,7 @@ class ChannelMeasureRequest(BaseModel):
     pass_number: Optional[int] = None
     use_mock: bool = False
     use_acoustic_timing_ref: bool = False
+    simulate_clip: bool = False
 
 
 class AmbientMeasureRequest(BaseModel):
@@ -123,12 +131,15 @@ class RawMmmMeasureRequest(BaseModel):
 
 
 class MeasureResponse(BaseModel):
-    trace: TraceRecord
+    trace: Optional[TraceRecord] = None
+    saved: bool = True
     measurement_title: str
     trigger_method: str
     fr_points: int
     peak_time_ms: Optional[float] = None
     snr_check: Optional[SnrCheckResult] = None
+    clip_check: Optional[MicClipCheckResult] = None
+    impulse_blurred: bool = False
 
 
 class SolveLowerCrossoversRequest(BaseModel):
@@ -432,6 +443,7 @@ async def _capture_channel_measurement(
 
     trace_label = store.format_trace_label(channel.id, stage, pass_num)
 
+    clip_check: Optional[MicClipCheckResult] = None
     if req.use_mock:
         mock_app = create_mock_rew_app(pro_licensed=False)
         transport = httpx.ASGITransport(app=mock_app)
@@ -453,7 +465,12 @@ async def _capture_channel_measurement(
             )
         bundle = _synthesize_driver_mock_bundle(channel, trace_label, pass_number=pass_num)
         trigger_method = result.trigger_method
+        if stage == TraceStage.NEARFIELD_DISTORTION:
+            clip_check = evaluate_peak_clipping(-0.1 if req.simulate_clip else -6.5, monitored=True)
     else:
+        monitor = MicPeakMonitor(input_device=session.input_device) if stage == TraceStage.NEARFIELD_DISTORTION else None
+        if monitor is not None:
+            monitor.start()
         try:
             async with RewApiClient(base_url=request.app.state.config.rew_base_url) as client:
                 coord = SweepCoordinator(client=client, config=request.app.state.config)
@@ -468,7 +485,37 @@ async def _capture_channel_measurement(
                 )
             trigger_method = result.trigger_method
         except Exception as exc:
+            if monitor is not None:
+                monitor.stop()
             raise HTTPException(status_code=502, detail=f"REW capture failed: {exc}") from exc
+        if monitor is not None:
+            monitor.stop()
+            clip_check = monitor.result()
+            if req.simulate_clip:
+                clip_check = evaluate_peak_clipping(-0.1, monitored=True)
+            # Also honor any REW metadata headroom/clipping flags if local audio input was locked
+            raw_meta = bundle.summary.raw_metadata or {}
+            headroom = raw_meta.get("headroom_db") or raw_meta.get("inputHeadroomDb")
+            if raw_meta.get("clipped") is True:
+                clip_check = evaluate_peak_clipping(0.0, monitored=True)
+            elif isinstance(headroom, (int, float)) and float(headroom) <= abs(CLIP_THRESHOLD_DBFS):
+                clip_check = evaluate_peak_clipping(-float(headroom), monitored=True)
+
+    # Automatic rejection + backoff persistence if near-field sweep clipped the microphone
+    if stage == TraceStage.NEARFIELD_DISTORTION and clip_check is not None and clip_check.clipped:
+        session.mic_clipped_backoff_pairs[channel.pair_key] = True
+        store.save_session(session)
+        return MeasureResponse(
+            trace=None,
+            saved=False,
+            measurement_title=bundle.summary.title or trace_label,
+            trigger_method=trigger_method,
+            fr_points=0,
+            peak_time_ms=None,
+            snr_check=None,
+            clip_check=clip_check,
+            impulse_blurred=False,
+        )
 
     trace = store.save_trace(
         session_id=session.session_id,
@@ -479,13 +526,22 @@ async def _capture_channel_measurement(
         pass_number=pass_num,
     )
     snr_check = _check_trace_snr(store, session, bundle, channel)
+    blurred = False
+    if bundle.impulse_response and bundle.impulse_response.samples:
+        blurred, _ = assess_impulse_clarity(
+            bundle.impulse_response.samples,
+            bundle.impulse_response.sample_rate_hz or 48000.0,
+        )
     return MeasureResponse(
         trace=trace,
+        saved=True,
         measurement_title=bundle.summary.title or trace.label,
         trigger_method=trigger_method,
         fr_points=len(bundle.frequency_response.frequencies_hz) if bundle.frequency_response else 0,
         peak_time_ms=trace.peak_time_ms,
         snr_check=snr_check,
+        clip_check=clip_check,
+        impulse_blurred=blurred,
     )
 
 
@@ -828,7 +884,10 @@ async def solve_lower_crossovers(
             dist_freqs = arrs.get("dist_freqs", np.array([])).tolist()
             dist_thd = arrs.get("dist_thd_pct", np.array([])).tolist()
 
-        mic_clipped = bool(payload.mic_clipped_by_pair.get(pair_key, False))
+        mic_clipped = bool(
+            session.mic_clipped_backoff_pairs.get(pair_key, False)
+            or payload.mic_clipped_by_pair.get(pair_key, False)
+        )
         floor_res = analyze_nearfield_distortion(
             frequencies_hz=dist_freqs,
             thd_percent=dist_thd,

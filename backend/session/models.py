@@ -222,6 +222,8 @@ class TuningSession(BaseModel):
     channels: list[ChannelConfig] = Field(default_factory=lambda: build_topology_channels("2way_front_sub"))
     ambient_baseline_trace_id: Optional[str] = None
     ambient_noise_floor_db: Optional[float] = None
+    mic_clipped_backoff_pairs: dict[str, bool] = Field(default_factory=dict)
+    custom_target_curve: Optional[dict[str, Any]] = None
     level_checks: list[LevelCheckResult] = Field(default_factory=list)
     ear_checks: list[EarCheckResult] = Field(default_factory=list)
     selected_target_curve_id: str = "audiofrog_wehmeyer"

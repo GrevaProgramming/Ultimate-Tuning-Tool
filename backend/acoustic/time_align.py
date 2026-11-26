@@ -2,9 +2,51 @@
 
 from __future__ import annotations
 
+import numpy as np
+
 from backend.session.models import ChannelConfig, DriverType, EarCheckResult
 
 DEFAULT_SPEED_OF_SOUND_MPS = 343.0
+
+
+def assess_impulse_clarity(
+    samples: list[float],
+    sample_rate_hz: float = 48000.0,
+) -> tuple[bool, float]:
+    """Check whether an impulse response has a sharp direct peak or is blurred by cabin reflections.
+
+    Returns (is_blurred, crest_ratio). Marks blurred if crest ratio < 3.5 or if a secondary
+    reflection peak (> 65% of main peak) arrives >= 0.35 ms away within ±4 ms.
+    """
+    if not samples or len(samples) < 16:
+        return False, 0.0
+
+    arr = np.abs(np.asarray(samples, dtype=np.float64))
+    peak_idx = int(np.argmax(arr))
+    peak_val = float(arr[peak_idx])
+    if peak_val <= 1e-9:
+        return True, 0.0
+
+    rms = float(np.sqrt(np.mean(arr * arr)))
+    crest = peak_val / max(rms, 1e-9)
+    if crest < 3.5:
+        return True, round(crest, 2)
+
+    sr = max(8000.0, float(sample_rate_hz))
+    guard_samples = max(1, int(round(0.00035 * sr)))
+    half_window = int(round(0.004 * sr))
+    lo = max(0, peak_idx - half_window)
+    hi = min(len(arr), peak_idx + half_window + 1)
+
+    side = arr[lo:hi].copy()
+    rel_peak = peak_idx - lo
+    g_lo = max(0, rel_peak - guard_samples)
+    g_hi = min(len(side), rel_peak + guard_samples + 1)
+    side[g_lo:g_hi] = 0.0
+
+    secondary_ratio = float(np.max(side)) / peak_val if len(side) > 0 else 0.0
+    blurred = secondary_ratio >= 0.65
+    return blurred, round(crest, 2)
 
 
 def compute_ruler_delays(
