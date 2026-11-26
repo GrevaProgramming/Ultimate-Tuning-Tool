@@ -8,13 +8,14 @@ A guided Windows desktop application sitting on top of **Room EQ Wizard (REW)** 
 
 ## Features
 
-- **Steps 0–1:** Signal-chain gain staging walkthrough, USB mic & calibration file (`.cal`/`.txt`) setup, speaker topology presets
-- **Step 2:** 100% raw driver sweeps with hard-locked driver safety frequency floors
-- **Step 3:** Near-field THD distortion floor discovery + `24 dB/oct` Linkwitz-Riley electrical-to-acoustic lower crossover solver (HPF only)
-- **Step 4:** Ruler baseline time alignment + uncorrelated stereo pink noise level matching
-- **Step 5:** 2-pass listening-position impulse time alignment + ear-check sanity loop
-- **Steps 6–8:** Ranked car audio target curve picker, Moving Mic Method (MMM) RTA capture, Unsmoothed-Aware EQ Engine (cancellation null masking + surgical reflection cuts), Upper Crossovers (LPF), and post-EQ Intra-/Inter-Pair Phase Alignment
-- **Step 9:** Iteration Hub with Before/After delta comparisons, dependency-aware `"Needs Re-check"` flags, and Optional Advanced L/R All-Pass Filter (APF) optimizer
+- **Steps 0–1 (Gain Staging & Calibration):** Signal-chain gain staging checklist, USB mic & calibration file (`.cal`/`.txt`) setup with REW sync check + double-calibration guardrail, and speaker topology presets (`2way_front`, `2way_front_sub`, `3way_front_sub`).
+- **Step 2 (Ambient Baseline & Band-Limited MMM):** Captures a silent cabin ambient noise floor for automatic SNR validation on every subsequent measurement, followed by driver-protected Moving Mic Method (MMM ~30 avg) pink noise captures (`Tweeter ≥ 600 Hz`, `Midrange ≥ 100 Hz`, `Midbass ≥ 40 Hz`, `Subwoofer ≥ 15–20 Hz`) with persistent head-unit volume lock reminders.
+- **Step 3 (Near-Field Distortion & Lower Crossovers):** Max clean volume THD floor discovery with automatic microphone clipping monitoring (`>= -0.5 dBFS` clip rejection + conservative crossover backoff), plus a `24 dB/oct` Linkwitz-Riley electrical-to-acoustic HPF solver with visual response charts.
+- **Step 4 (Ruler TA & Level Matching):** Distance-derived baseline delays + uncorrelated stereo pink noise L/R balance check.
+- **Step 5 (2-Pass Impulse TA):** Acoustic Timing Reference selector & explicit unmuted reference guidance, optional Midbass skip (with automatic reflection-blur detection), Subwoofer ruler-baseline preservation, and ear-check sanity loop.
+- **Steps 6–7 (Target Curves, Upper Crossovers & Unsmoothed-Aware Batch EQ):** 7 real community house curves (`Audiofrog / Andy Wehmeyer`, `ResoNix "Accurate"`, `ResoNix "Laid Back"`, `Jazzi v2`, `Harman Car Audio Target`, `RAW-Cat`, `Half-Whitledge`) with sparklines + custom REW `.txt` curve import, `24 dB/oct` LR Low-Pass solver + plots, Unsmoothed-Aware EQ (cancellation null masking + surgical reflection cuts + frequency-weighted low-end boost restraint + weakest-speaker target leveling), 1-click **"Solve All Measured Channels"**, and Higher-Accuracy 2-trace power averaging.
+- **Step 8 & Exports (Phase Alignment, PEQ `.txt`/`.zip` & Tuning Sheet):** Post-EQ Intra-Pair (`L vs R`) & Inter-Pair (`Sub ↔ Midbass` crossover amplitude summation) alignment, Manual DSP overrides, 1-click **REW Generic PEQ `.txt`/`.zip`** exports (compatible with Helix DSP PC-Tool, MiniDSP, Equalizer APO), and printable **Full-Car Tuning Sheet**.
+- **Step 9 (Iteration Hub & Final Verification):** All-speakers-unmuted **Final Full-System Verification MMM** against the active target curve (with crossover-dip & L/R balance checks), Before/After delta comparisons, dependency-aware `"Needs Re-check"` flags, and Optional Advanced L/R All-Pass Filter (APF) optimizer.
 
 ---
 
