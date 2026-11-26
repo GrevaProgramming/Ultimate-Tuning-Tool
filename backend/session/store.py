@@ -2,11 +2,14 @@
 
 from __future__ import annotations
 
+import io
 import json
 import sqlite3
 from datetime import datetime, timezone
 from pathlib import Path
 from typing import Optional
+import uuid
+import zipfile
 
 import numpy as np
 
@@ -295,3 +298,95 @@ class SessionStore:
             raise FileNotFoundError(f"Trace array file missing: {npz_path}")
         with np.load(str(npz_path), allow_pickle=False) as data:
             return {key: data[key].copy() for key in data.files}
+
+    def export_session_archive(self, session_id: str) -> bytes:
+        """Package a session and all of its measurement traces into a portable .zip archive."""
+        session = self.get_session(session_id)
+        if session is None:
+            raise FileNotFoundError(f"Session '{session_id}' not found.")
+        traces = self.list_traces(session_id)
+
+        buf = io.BytesIO()
+        with zipfile.ZipFile(buf, mode="w", compression=zipfile.ZIP_DEFLATED) as zf:
+            zf.writestr("session.json", session.model_dump_json(indent=2))
+            zf.writestr("traces.json", json.dumps([t.model_dump() for t in traces], indent=2))
+            for tr in traces:
+                npz_path = self.projects_dir / session_id / "traces" / f"{tr.trace_id}.npz"
+                if npz_path.is_file():
+                    zf.write(str(npz_path), arcname=f"traces/{tr.trace_id}.npz")
+        return buf.getvalue()
+
+    def import_session_archive(self, zip_bytes: bytes) -> TuningSession:
+        """Restore a portable .utt.zip session archive (assigning fresh IDs on collision)."""
+        buf = io.BytesIO(zip_bytes)
+        with zipfile.ZipFile(buf, mode="r") as zf:
+            names = set(zf.namelist())
+            if "session.json" not in names:
+                raise ValueError("Invalid UTT session backup: missing session.json.")
+            session = TuningSession.model_validate_json(zf.read("session.json").decode("utf-8"))
+            traces_raw: list[dict[str, object]] = (
+                json.loads(zf.read("traces.json").decode("utf-8")) if "traces.json" in names else []
+            )
+
+            existing = self.get_session(session.session_id)
+            if existing is not None:
+                session.session_id = str(uuid.uuid4())
+                if not session.name.endswith("(Imported)"):
+                    session.name = f"{session.name} (Imported)"
+
+            trace_id_map: dict[str, str] = {}
+            restored_traces: list[tuple[TraceRecord, Optional[bytes]]] = []
+            for raw in traces_raw:
+                tr = TraceRecord.model_validate(raw)
+                old_tid = tr.trace_id
+                with self._connect() as conn:
+                    tid_exists = conn.execute(
+                        "SELECT 1 FROM traces WHERE trace_id = ?", (old_tid,)
+                    ).fetchone() is not None
+                if existing is not None or tid_exists:
+                    new_tid = str(uuid.uuid4())
+                    trace_id_map[old_tid] = new_tid
+                    tr.trace_id = new_tid
+                tr.session_id = session.session_id
+                arc_npz = f"traces/{old_tid}.npz"
+                npz_data = zf.read(arc_npz) if arc_npz in names else None
+                restored_traces.append((tr, npz_data))
+
+            if session.ambient_baseline_trace_id and session.ambient_baseline_trace_id in trace_id_map:
+                session.ambient_baseline_trace_id = trace_id_map[session.ambient_baseline_trace_id]
+
+            self.save_session(session)
+
+            traces_dir = self.projects_dir / session.session_id / "traces"
+            traces_dir.mkdir(parents=True, exist_ok=True)
+            with self._connect() as conn:
+                for tr, npz_data in restored_traces:
+                    npz_path = traces_dir / f"{tr.trace_id}.npz"
+                    if npz_data is not None:
+                        npz_path.write_bytes(npz_data)
+                    conn.execute(
+                        """
+                        INSERT INTO traces (
+                            trace_id, session_id, channel_id, stage, pass_number, label,
+                            rew_measurement_id, trigger_method, has_fr, has_impulse,
+                            has_distortion, peak_time_ms, npz_path, created_at
+                        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                        """,
+                        (
+                            tr.trace_id,
+                            tr.session_id,
+                            tr.channel_id,
+                            tr.stage.value,
+                            tr.pass_number,
+                            tr.label,
+                            tr.rew_measurement_id,
+                            tr.trigger_method,
+                            int(tr.has_fr),
+                            int(tr.has_impulse),
+                            int(tr.has_distortion),
+                            tr.peak_time_ms,
+                            str(npz_path),
+                            tr.created_at,
+                        ),
+                    )
+        return session

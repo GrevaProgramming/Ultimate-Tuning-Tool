@@ -203,15 +203,18 @@ export function Step9IterationHub({ session, useMock, onSessionUpdate, onJumpToS
       <div className="card">
         <div className="row" style={{ justifyContent: "space-between" }}>
           <div>
-            <h2>Export REW PEQ (.txt / .zip) &amp; Full-Car Tuning Sheet</h2>
+            <h2>Export DSP Presets (.txt / MiniDSP / Helix .afpx / .zip) &amp; Tuning Sheet</h2>
             <p className="muted">
-              Import Generic PEQ `.txt` files directly into Helix DSP PC-Tool, MiniDSP, or Equalizer APO, or copy/print
-              your complete car setup sheet.
+              Download an all-in-one bundle containing REW Generic PEQ `.txt`, MiniDSP 48k/96k biquads, Helix `.afpx`
+              channel presets, and your printable Full-Car Tuning Sheet.
             </p>
           </div>
           <div className="row" style={{ gap: "0.5rem" }}>
             <a className="btn primary" href={api.getAllPeqZipUrl(session.session_id)} download>
-              Download All PEQ (.zip)
+              Download All DSP Formats (.zip)
+            </a>
+            <a className="btn" href={api.getSessionBackupUrl(session.session_id)} download>
+              Backup Project (.utt.zip)
             </a>
             <button className="btn" onClick={handleLoadTuningSheet}>
               View Tuning Sheet

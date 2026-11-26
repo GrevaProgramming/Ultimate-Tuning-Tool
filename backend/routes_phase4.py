@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import base64
 from typing import Optional
 import uuid
 
@@ -20,6 +21,8 @@ from backend.dsp_targets.base import DspInstructionCard, DspInstructionRow
 from backend.dsp_targets.exporter import (
     build_peq_export_zip,
     format_full_car_tuning_sheet,
+    format_helix_afpx_xml,
+    format_minidsp_biquads_txt,
     format_rew_generic_peq_txt,
 )
 from backend.dsp_targets.manual_dsp import ManualDspAdapter
@@ -386,6 +389,67 @@ async def export_full_car_tuning_sheet(request: Request, session_id: str) -> dic
         "filename": f"{safe_sess}_Tuning_Sheet.txt",
         "content": format_full_car_tuning_sheet(session),
     }
+
+
+@router.get("/sessions/{session_id}/export/minidsp/{channel_id}")
+async def export_minidsp_biquads(
+    request: Request,
+    session_id: str,
+    channel_id: str,
+    sample_rate: int = 96000,
+) -> PlainTextResponse:
+    store = _get_store(request)
+    session = _require_session(store, session_id)
+    ch = _require_channel(session, channel_id)
+    bands = session.peq_bands_by_channel.get(ch.id, [])
+    content = format_minidsp_biquads_txt(ch, bands, sample_rate=sample_rate)
+    sr_tag = "48k" if sample_rate <= 48000 else "96k"
+    return PlainTextResponse(
+        content=content,
+        headers={"Content-Disposition": f'attachment; filename="{ch.id}_minidsp_{sr_tag}.txt"'},
+    )
+
+
+@router.get("/sessions/{session_id}/export/helix/{channel_id}")
+async def export_helix_afpx(request: Request, session_id: str, channel_id: str) -> Response:
+    store = _get_store(request)
+    session = _require_session(store, session_id)
+    ch = _require_channel(session, channel_id)
+    bands = session.peq_bands_by_channel.get(ch.id, [])
+    content = format_helix_afpx_xml(ch, bands, session_name=session.name)
+    return Response(
+        content=content.encode("utf-8"),
+        media_type="application/xml",
+        headers={"Content-Disposition": f'attachment; filename="{ch.id}.afpx"'},
+    )
+
+
+@router.get("/sessions/{session_id}/backup")
+async def backup_session_archive(request: Request, session_id: str) -> Response:
+    store = _get_store(request)
+    session = _require_session(store, session_id)
+    archive_bytes = store.export_session_archive(session_id)
+    safe_sess = "".join(c if c.isalnum() or c in "-_" else "_" for c in session.name).strip("_") or "utt_tune"
+    return Response(
+        content=archive_bytes,
+        media_type="application/zip",
+        headers={"Content-Disposition": f'attachment; filename="{safe_sess}.utt.zip"'},
+    )
+
+
+class SessionImportRequest(BaseModel):
+    filename: str = "session.utt.zip"
+    content_base64: str
+
+
+@router.post("/sessions/import", response_model=TuningSession)
+async def import_session_archive(request: Request, payload: SessionImportRequest) -> TuningSession:
+    store = _get_store(request)
+    try:
+        raw_bytes = base64.b64decode(payload.content_base64)
+        return store.import_session_archive(raw_bytes)
+    except Exception as exc:
+        raise HTTPException(status_code=400, detail=f"Failed to import session archive: {exc}") from exc
 
 
 class FullSystemVerifyRequest(BaseModel):

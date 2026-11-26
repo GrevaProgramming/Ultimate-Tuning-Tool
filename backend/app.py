@@ -20,6 +20,7 @@ from backend.config import AppConfig, load_config, save_config
 from backend.paths import get_frontend_dist_dir, get_user_data_dir, is_frozen
 from backend.rew_bridge.automation import SweepCoordinator
 from backend.rew_bridge.client import RewApiClient
+from backend.rew_bridge.installer import RewAutoInstaller, RewInstallProgress
 from backend.rew_bridge.launcher import (
     RewNotFoundError,
     RewVersionUnsupportedError,
@@ -31,6 +32,13 @@ from backend.routes_phase2 import router as phase2_router
 from backend.routes_phase3 import router as phase3_router
 from backend.routes_phase4 import router as phase4_router
 from backend.session.store import SessionStore
+from backend.updater import (
+    APP_VERSION,
+    UpdateCheckResult,
+    check_for_app_update,
+    download_and_launch_update,
+    schedule_process_exit,
+)
 
 
 class RewPathUpdateRequest(BaseModel):
@@ -39,12 +47,18 @@ class RewPathUpdateRequest(BaseModel):
     executable_path: str
 
 
+class AppUpdateInstallRequest(BaseModel):
+    installer_url: str
+    asset_name: str = "UTT-Setup-update.exe"
+
+
 def create_app(config: Optional[AppConfig] = None) -> FastAPI:
     """Create and configure the FastAPI application instance."""
-    app = FastAPI(title="REW Car Tuner", version="0.2.0")
+    app = FastAPI(title="Ultimate Tuning Tool (UTT)", version=APP_VERSION)
     app.state.config = config or load_config()
     app.state.store = SessionStore()
     app.state.signal_player = TestSignalPlayer()
+    app.state.rew_installer = RewAutoInstaller()
 
     app.add_middleware(
         CORSMiddleware,
@@ -58,10 +72,28 @@ def create_app(config: Optional[AppConfig] = None) -> FastAPI:
     async def health() -> dict[str, object]:
         return {
             "status": "ok",
-            "version": "0.2.0",
+            "version": APP_VERSION,
             "frozen": is_frozen(),
             "user_data_dir": str(get_user_data_dir()),
         }
+
+    @app.get("/api/app/update-check", response_model=UpdateCheckResult)
+    async def get_app_update_check() -> UpdateCheckResult:
+        return await check_for_app_update(current_version=APP_VERSION)
+
+    @app.post("/api/app/update-install")
+    async def post_app_update_install(payload: AppUpdateInstallRequest) -> dict[str, object]:
+        try:
+            res = await download_and_launch_update(
+                installer_url=payload.installer_url,
+                asset_name=payload.asset_name,
+                launch=True,
+            )
+        except Exception as exc:
+            raise HTTPException(status_code=502, detail=f"Auto-update failed: {exc}") from exc
+        if is_frozen() and res.get("launched"):
+            schedule_process_exit(delay_s=0.6)
+        return res
 
     @app.get("/api/rew/status", response_model=RewDetectionStatus)
     async def get_rew_status() -> RewDetectionStatus:
@@ -86,6 +118,14 @@ def create_app(config: Optional[AppConfig] = None) -> FastAPI:
             raise HTTPException(status_code=409, detail=str(exc)) from exc
         except TimeoutError as exc:
             raise HTTPException(status_code=504, detail=str(exc)) from exc
+
+    @app.post("/api/rew/auto-install", response_model=RewInstallProgress)
+    async def start_rew_auto_install() -> RewInstallProgress:
+        return app.state.rew_installer.start(app.state.config)
+
+    @app.get("/api/rew/auto-install/status", response_model=RewInstallProgress)
+    async def get_rew_auto_install_status() -> RewInstallProgress:
+        return app.state.rew_installer.get_status()
 
     @app.get("/api/rew/measurements", response_model=list[MeasurementSummary])
     async def list_rew_measurements() -> list[MeasurementSummary]:

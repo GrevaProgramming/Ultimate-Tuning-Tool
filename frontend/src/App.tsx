@@ -1,6 +1,7 @@
-import { useEffect, useState } from "react";
+import { ChangeEvent, useEffect, useRef, useState } from "react";
 import { api, RewDetectionStatus, TuningSession } from "./api/client";
 import { FirstRunRewBanner } from "./components/FirstRunRewBanner";
+import { UpdateBanner } from "./components/UpdateBanner";
 import { Step0GainStaging } from "./steps/Step0GainStaging";
 import { Step1HardwareSetup } from "./steps/Step1HardwareSetup";
 import { Step2RawSweeps } from "./steps/Step2RawSweeps";
@@ -32,6 +33,8 @@ export function App() {
   const [activeStep, setActiveStep] = useState<number>(0);
   const [newVehicle, setNewVehicle] = useState("");
   const [useMock, setUseMock] = useState<boolean>(false);
+  const [importErr, setImportErr] = useState<string | null>(null);
+  const backupInputRef = useRef<HTMLInputElement | null>(null);
 
   const bootstrap = async () => {
     const [status, list] = await Promise.all([api.getRewStatus(), api.listSessions()]);
@@ -64,6 +67,29 @@ export function App() {
   const handleSessionUpdate = (updated: TuningSession) => {
     setActiveSession(updated);
     setSessions((prev) => prev.map((s) => (s.session_id === updated.session_id ? updated : s)));
+  };
+
+  const handleImportBackup = async (e: ChangeEvent<HTMLInputElement>) => {
+    const file = e.target.files?.[0];
+    if (!file) return;
+    setImportErr(null);
+    try {
+      const buf = await file.arrayBuffer();
+      const bytes = new Uint8Array(buf);
+      let bin = "";
+      for (let i = 0; i < bytes.length; i++) {
+        bin += String.fromCharCode(bytes[i]);
+      }
+      const b64 = btoa(bin);
+      const imported = await api.importSessionBackup(file.name, b64);
+      setSessions((prev) => [imported, ...prev]);
+      setActiveSession(imported);
+      setActiveStep(Math.min(9, imported.current_step));
+    } catch (ex) {
+      setImportErr(ex instanceof Error ? ex.message : String(ex));
+    } finally {
+      if (backupInputRef.current) backupInputRef.current.value = "";
+    }
   };
 
   return (
@@ -110,6 +136,33 @@ export function App() {
             <input type="checkbox" checked={useMock} onChange={(e) => setUseMock(e.target.checked)} />
             <span>Demo / Offline Mock REW Sweeps</span>
           </label>
+          <div className="row" style={{ gap: "0.4rem", marginTop: "0.2rem" }}>
+            {activeSession && (
+              <a
+                className="btn"
+                href={api.getSessionBackupUrl(activeSession.session_id)}
+                download
+                style={{ fontSize: "0.78rem", padding: "0.3rem 0.55rem", textDecoration: "none" }}
+              >
+                Backup (.zip)
+              </a>
+            )}
+            <input
+              ref={backupInputRef}
+              type="file"
+              accept=".zip"
+              style={{ display: "none" }}
+              onChange={handleImportBackup}
+            />
+            <button
+              className="btn"
+              onClick={() => backupInputRef.current?.click()}
+              style={{ fontSize: "0.78rem", padding: "0.3rem 0.55rem" }}
+            >
+              Import (.zip)
+            </button>
+          </div>
+          {importErr && <div style={{ color: "var(--danger)", fontSize: "0.78rem" }}>{importErr}</div>}
         </div>
 
         <nav className="step-nav" aria-label="Tuning Workflow Steps">
@@ -139,6 +192,7 @@ export function App() {
       </aside>
 
       <main className="main-scroll">
+        <UpdateBanner />
         <FirstRunRewBanner status={rewStatus} onStatusChange={setRewStatus} />
 
         {activeSession && activeStep === 0 && (

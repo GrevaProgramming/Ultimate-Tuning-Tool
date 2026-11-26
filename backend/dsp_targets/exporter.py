@@ -1,12 +1,46 @@
-"""Exporters for REW Generic PEQ .txt filter files and printable Full-Car Tuning Sheets."""
+"""Exporters for REW Generic PEQ .txt, MiniDSP biquads, Helix .afpx XML, and Tuning Sheets."""
 
 from __future__ import annotations
 
 import io
+import math
 from typing import Any
+from xml.sax.saxutils import escape as xml_escape
 import zipfile
 
 from backend.session.models import ChannelConfig, TuningSession
+
+
+def compute_rbj_peaking_biquad(
+    freq_hz: float,
+    gain_db: float,
+    q: float,
+    sample_rate: float = 96000.0,
+) -> tuple[float, float, float, float, float]:
+    """Return MiniDSP-normalized biquad coefficients (b0, b1, b2, -a1, -a2)."""
+    if abs(gain_db) < 1e-6:
+        return (1.0, 0.0, 0.0, 0.0, 0.0)
+    a = 10.0 ** (float(gain_db) / 40.0)
+    fc = min(float(freq_hz), float(sample_rate) * 0.45)
+    w0 = 2.0 * math.pi * fc / float(sample_rate)
+    alpha = math.sin(w0) / (2.0 * max(0.1, float(q)))
+    cos_w0 = math.cos(w0)
+
+    b0 = 1.0 + alpha * a
+    b1 = -2.0 * cos_w0
+    b2 = 1.0 - alpha * a
+    a0 = 1.0 + alpha / a
+    a1 = -2.0 * cos_w0
+    a2 = 1.0 - alpha / a
+
+    # MiniDSP expects a1, a2 negated relative to standard transfer function denominator
+    return (
+        b0 / a0,
+        b1 / a0,
+        b2 / a0,
+        -(a1 / a0),
+        -(a2 / a0),
+    )
 
 
 def format_rew_generic_peq_txt(
@@ -14,18 +48,15 @@ def format_rew_generic_peq_txt(
     bands: list[dict[str, Any]],
     session_name: str = "",
 ) -> str:
-    """Format PEQ bands in standard REW Generic Equalizer .txt syntax.
-
-    Compatible with Helix DSP PC-Tool, MiniDSP, Equalizer APO, and REW filter import.
-    """
+    """Format PEQ bands in standard REW Generic Equalizer .txt syntax."""
     lines = [
-        f"Filter Settings file",
-        f"",
-        f"Room EQ V5.40",
-        f"Dated: REW Car Tuner Export",
+        "Filter Settings file",
+        "",
+        "Room EQ V5.40",
+        "Dated: Ultimate Tuning Tool (UTT) Export",
         f"Notes: {session_name + ' - ' if session_name else ''}{channel.label} ({channel.id})",
-        f"",
-        f"Equaliser: Generic",
+        "",
+        "Equaliser: Generic",
     ]
     for idx, b in enumerate(bands, start=1):
         freq = float(b.get("freq_hz", 1000.0))
@@ -40,11 +71,107 @@ def format_rew_generic_peq_txt(
     return "\n".join(lines)
 
 
+def format_minidsp_biquads_txt(
+    channel: ChannelConfig,
+    bands: list[dict[str, Any]],
+    sample_rate: int = 96000,
+) -> str:
+    """Format PEQ bands as MiniDSP-compatible cascaded biquad text coefficients."""
+    sr = 48000 if int(sample_rate) <= 48000 else 96000
+    lines = [
+        f"# Ultimate Tuning Tool (UTT) MiniDSP Biquad Export ({sr} Hz)",
+        f"# Channel: {channel.label} ({channel.id})",
+        "",
+    ]
+    if not bands:
+        lines.extend(
+            [
+                "biquad1,",
+                "b0=1.0000000000,",
+                "b1=0.0000000000,",
+                "b2=0.0000000000,",
+                "a1=0.0000000000,",
+                "a2=0.0000000000",
+            ]
+        )
+        return "\n".join(lines) + "\n"
+
+    blocks: list[str] = []
+    for idx, b in enumerate(bands, start=1):
+        b0, b1, b2, neg_a1, neg_a2 = compute_rbj_peaking_biquad(
+            freq_hz=float(b.get("freq_hz", 1000.0)),
+            gain_db=float(b.get("gain_db", 0.0)),
+            q=float(b.get("q", 1.0)),
+            sample_rate=float(sr),
+        )
+        blocks.append(
+            "\n".join(
+                [
+                    f"# Band {idx}: {float(b.get('freq_hz', 1000.0)):.1f} Hz | "
+                    f"{float(b.get('gain_db', 0.0)):+.2f} dB | Q={float(b.get('q', 1.0)):.2f}",
+                    f"biquad{idx},",
+                    f"b0={b0:.10f},",
+                    f"b1={b1:.10f},",
+                    f"b2={b2:.10f},",
+                    f"a1={neg_a1:.10f},",
+                    f"a2={neg_a2:.10f}",
+                ]
+            )
+        )
+    return "\n".join(lines) + "\n\n".join(blocks) + "\n"
+
+
+def format_helix_afpx_xml(
+    channel: ChannelConfig,
+    bands: list[dict[str, Any]],
+    session_name: str = "",
+) -> str:
+    """Format channel crossovers, delay, polarity, gain, and PEQ in Helix .afpx XML."""
+    st = channel.dsp_state
+    hpf_hz = f"{st.hpf_hz:.1f}" if st.hpf_hz is not None else "0.0"
+    hpf_slope = str(st.hpf_slope_db or 24) if st.hpf_hz is not None else "0"
+    hpf_type = xml_escape(st.hpf_type or "Linkwitz-Riley") if st.hpf_hz is not None else "Bypass"
+    lpf_hz = f"{st.lpf_hz:.1f}" if st.lpf_hz is not None else "0.0"
+    lpf_slope = str(st.lpf_slope_db or 24) if st.lpf_hz is not None else "0"
+    lpf_type = xml_escape(st.lpf_type or "Linkwitz-Riley") if st.lpf_hz is not None else "Bypass"
+
+    band_lines = []
+    for idx, b in enumerate(bands, start=1):
+        band_lines.append(
+            f'      <Band index="{idx}" enabled="true" frequencyHz="{float(b.get("freq_hz", 1000.0)):.1f}" '
+            f'gainDb="{float(b.get("gain_db", 0.0)):.2f}" q="{float(b.get("q", 1.0)):.2f}" '
+            f'role="{xml_escape(str(b.get("role", "peq")))}" />'
+        )
+    bands_block = "\n".join(band_lines)
+
+    return "\n".join(
+        [
+            '<?xml version="1.0" encoding="utf-8"?>',
+            f'<HelixChannelPreset version="1.0" app="Ultimate Tuning Tool" session="{xml_escape(session_name)}">',
+            f'  <Channel id="{xml_escape(channel.id)}" label="{xml_escape(channel.label)}" '
+            f'driverType="{xml_escape(channel.driver_type.value)}" side="{xml_escape(channel.side.value)}" />',
+            "  <Crossover>",
+            f'    <HighPass enabled="{str(st.hpf_hz is not None).lower()}" frequencyHz="{hpf_hz}" '
+            f'slopeDb="{hpf_slope}" topology="{hpf_type}" />',
+            f'    <LowPass enabled="{str(st.lpf_hz is not None).lower()}" frequencyHz="{lpf_hz}" '
+            f'slopeDb="{lpf_slope}" topology="{lpf_type}" />',
+            "  </Crossover>",
+            f'  <Output delayMs="{st.delay_ms:.2f}" gainDb="{st.gain_db:.2f}" '
+            f'invertPolarity="{str(st.inverted).lower()}" />',
+            f'  <Equalizer bandCount="{len(bands)}">',
+            *([bands_block] if bands_block else []),
+            "  </Equalizer>",
+            "</HelixChannelPreset>",
+            "",
+        ]
+    )
+
+
 def format_full_car_tuning_sheet(session: TuningSession) -> str:
     """Build a human-readable, copyable/printable Full-Car DSP Tuning Sheet."""
     lines = [
         "=" * 72,
-        f"REW CAR TUNER — FULL-CAR DSP TUNING SHEET",
+        "ULTIMATE TUNING TOOL (UTT) — FULL-CAR DSP TUNING SHEET",
         f"Session : {session.name} ({session.vehicle or 'Vehicle Unspecified'})",
         f"Topology: {session.topology_preset} | DSP Mode: {session.dsp_mode.value}",
         f"Target  : {session.selected_target_curve_id} (Max Boost: +{session.max_boost_db:.1f} dB)",
@@ -98,12 +225,23 @@ def format_full_car_tuning_sheet(session: TuningSession) -> str:
 
 
 def build_peq_export_zip(session: TuningSession) -> bytes:
-    """Create an in-memory .zip archive of per-channel REW PEQ .txt files + tuning sheet."""
+    """Create a .zip with REW Generic PEQ .txt, MiniDSP biquads, Helix .afpx, and Tuning Sheet."""
     buf = io.BytesIO()
     with zipfile.ZipFile(buf, mode="w", compression=zipfile.ZIP_DEFLATED) as zf:
         for ch in session.channels:
             bands = session.peq_bands_by_channel.get(ch.id, [])
-            content = format_rew_generic_peq_txt(ch, bands, session_name=session.name)
-            zf.writestr(f"{ch.id}_PEQ.txt", content)
+            zf.writestr(f"{ch.id}_PEQ.txt", format_rew_generic_peq_txt(ch, bands, session_name=session.name))
+            zf.writestr(
+                f"minidsp_96k/{ch.id}_biquads.txt",
+                format_minidsp_biquads_txt(ch, bands, sample_rate=96000),
+            )
+            zf.writestr(
+                f"minidsp_48k/{ch.id}_biquads.txt",
+                format_minidsp_biquads_txt(ch, bands, sample_rate=48000),
+            )
+            zf.writestr(
+                f"helix_afpx/{ch.id}.afpx",
+                format_helix_afpx_xml(ch, bands, session_name=session.name),
+            )
         zf.writestr("Full_Car_Tuning_Sheet.txt", format_full_car_tuning_sheet(session))
     return buf.getvalue()

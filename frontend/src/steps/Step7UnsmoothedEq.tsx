@@ -184,9 +184,17 @@ export function Step7UnsmoothedEq({ session, onSessionUpdate, onNext }: Props) {
                   <span className="badge muted">Low-End Boost Cap Active (&lt;60 Hz ≤ 1.5 dB)</span>
                 )}
               </div>
-              <a className="btn" href={api.getChannelPeqUrl(session.session_id, result.channel_id)} download>
-                Export {result.channel_id} PEQ (.txt)
-              </a>
+              <div className="row" style={{ gap: "0.45rem" }}>
+                <a className="btn" href={api.getChannelPeqUrl(session.session_id, result.channel_id)} download>
+                  REW PEQ (.txt)
+                </a>
+                <a className="btn" href={api.getMiniDspBiquadUrl(session.session_id, result.channel_id)} download>
+                  MiniDSP Biquads (96k)
+                </a>
+                <a className="btn" href={api.getHelixAfpxUrl(session.session_id, result.channel_id)} download>
+                  Helix (.afpx)
+                </a>
+              </div>
             </div>
             <AcousticChart
               plot={null}

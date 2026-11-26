@@ -134,6 +134,27 @@ export interface RewDetectionStatus {
   prompt_message: string | null;
 }
 
+export interface RewInstallProgress {
+  state: "idle" | "downloading" | "installing" | "done" | "error";
+  progress_pct: number;
+  message: string;
+  version: string | null;
+  installed_path: string | null;
+  error: string | null;
+}
+
+export interface AppUpdateCheckResult {
+  update_available: boolean;
+  current_version: string;
+  latest_version: string | null;
+  release_name: string | null;
+  release_notes: string;
+  release_url: string | null;
+  installer_url: string | null;
+  asset_name: string | null;
+  error: string | null;
+}
+
 export interface AudioDeviceInfo {
   index: number;
   name: string;
@@ -425,6 +446,15 @@ export const api = {
       body: JSON.stringify({ executable_path }),
     }),
   launchRew: () => apiFetch<RewDetectionStatus>("/api/rew/launch", { method: "POST" }),
+  startRewAutoInstall: () => apiFetch<RewInstallProgress>("/api/rew/auto-install", { method: "POST" }),
+  getRewAutoInstallStatus: () => apiFetch<RewInstallProgress>("/api/rew/auto-install/status"),
+
+  checkAppUpdate: () => apiFetch<AppUpdateCheckResult>("/api/app/update-check"),
+  installAppUpdate: (installer_url: string, asset_name = "UTT-Setup-update.exe") =>
+    apiFetch<{ downloaded: boolean; installer_path: string; launched: boolean }>("/api/app/update-install", {
+      method: "POST",
+      body: JSON.stringify({ installer_url, asset_name }),
+    }),
 
   listSessions: () => apiFetch<TuningSession[]>("/api/sessions"),
   createSession: (name: string, vehicle: string, topology_preset = "2way_front_sub") =>
@@ -742,5 +772,15 @@ export const api = {
     apiFetch<{ filename: string; content: string }>(`/api/sessions/${sessionId}/export/tuning-sheet`),
   getChannelPeqUrl: (sessionId: string, channelId: string) =>
     `/api/sessions/${sessionId}/export/peq/${encodeURIComponent(channelId)}`,
+  getMiniDspBiquadUrl: (sessionId: string, channelId: string, sampleRate = 96000) =>
+    `/api/sessions/${sessionId}/export/minidsp/${encodeURIComponent(channelId)}?sample_rate=${sampleRate}`,
+  getHelixAfpxUrl: (sessionId: string, channelId: string) =>
+    `/api/sessions/${sessionId}/export/helix/${encodeURIComponent(channelId)}`,
   getAllPeqZipUrl: (sessionId: string) => `/api/sessions/${sessionId}/export/peq-zip`,
+  getSessionBackupUrl: (sessionId: string) => `/api/sessions/${sessionId}/backup`,
+  importSessionBackup: (filename: string, content_base64: string) =>
+    apiFetch<TuningSession>("/api/sessions/import", {
+      method: "POST",
+      body: JSON.stringify({ filename, content_base64 }),
+    }),
 };
