@@ -1,9 +1,9 @@
-; Inno Setup 6 script for REW Car Tuner
+; Inno Setup 6 script for Ultimate Tuning Tool (UTT)
 ; Installs read-only binaries into Program Files; all user sessions & config live in %LOCALAPPDATA%\RewCarTuner
 
-#define MyAppName "REW Car Tuner"
-#define MyAppVersion "0.4.0"
-#define MyAppPublisher "REW Car Tuner Contributors"
+#define MyAppName "Ultimate Tuning Tool (UTT)"
+#define MyAppVersion "1.0.0"
+#define MyAppPublisher "GrevaProgramming"
 #define MyAppExeName "RewCarTuner.exe"
 
 [Setup]
@@ -15,7 +15,7 @@ DefaultDirName={autopf}\{#MyAppName}
 DefaultGroupName={#MyAppName}
 AllowNoIcons=yes
 OutputDir=Output
-OutputBaseFilename=RewCarTuner-Setup-{#MyAppVersion}
+OutputBaseFilename=UTT-Setup-{#MyAppVersion}
 Compression=lzma2/ultra64
 SolidCompression=yes
 WizardStyle=modern

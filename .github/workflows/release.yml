@@ -49,21 +49,21 @@ jobs:
         run: |
           $ErrorActionPreference = "Stop"
           ./scripts/build_release.ps1
-          $setupExe = Get-ChildItem -Path "installer/Output" -Filter "RewCarTuner-Setup-*.exe" | Select-Object -First 1
+          $setupExe = Get-ChildItem -Path "installer/Output" -Filter "UTT-Setup-*.exe" | Select-Object -First 1
           if (-not $setupExe) {
-            throw "Expected Inno Setup installer RewCarTuner-Setup-*.exe was not generated."
+            throw "Expected Inno Setup installer UTT-Setup-*.exe was not generated."
           }
           Write-Host "Built installer: $($setupExe.FullName)"
 
       - name: Upload installer build artifact
         uses: actions/upload-artifact@v4
         with:
-          name: RewCarTuner-Windows-Setup
-          path: installer/Output/RewCarTuner-Setup-*.exe
+          name: UTT-Windows-Setup
+          path: installer/Output/UTT-Setup-*.exe
 
       - name: Create GitHub Release and upload installer
         if: startsWith(github.ref, 'refs/tags/v')
         uses: softprops/action-gh-release@v2
         with:
-          files: installer/Output/RewCarTuner-Setup-*.exe
+          files: installer/Output/UTT-Setup-*.exe
           generate_release_notes: true

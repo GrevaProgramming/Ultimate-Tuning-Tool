@@ -70,8 +70,8 @@ export function App() {
     <div className="app-shell">
       <aside className="sidebar">
         <div className="brand">
-          <h1>REW Car Tuner</h1>
-          <p>Guided DSP &amp; Acoustic Workflow</p>
+          <h1>Ultimate Tuning Tool</h1>
+          <p>UTT • Guided Car Audio DSP &amp; Acoustic Suite</p>
         </div>
 
         <div className="session-box">

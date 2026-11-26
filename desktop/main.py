@@ -68,7 +68,7 @@ def main(argv: list[str] | None = None) -> int:
         if args.smoke_test:
             health_data = httpx.get(f"{base_url}/api/health", timeout=2.0).json()
             root_resp = httpx.get(f"{base_url}/", timeout=2.0)
-            if root_resp.status_code != 200 or "REW Car Tuner" not in root_resp.text:
+            if root_resp.status_code != 200 or "Ultimate Tuning Tool" not in root_resp.text:
                 print(
                     f"ERROR: Frontend SPA not served cleanly (status={root_resp.status_code})",
                     file=sys.stderr,
@@ -86,7 +86,7 @@ def main(argv: list[str] | None = None) -> int:
             return 0
 
         webview.create_window(
-            title="REW Car Tuner",
+            title="Ultimate Tuning Tool (UTT)",
             url=base_url,
             width=1360,
             height=880,

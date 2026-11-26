@@ -206,4 +206,4 @@ def test_built_frontend_dist_is_served_by_fastapi(monkeypatch, tmp_path: Path) -
     client = TestClient(create_app(AppConfig()))
     resp = client.get("/")
     assert resp.status_code == 200
-    assert "REW Car Tuner" in resp.text
+    assert "Ultimate Tuning Tool" in resp.text
