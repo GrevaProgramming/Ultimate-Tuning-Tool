@@ -171,3 +171,19 @@ class ManualDspAdapter(DspOutputAdapter):
             rows=rows,
             copy_text=_build_copy_text(rows),
         )
+
+    def format_apf_recommendations(
+        self,
+        rows: list[DspInstructionRow],
+    ) -> DspInstructionCard:
+        return DspInstructionCard(
+            title="Manual DSP: Optional Advanced All-Pass Filters (APFs)",
+            subtitle="Enter these All-Pass Filter settings only if your DSP supports 1st- or 2nd-order APFs.",
+            mode=self.mode_name,
+            warning_banner=(
+                "ADVANCED / OPTIONAL: Basic DSPs may not include All-Pass Filters. "
+                "Skip safely if your DSP only offers delay, polarity, crossovers, and PEQ."
+            ),
+            rows=rows,
+            copy_text=_build_copy_text(rows),
+        )

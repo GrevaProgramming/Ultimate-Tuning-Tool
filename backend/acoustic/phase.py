@@ -46,6 +46,24 @@ class PhaseAlignmentReport:
     inter_pair: list[InterPairPhaseResult] = field(default_factory=list)
 
 
+@dataclass(slots=True)
+class ApfRecommendation:
+    """Step 9 Optional Advanced All-Pass Filter (APF) recommendation for L vs R."""
+
+    pair_key: str
+    target_channel_id: str
+    order: int  # 1 or 2
+    freq_hz: float
+    q: Optional[float]
+    rms_phase_error_before_deg: float
+    rms_phase_error_after_deg: float
+    linear_delay_stripped_ms: float
+    frequencies_hz: list[float] = field(default_factory=list)
+    phase_diff_before_deg: list[float] = field(default_factory=list)
+    phase_diff_after_deg: list[float] = field(default_factory=list)
+    guidance: str = ""
+
+
 def _wrap_deg(angle_deg: np.ndarray) -> np.ndarray:
     return (angle_deg + 180.0) % 360.0 - 180.0
 
@@ -195,4 +213,136 @@ def solve_inter_pair_phase(
         recommended_delay_tweak_ms=delay_ms,
         target_channel_ids=lower_channel_ids,
         guidance=guidance,
+    )
+
+
+def first_order_apf_phase_deg(freqs: np.ndarray, fc_hz: float) -> np.ndarray:
+    """Continuous 1st-order All-Pass Filter phase response in degrees (0 to -180)."""
+    return -2.0 * np.rad2deg(np.arctan(freqs / max(fc_hz, 1.0)))
+
+
+def second_order_apf_phase_deg(freqs: np.ndarray, fc_hz: float, q: float) -> np.ndarray:
+    """Continuous 2nd-order All-Pass Filter phase response in degrees (0 to -360)."""
+    u = freqs / max(fc_hz, 1.0)
+    # Continuous phase via unwrapped arctan2 around denominator zero crossing u=1
+    half_angle = np.arctan2(u / max(q, 0.1), 1.0 - u * u)
+    return -2.0 * np.rad2deg(half_angle)
+
+
+def optimize_lr_apf(
+    pair_key: str,
+    left_channel_id: str,
+    right_channel_id: str,
+    left_freqs_hz: list[float],
+    left_phase_deg: list[float],
+    right_freqs_hz: list[float],
+    right_phase_deg: list[float],
+    passband_lo_hz: float,
+    passband_hi_hz: float,
+) -> Optional[ApfRecommendation]:
+    """Strip linear delay phase slope, compute Phase L - Phase R, and fit 1st/2nd-order APF."""
+    if not left_freqs_hz or not left_phase_deg or not right_freqs_hz or not right_phase_deg:
+        return None
+
+    lf = np.asarray(left_freqs_hz, dtype=np.float64)
+    lp = np.unwrap(np.deg2rad(np.asarray(left_phase_deg, dtype=np.float64)))
+    rf = np.asarray(right_freqs_hz, dtype=np.float64)
+    rp = np.unwrap(np.deg2rad(np.asarray(right_phase_deg, dtype=np.float64)))
+
+    lo = max(25.0, passband_lo_hz, float(lf[0]), float(rf[0]))
+    hi = min(16000.0, passband_hi_hz, float(lf[-1]), float(rf[-1]))
+    if hi <= lo * 1.25:
+        lo = max(float(lf[0]), float(rf[0]))
+        hi = min(float(lf[-1]), float(rf[-1]))
+        if hi <= lo * 1.1:
+            return None
+
+    grid = np.geomspace(lo, hi, 96)
+    p_l = np.rad2deg(np.interp(grid, lf, lp))
+    p_r = np.rad2deg(np.interp(grid, rf, rp))
+    raw_diff = p_l - p_r
+
+    # Baseline: strip linear time-delay phase slope from raw_diff: delta_phi(f) ≈ c0 + slope * f
+    base_slope, base_c0 = np.polyfit(grid, raw_diff, 1)
+    base_delay_ms = round(float(base_slope / 0.36), 3)
+    residual_before = _wrap_deg(raw_diff - (base_c0 + base_slope * grid))
+    rms_before = float(np.sqrt(np.mean(residual_before**2)))
+
+    # Search 1st-order & 2nd-order APF applied to Left (+apf) or Right (-apf),
+    # stripping residual linear delay jointly so localized APF bends aren't masked by OLS tilt.
+    fc_candidates = np.geomspace(lo * 1.1, hi * 0.9, 36)
+    q_candidates = (0.5, 0.71, 1.0, 1.5, 2.5, 4.0)
+
+    best_rms = rms_before
+    best_cfg: Optional[tuple[str, int, float, Optional[float], float, np.ndarray, np.ndarray]] = None
+
+    def _eval_candidate(
+        target_id: str,
+        order: int,
+        fc: float,
+        q_val: Optional[float],
+        adjusted: np.ndarray,
+    ) -> None:
+        nonlocal best_rms, best_cfg
+        slope, c0 = np.polyfit(grid, adjusted, 1)
+        delay_ms = float(slope / 0.36)
+        if abs(delay_ms) > 2.5:
+            return
+        cand_after = _wrap_deg(adjusted - (c0 + slope * grid))
+        rms = float(np.sqrt(np.mean(cand_after**2)))
+        if rms < best_rms:
+            best_rms = rms
+            # Compute before-APF residual at the true stripped linear delay for fair comparison
+            cand_before = _wrap_deg(raw_diff - (c0 + slope * grid))
+            best_cfg = (target_id, order, fc, q_val, round(delay_ms, 3), cand_before, cand_after)
+
+    for fc in fc_candidates:
+        phi1 = first_order_apf_phase_deg(grid, float(fc))
+        for target_id, sign in ((left_channel_id, 1.0), (right_channel_id, -1.0)):
+            _eval_candidate(target_id, 1, float(fc), None, raw_diff + sign * phi1)
+
+        for q_val in q_candidates:
+            phi2 = second_order_apf_phase_deg(grid, float(fc), q_val)
+            for target_id, sign in ((left_channel_id, 1.0), (right_channel_id, -1.0)):
+                _eval_candidate(target_id, 2, float(fc), q_val, raw_diff + sign * phi2)
+
+    if best_cfg is None or (rms_before - best_rms) < 5.0:
+        return ApfRecommendation(
+            pair_key=pair_key,
+            target_channel_id=right_channel_id,
+            order=1,
+            freq_hz=round(float(np.sqrt(lo * hi)), 1),
+            q=None,
+            rms_phase_error_before_deg=round(rms_before, 1),
+            rms_phase_error_after_deg=round(rms_before, 1),
+            linear_delay_stripped_ms=base_delay_ms,
+            frequencies_hz=np.round(grid, 2).tolist(),
+            phase_diff_before_deg=np.round(residual_before, 2).tolist(),
+            phase_diff_after_deg=np.round(residual_before, 2).tolist(),
+            guidance=(
+                f"Post-EQ L/R residual phase mismatch is already low ({rms_before:.1f}° RMS after stripping "
+                f"{base_delay_ms:+.2f} ms linear delay). No All-Pass Filter needed."
+            ),
+        )
+
+    target_id, order, fc_hz, q_opt, stripped_ms, best_before, best_after = best_cfg
+    rms_true_before = float(np.sqrt(np.mean(best_before**2)))
+    q_text = f", Q={q_opt:.2f}" if q_opt is not None else ""
+    return ApfRecommendation(
+        pair_key=pair_key,
+        target_channel_id=target_id,
+        order=order,
+        freq_hz=round(fc_hz, 1),
+        q=q_opt,
+        rms_phase_error_before_deg=round(rms_true_before, 1),
+        rms_phase_error_after_deg=round(best_rms, 1),
+        linear_delay_stripped_ms=stripped_ms,
+        frequencies_hz=np.round(grid, 2).tolist(),
+        phase_diff_before_deg=np.round(best_before, 2).tolist(),
+        phase_diff_after_deg=np.round(best_after, 2).tolist(),
+        guidance=(
+            f"Apply {order}{'st' if order == 1 else 'nd'}-order All-Pass Filter on {target_id} at "
+            f"{fc_hz:.1f} Hz{q_text} (drops localized L-R phase error from {rms_true_before:.1f}° to {best_rms:.1f}° RMS "
+            f"after stripping {stripped_ms:+.2f} ms linear delay)."
+        ),
     )

@@ -29,6 +29,7 @@ from backend.rew_bridge.launcher import (
 from backend.rew_bridge.models import MeasurementSummary, RewDetectionStatus, SweepRequest, SweepResult
 from backend.routes_phase2 import router as phase2_router
 from backend.routes_phase3 import router as phase3_router
+from backend.routes_phase4 import router as phase4_router
 from backend.session.store import SessionStore
 
 
@@ -100,6 +101,7 @@ def create_app(config: Optional[AppConfig] = None) -> FastAPI:
 
     app.include_router(phase2_router)
     app.include_router(phase3_router)
+    app.include_router(phase4_router)
 
     dist_dir = get_frontend_dist_dir()
     if dist_dir.is_dir():

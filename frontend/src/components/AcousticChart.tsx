@@ -2,7 +2,7 @@ import { NullMaskZone, ReflectionSpikeMarker, TracePlotData } from "../api/clien
 
 interface Props {
   plot: TracePlotData | null;
-  mode: "fr" | "distortion" | "impulse" | "phase";
+  mode: "fr" | "distortion" | "impulse" | "phase" | "delta";
   markerHz?: number;
   targetDb?: number[];
   predictedDb?: number[];
@@ -10,6 +10,8 @@ interface Props {
   freqsOverrideHz?: number[];
   nullMasks?: NullMaskZone[];
   reflectionSpikes?: ReflectionSpikeMarker[];
+  phaseDeltaBefore?: number[];
+  phaseDeltaAfter?: number[];
 }
 
 export function AcousticChart({
@@ -22,10 +24,13 @@ export function AcousticChart({
   freqsOverrideHz,
   nullMasks = [],
   reflectionSpikes = [],
+  phaseDeltaBefore,
+  phaseDeltaAfter,
 }: Props) {
   const hasEqOverlay = Boolean(freqsOverrideHz?.length && rawOverrideDb?.length);
+  const hasPhaseDelta = Boolean(freqsOverrideHz?.length && phaseDeltaBefore?.length);
 
-  if (!plot && !hasEqOverlay) {
+  if (!plot && !hasEqOverlay && !hasPhaseDelta) {
     return (
       <div className="chart-box muted" style={{ minHeight: "190px", display: "grid", placeItems: "center" }}>
         Capture or select a trace to inspect its graph.
@@ -48,7 +53,7 @@ export function AcousticChart({
     </g>
   ));
 
-  if (mode === "fr" && (hasEqOverlay || plot?.fr)) {
+  if ((mode === "fr" || mode === "delta") && (hasEqOverlay || plot?.fr)) {
     const frequencies_hz = freqsOverrideHz ?? plot!.fr!.frequencies_hz;
     const magnitude_db = rawOverrideDb ?? plot!.fr!.magnitude_db;
     const allY = [...magnitude_db, ...(targetDb || []), ...(predictedDb || [])];
@@ -101,9 +106,34 @@ export function AcousticChart({
           {tgtPts && <polyline fill="none" stroke="#9fb0c7" strokeWidth="1.6" strokeDasharray="5 4" points={tgtPts} />}
           {predPts && <polyline fill="none" stroke="#34d399" strokeWidth="2.3" points={predPts} />}
           <text x={PAD} y={18} fill="#edf2f7" fontSize="11">
-            {predPts
+            {mode === "delta"
+              ? `Before (Blue) vs Target (Dashed) vs After (Green) | ${minDb}..${maxDb} dB`
+              : predPts
               ? `Raw Unsmoothed (Blue) vs Target (Dashed) vs After-EQ (Green) | ${minDb}..${maxDb} dB`
               : `Raw Unsmoothed FR (${minDb}..${maxDb} dB SPL)`}
+          </text>
+        </svg>
+      </div>
+    );
+  }
+
+  if (mode === "delta" && hasPhaseDelta) {
+    const frequencies_hz = freqsOverrideHz!;
+    const yOf = (deg: number) => H / 2 - (Math.max(-180, Math.min(180, deg)) / 180) * (H / 2 - PAD);
+    const bPts = frequencies_hz.map((f, i) => `${xOf(f).toFixed(1)},${yOf(phaseDeltaBefore![i]).toFixed(1)}`).join(" ");
+    const aPts = phaseDeltaAfter
+      ? frequencies_hz.map((f, i) => `${xOf(f).toFixed(1)},${yOf(phaseDeltaAfter[i]).toFixed(1)}`).join(" ")
+      : null;
+
+    return (
+      <div className="chart-box">
+        <svg viewBox={`0 0 ${W} ${H}`} style={{ width: "100%", height: "auto" }}>
+          <line x1={PAD} y1={H / 2} x2={W - PAD} y2={H / 2} stroke="#2c384e" />
+          {freqGrid}
+          <polyline fill="none" stroke="#f87171" strokeWidth="1.8" strokeDasharray="4 3" points={bPts} />
+          {aPts && <polyline fill="none" stroke="#34d399" strokeWidth="2.2" points={aPts} />}
+          <text x={PAD} y={18} fill="#edf2f7" fontSize="11">
+            Residual Phase (L - R): Before APF (Red Dashed) vs After APF (Green)
           </text>
         </svg>
       </div>

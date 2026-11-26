@@ -198,6 +198,58 @@ export interface SolveEqResponse {
   session: TuningSession;
 }
 
+export interface IterationSummaryResponse {
+  session_id: string;
+  steps: Array<{
+    step_id: number;
+    title: string;
+    completed: boolean;
+    dirty: boolean;
+    trace_count: number;
+  }>;
+  traces: TraceRecord[];
+  change_log: Array<{ timestamp: string; change_key: string; summary: string }>;
+  dirty_steps: number[];
+}
+
+export interface CompareTracesResponse {
+  before_label: string;
+  after_label: string;
+  frequencies_hz: number[];
+  before_fr_db: number[];
+  after_fr_db: number[];
+  target_db: number[];
+  before_phase_deg: number[];
+  after_phase_deg: number[];
+  before_target_rms_db: number | null;
+  after_target_rms_db: number | null;
+  target_rms_improvement_db: number | null;
+  before_mean_phase_abs_deg: number | null;
+  after_mean_phase_abs_deg: number | null;
+  before_peak_ms: number | null;
+  after_peak_ms: number | null;
+  peak_shift_ms: number | null;
+}
+
+export interface SolveApfResponse {
+  recommendations: Array<{
+    pair_key: string;
+    target_channel_id: string;
+    order: number;
+    freq_hz: number;
+    q: number | null;
+    rms_phase_error_before_deg: number;
+    rms_phase_error_after_deg: number;
+    linear_delay_stripped_ms: number;
+    frequencies_hz: number[];
+    phase_diff_before_deg: number[];
+    phase_diff_after_deg: number[];
+    guidance: string;
+  }>;
+  dsp_card: DspInstructionCard;
+  session: TuningSession;
+}
+
 export interface SolvePhaseResponse {
   intra_pair: Array<{
     pair_key: string;
@@ -219,6 +271,58 @@ export interface SolvePhaseResponse {
     invert_lower_polarity: boolean;
     recommended_delay_tweak_ms: number;
     target_channel_ids: string[];
+    guidance: string;
+  }>;
+  dsp_card: DspInstructionCard;
+  session: TuningSession;
+}
+
+export interface IterationSummaryResponse {
+  session_id: string;
+  steps: Array<{
+    step_id: number;
+    title: string;
+    completed: boolean;
+    dirty: boolean;
+    trace_count: number;
+  }>;
+  traces: TraceRecord[];
+  change_log: Array<{ timestamp: string; change_key: string; summary: string }>;
+  dirty_steps: number[];
+}
+
+export interface CompareTracesResponse {
+  before_label: string;
+  after_label: string;
+  frequencies_hz: number[];
+  before_fr_db: number[];
+  after_fr_db: number[];
+  target_db: number[];
+  before_phase_deg: number[];
+  after_phase_deg: number[];
+  before_target_rms_db: number | null;
+  after_target_rms_db: number | null;
+  target_rms_improvement_db: number | null;
+  before_mean_phase_abs_deg: number | null;
+  after_mean_phase_abs_deg: number | null;
+  before_peak_ms: number | null;
+  after_peak_ms: number | null;
+  peak_shift_ms: number | null;
+}
+
+export interface SolveApfResponse {
+  recommendations: Array<{
+    pair_key: string;
+    target_channel_id: string;
+    order: number;
+    freq_hz: number;
+    q: number | null;
+    rms_phase_error_before_deg: number;
+    rms_phase_error_after_deg: number;
+    linear_delay_stripped_ms: number;
+    frequencies_hz: number[];
+    phase_diff_before_deg: number[];
+    phase_diff_after_deg: number[];
     guidance: string;
   }>;
   dsp_card: DspInstructionCard;
@@ -449,4 +553,17 @@ export const api = {
     }),
   solvePhase: (sessionId: string) =>
     apiFetch<SolvePhaseResponse>(`/api/sessions/${sessionId}/solve/phase`, { method: "POST" }),
+
+  getIterationSummary: (sessionId: string) =>
+    apiFetch<IterationSummaryResponse>(`/api/sessions/${sessionId}/iteration-summary`),
+  compareTraces: (sessionId: string, before_trace_id: string, after_trace_id: string) =>
+    apiFetch<CompareTracesResponse>(`/api/sessions/${sessionId}/compare-traces`, {
+      method: "POST",
+      body: JSON.stringify({ before_trace_id, after_trace_id }),
+    }),
+  solveApf: (sessionId: string, pair_key?: string) =>
+    apiFetch<SolveApfResponse>(`/api/sessions/${sessionId}/solve/apf`, {
+      method: "POST",
+      body: JSON.stringify({ pair_key: pair_key || null }),
+    }),
 };

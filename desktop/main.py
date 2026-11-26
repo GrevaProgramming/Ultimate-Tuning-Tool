@@ -1,11 +1,13 @@
 """PyWebView Windows desktop launcher for REW Car Tuner.
 
 Starts FastAPI (serving both /api/* and built frontend/dist) on an ephemeral local
-port and opens a single native Edge WebView2 window.
+port and opens a single native Edge WebView2 window (or runs --smoke-test headlessly).
 """
 
 from __future__ import annotations
 
+import argparse
+import json
 import socket
 import sys
 import threading
@@ -29,7 +31,15 @@ def _find_free_port() -> int:
         return int(sock.getsockname()[1])
 
 
-def main() -> int:
+def main(argv: list[str] | None = None) -> int:
+    parser = argparse.ArgumentParser(description="REW Car Tuner Desktop")
+    parser.add_argument(
+        "--smoke-test",
+        action="store_true",
+        help="Start backend, verify /api/health and built frontend/, then exit 0.",
+    )
+    args = parser.parse_args(argv)
+
     port = _find_free_port()
     app = create_app()
     server_config = uvicorn.Config(app, host="127.0.0.1", port=port, log_level="warning")
@@ -39,16 +49,42 @@ def main() -> int:
     thread.start()
 
     base_url = f"http://127.0.0.1:{port}"
-    for _ in range(50):
+    healthy = False
+    for _ in range(80):
         try:
             resp = httpx.get(f"{base_url}/api/health", timeout=0.5)
             if resp.status_code == 200:
+                healthy = True
                 break
         except Exception:
             pass
         time.sleep(0.1)
 
     try:
+        if not healthy:
+            print("ERROR: Backend failed to respond on /api/health", file=sys.stderr)
+            return 1
+
+        if args.smoke_test:
+            health_data = httpx.get(f"{base_url}/api/health", timeout=2.0).json()
+            root_resp = httpx.get(f"{base_url}/", timeout=2.0)
+            if root_resp.status_code != 200 or "REW Car Tuner" not in root_resp.text:
+                print(
+                    f"ERROR: Frontend SPA not served cleanly (status={root_resp.status_code})",
+                    file=sys.stderr,
+                )
+                return 2
+            print(
+                json.dumps(
+                    {
+                        "smoke_test": "passed",
+                        "health": health_data,
+                        "spa_bytes": len(root_resp.content),
+                    }
+                )
+            )
+            return 0
+
         webview.create_window(
             title="REW Car Tuner",
             url=base_url,

@@ -47,6 +47,7 @@ from backend.session.models import (
     TuningSession,
     build_topology_channels,
 )
+from backend.session.dependencies import record_change_and_flag_downstream
 from backend.session.store import SessionStore
 
 router = APIRouter(prefix="/api", tags=["phase2"])
@@ -611,6 +612,7 @@ async def solve_lower_crossovers(
     if 3 not in session.completed_steps:
         session.completed_steps.append(3)
     session.current_step = max(session.current_step, 4)
+    record_change_and_flag_downstream(session, "lower_crossovers")
     store.save_session(session)
 
     adapter = ManualDspAdapter()
@@ -701,6 +703,7 @@ async def record_level_check(
     if perc == "centered" and 4 not in session.completed_steps:
         session.completed_steps.append(4)
         session.current_step = max(session.current_step, 5)
+    record_change_and_flag_downstream(session, "levels", detail=f"{payload.target_key}: {perc}")
     return store.save_session(session)
 
 
@@ -753,6 +756,7 @@ async def solve_impulse_ta(
 
     if payload.pass_number >= 2 and 5 not in session.completed_steps:
         session.completed_steps.append(5)
+    record_change_and_flag_downstream(session, "impulse_ta", detail=f"Pass {payload.pass_number}")
     store.save_session(session)
 
     card = ManualDspAdapter().format_delays(

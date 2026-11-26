@@ -77,3 +77,10 @@ class DspOutputAdapter(ABC):
         rows: list[DspInstructionRow],
     ) -> DspInstructionCard:
         """Render Step 8 polarity inversion and fine delay phase instructions."""
+
+    @abstractmethod
+    def format_apf_recommendations(
+        self,
+        rows: list[DspInstructionRow],
+    ) -> DspInstructionCard:
+        """Render Step 9 optional advanced All-Pass Filter (APF) instructions."""

@@ -223,6 +223,8 @@ class TuningSession(BaseModel):
     selected_target_curve_id: str = "audiofrog_wehmeyer"
     max_boost_db: float = 3.0
     peq_bands_by_channel: dict[str, list[dict[str, Any]]] = Field(default_factory=dict)
+    change_log: list[dict[str, str]] = Field(default_factory=list)
+    apf_recommendations: list[dict[str, Any]] = Field(default_factory=list)
     notes: str = ""
     created_at: str = Field(default_factory=lambda: datetime.now(timezone.utc).isoformat())
     updated_at: str = Field(default_factory=lambda: datetime.now(timezone.utc).isoformat())

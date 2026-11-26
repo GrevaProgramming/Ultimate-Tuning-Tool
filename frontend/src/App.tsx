@@ -10,6 +10,7 @@ import { Step5ImpulseTa } from "./steps/Step5ImpulseTa";
 import { Step6TargetAndMmm } from "./steps/Step6TargetAndMmm";
 import { Step7UnsmoothedEq } from "./steps/Step7UnsmoothedEq";
 import { Step8PhaseAlignment } from "./steps/Step8PhaseAlignment";
+import { Step9IterationHub } from "./steps/Step9IterationHub";
 
 const STEPS = [
   { id: 0, title: "0. Gain Staging", phase: "P2" },
@@ -21,7 +22,7 @@ const STEPS = [
   { id: 6, title: "6. Target Curve & Upper Xover", phase: "P3" },
   { id: 7, title: "7. Unsmoothed EQ Engine", phase: "P3" },
   { id: 8, title: "8. Phase Alignment", phase: "P3" },
-  { id: 9, title: "9. Iteration Hub & APF", phase: "Phase 4" },
+  { id: 9, title: "9. Iteration Hub & APF", phase: "P4" },
 ];
 
 export function App() {
@@ -113,7 +114,7 @@ export function App() {
 
         <nav className="step-nav" aria-label="Tuning Workflow Steps">
           {STEPS.map((st) => {
-            const locked = st.id > 8;
+            const locked = st.id > 9;
             const done = activeSession?.completed_steps.includes(st.id);
             const dirty = activeSession?.dirty_steps.includes(st.id);
             return (
@@ -200,6 +201,13 @@ export function App() {
             session={activeSession}
             useMock={useMock}
             onSessionUpdate={handleSessionUpdate}
+          />
+        )}
+        {activeSession && activeStep === 9 && (
+          <Step9IterationHub
+            session={activeSession}
+            onSessionUpdate={handleSessionUpdate}
+            onJumpToStep={(s) => setActiveStep(s)}
           />
         )}
       </main>

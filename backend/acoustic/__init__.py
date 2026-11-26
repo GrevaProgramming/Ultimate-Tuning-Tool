@@ -17,9 +17,11 @@ from backend.acoustic.eq_engine import (
     run_unsmoothed_eq_engine,
 )
 from backend.acoustic.phase import (
+    ApfRecommendation,
     InterPairPhaseResult,
     IntraPairPhaseResult,
     PhaseAlignmentReport,
+    optimize_lr_apf,
     solve_inter_pair_phase,
     solve_intra_pair_phase,
 )
@@ -37,6 +39,7 @@ from backend.acoustic.time_align import (
 )
 
 __all__ = [
+    "ApfRecommendation",
     "DistortionFloorResult",
     "EqEngineResult",
     "InterPairPhaseResult",
@@ -58,6 +61,7 @@ __all__ = [
     "evaluate_target_curve",
     "get_target_curve",
     "list_target_curves",
+    "optimize_lr_apf",
     "run_unsmoothed_eq_engine",
     "solve_inter_pair_phase",
     "solve_intra_pair_phase",

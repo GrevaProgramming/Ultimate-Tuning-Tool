@@ -35,6 +35,7 @@ from backend.routes_phase2 import (
     _require_session,
     _synthesize_driver_mock_bundle,
 )
+from backend.session.dependencies import record_change_and_flag_downstream
 from backend.session.models import (
     ChannelConfig,
     DriverType,
@@ -361,8 +362,7 @@ async def solve_unsmoothed_eq(
     session.peq_bands_by_channel[channel.id] = band_dicts
     if 7 not in session.completed_steps:
         session.completed_steps.append(7)
-    if 8 in session.completed_steps and 8 not in session.dirty_steps:
-        session.dirty_steps.append(8)
+    record_change_and_flag_downstream(session, "eq", detail=channel.id)
     session.current_step = max(session.current_step, 7)
     store.save_session(session)
 
@@ -470,6 +470,7 @@ async def solve_upper_crossovers(request: Request, session_id: str) -> SolveUppe
 
     if 6 not in session.completed_steps:
         session.completed_steps.append(6)
+    record_change_and_flag_downstream(session, "upper_crossovers")
     session.current_step = max(session.current_step, 7)
     store.save_session(session)
 
@@ -679,6 +680,7 @@ async def solve_phase_alignment(request: Request, session_id: str) -> SolvePhase
     if 8 not in session.completed_steps:
         session.completed_steps.append(8)
     session.dirty_steps = [s for s in session.dirty_steps if s != 8]
+    record_change_and_flag_downstream(session, "phase")
     store.save_session(session)
 
     card = ManualDspAdapter().format_phase_alignment(dsp_rows)
