@@ -71,6 +71,8 @@ export interface TuningSession {
   input_device: string | null;
   output_device: string | null;
   calibration_file: CalibrationFileInfo | null;
+  ambient_baseline_trace_id?: string | null;
+  ambient_noise_floor_db?: number | null;
   current_step: number;
   completed_steps: number[];
   dirty_steps: number[];
@@ -81,6 +83,28 @@ export interface TuningSession {
   selected_target_curve_id: string;
   max_boost_db: number;
   notes: string;
+}
+
+export interface SnrCheckResult {
+  baseline_available: boolean;
+  passed: boolean;
+  signal_median_db: number;
+  ambient_median_db: number | null;
+  snr_margin_db: number | null;
+  min_required_margin_db: number;
+  eval_band_hz: [number, number];
+  warning: string | null;
+}
+
+export interface CrossoverPlotData {
+  frequencies_hz: number[];
+  raw_db: number[];
+  electrical_filter_db: number[];
+  combined_acoustic_db: number[];
+  target_lr24_db: number[];
+  corner_hz: number;
+  slope_db: number;
+  kind: "hpf" | "lpf";
 }
 
 export interface RewDetectionStatus {
@@ -196,6 +220,11 @@ export interface SolveEqResponse {
   bands: PeqBand[];
   dsp_card: DspInstructionCard;
   session: TuningSession;
+  traces_averaged: number;
+  limiting_channel_id?: string | null;
+  limiting_channel_label?: string | null;
+  target_shift_db: number;
+  low_end_capped: boolean;
 }
 
 export interface IterationSummaryResponse {
@@ -272,6 +301,10 @@ export interface SolvePhaseResponse {
     recommended_delay_tweak_ms: number;
     target_channel_ids: string[];
     guidance: string;
+    sum_freqs_hz: number[];
+    sum_before_db: number[];
+    sum_after_db: number[];
+    sum_gain_at_xo_db: number;
   }>;
   dsp_card: DspInstructionCard;
   session: TuningSession;
@@ -397,20 +430,42 @@ export const api = {
       body: JSON.stringify(payload),
     }),
 
+  measureAmbient: (sessionId: string, payload: { duration_s?: number; averages?: number; use_mock: boolean }) =>
+    apiFetch<{
+      trace: TraceRecord;
+      measurement_title: string;
+      trigger_method: string;
+      fr_points: number;
+      snr_check?: SnrCheckResult | null;
+    }>(`/api/sessions/${sessionId}/measure/ambient`, {
+      method: "POST",
+      body: JSON.stringify(payload),
+    }),
+
   measureRaw: (
     sessionId: string,
     payload: {
       channel_id: string;
-      start_freq_hz: number;
-      end_freq_hz: number;
+      highpass_hz?: number;
+      start_freq_hz?: number;
+      end_freq_hz?: number;
+      averages?: number;
+      duration_s?: number;
       level_dbfs: number;
+      play_pink_noise?: boolean;
       use_mock: boolean;
     }
   ) =>
-    apiFetch<{ trace: TraceRecord; measurement_title: string; trigger_method: string; fr_points: number }>(
-      `/api/sessions/${sessionId}/measure/raw`,
-      { method: "POST", body: JSON.stringify({ ...payload, crossovers_active: false }) }
-    ),
+    apiFetch<{
+      trace: TraceRecord;
+      measurement_title: string;
+      trigger_method: string;
+      fr_points: number;
+      snr_check?: SnrCheckResult | null;
+    }>(`/api/sessions/${sessionId}/measure/raw`, {
+      method: "POST",
+      body: JSON.stringify({ ...payload, crossovers_active: false }),
+    }),
 
   measureNearfield: (
     sessionId: string,
@@ -422,12 +477,17 @@ export const api = {
       use_mock: boolean;
     }
   ) =>
-    apiFetch<{ trace: TraceRecord; measurement_title: string; trigger_method: string }>(
-      `/api/sessions/${sessionId}/measure/nearfield`,
-      { method: "POST", body: JSON.stringify({ ...payload, crossovers_active: false }) }
-    ),
+    apiFetch<{
+      trace: TraceRecord;
+      measurement_title: string;
+      trigger_method: string;
+      snr_check?: SnrCheckResult | null;
+    }>(`/api/sessions/${sessionId}/measure/nearfield`, {
+      method: "POST",
+      body: JSON.stringify({ ...payload, crossovers_active: false }),
+    }),
 
-  solveLowerCrossovers: (sessionId: string) =>
+  solveLowerCrossovers: (sessionId: string, mic_clipped_by_pair: Record<string, boolean> = {}) =>
     apiFetch<{
       analyses: Array<{
         pair_key: string;
@@ -439,12 +499,14 @@ export const api = {
         electrical_slope_db: number;
         electrical_type: string;
         rationale: string;
+        mic_clipped_backoff: boolean;
+        plot?: CrossoverPlotData | null;
       }>;
       dsp_card: DspInstructionCard;
       session: TuningSession;
     }>(`/api/sessions/${sessionId}/solve/lower-crossovers`, {
       method: "POST",
-      body: JSON.stringify({}),
+      body: JSON.stringify({ mic_clipped_by_pair }),
     }),
 
   solveRulerTa: (sessionId: string, distances_cm: Record<string, number>) =>
@@ -477,7 +539,7 @@ export const api = {
       use_mock: boolean;
     }
   ) =>
-    apiFetch<{ trace: TraceRecord; peak_time_ms: number | null }>(
+    apiFetch<{ trace: TraceRecord; peak_time_ms: number | null; snr_check?: SnrCheckResult | null }>(
       `/api/sessions/${sessionId}/measure/listening-position`,
       {
         method: "POST",
@@ -489,7 +551,7 @@ export const api = {
       }
     ),
 
-  solveImpulseTa: (sessionId: string, pass_number: number) =>
+  solveImpulseTa: (sessionId: string, pass_number: number, include_midbass = true) =>
     apiFetch<{
       pass_number: number;
       delays_ms: Record<string, number>;
@@ -497,7 +559,7 @@ export const api = {
       session: TuningSession;
     }>(`/api/sessions/${sessionId}/solve/impulse-ta`, {
       method: "POST",
-      body: JSON.stringify({ pass_number }),
+      body: JSON.stringify({ pass_number, include_midbass }),
     }),
 
   submitEarCheck: (sessionId: string, pair_key: string, perception: string) =>
@@ -520,23 +582,41 @@ export const api = {
     sessionId: string,
     payload: { channel_id: string; duration_s: number; averages: number; use_mock: boolean }
   ) =>
-    apiFetch<{ trace: TraceRecord; measurement_title: string; trigger_method: string }>(
-      `/api/sessions/${sessionId}/measure/mmm`,
-      { method: "POST", body: JSON.stringify(payload) }
-    ),
+    apiFetch<{
+      trace: TraceRecord;
+      measurement_title: string;
+      trigger_method: string;
+      snr_check?: SnrCheckResult | null;
+    }>(`/api/sessions/${sessionId}/measure/mmm`, { method: "POST", body: JSON.stringify(payload) }),
   solveEq: (
     sessionId: string,
-    payload: { channel_id: string; target_curve_id?: string; max_boost_db?: number }
+    payload: {
+      channel_id: string;
+      target_curve_id?: string;
+      max_boost_db?: number;
+      higher_accuracy?: boolean;
+      use_weakest_speaker_leveling?: boolean;
+    }
   ) =>
     apiFetch<SolveEqResponse>(`/api/sessions/${sessionId}/solve/eq`, {
       method: "POST",
       body: JSON.stringify(payload),
     }),
   solveUpperCrossovers: (sessionId: string) =>
-    apiFetch<{ dsp_card: DspInstructionCard; session: TuningSession }>(
-      `/api/sessions/${sessionId}/solve/upper-crossovers`,
-      { method: "POST" }
-    ),
+    apiFetch<{
+      analyses: Array<{
+        channel_id: string;
+        next_up_channel_id: string | null;
+        natural_hf_rolloff_db_per_oct: number;
+        electrical_lpf_hz: number | null;
+        electrical_slope_db: number | null;
+        electrical_type: string | null;
+        notes: string;
+        plot?: CrossoverPlotData | null;
+      }>;
+      dsp_card: DspInstructionCard;
+      session: TuningSession;
+    }>(`/api/sessions/${sessionId}/solve/upper-crossovers`, { method: "POST" }),
   measurePhase: (
     sessionId: string,
     payload: {
@@ -547,7 +627,7 @@ export const api = {
       use_mock: boolean;
     }
   ) =>
-    apiFetch<{ trace: TraceRecord }>(`/api/sessions/${sessionId}/measure/phase`, {
+    apiFetch<{ trace: TraceRecord; snr_check?: SnrCheckResult | null }>(`/api/sessions/${sessionId}/measure/phase`, {
       method: "POST",
       body: JSON.stringify({ ...payload, crossovers_active: true }),
     }),

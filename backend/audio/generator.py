@@ -8,6 +8,8 @@ from typing import Optional
 
 import numpy as np
 
+from backend.session.models import DriverType
+
 
 class SignalType(str, Enum):
     UNCORRELATED_PINK = "uncorrelated_pink"
@@ -19,13 +21,37 @@ class SignalType(str, Enum):
 
 MAX_SAFE_LEVEL_DBFS = -6.0
 
+# Band-limited pink noise high-pass floors for driver protection during Step 2 MMM
+DRIVER_PINK_NOISE_HPF_HZ: dict[DriverType, float] = {
+    DriverType.TWEETER: 600.0,
+    DriverType.MIDRANGE: 100.0,
+    DriverType.MIDBASS: 40.0,
+    DriverType.SUBWOOFER: 18.0,
+    DriverType.FULL_RANGE: 40.0,
+}
+
+DRIVER_PINK_NOISE_MIN_HPF_HZ: dict[DriverType, float] = {
+    DriverType.TWEETER: 600.0,
+    DriverType.MIDRANGE: 100.0,
+    DriverType.MIDBASS: 40.0,
+    DriverType.SUBWOOFER: 15.0,
+    DriverType.FULL_RANGE: 40.0,
+}
+
+
+def get_driver_pink_noise_hpf(driver_type: DriverType | str) -> float:
+    """Return the default safe high-pass frequency (Hz) for band-limited pink noise."""
+    dt = driver_type if isinstance(driver_type, DriverType) else DriverType(driver_type)
+    return DRIVER_PINK_NOISE_HPF_HZ[dt]
+
 
 def _make_pink_channel(
     frames: int,
     sample_rate: int,
     rng: np.random.Generator,
+    highpass_hz: Optional[float] = None,
 ) -> np.ndarray:
-    """Synthesize a unit-RMS band-limited (20 Hz - 20 kHz) 1/f pink noise vector."""
+    """Synthesize a unit-RMS band-limited (optionally LR4 high-passed) 1/f pink noise vector."""
     if frames <= 0:
         return np.zeros(0, dtype=np.float32)
     white = rng.standard_normal(frames)
@@ -33,8 +59,13 @@ def _make_pink_channel(
     freqs = np.fft.rfftfreq(frames, d=1.0 / float(sample_rate))
 
     shaping = np.zeros_like(freqs)
-    passband = (freqs >= 20.0) & (freqs <= 20000.0)
+    min_freq = 15.0 if (highpass_hz is not None and highpass_hz < 20.0) else 20.0
+    passband = (freqs >= min_freq) & (freqs <= 20000.0)
     shaping[passband] = 1.0 / np.sqrt(freqs[passband])
+    if highpass_hz is not None and highpass_hz > 0.0:
+        r = freqs[passband] / float(highpass_hz)
+        # 4th-order Linkwitz-Riley (24 dB/oct) high-pass attenuation for speaker safety
+        shaping[passband] *= (r**4) / (1.0 + (r**4))
     pink = np.fft.irfft(spectrum * shaping, n=frames)
 
     rms = float(np.sqrt(np.mean(pink * pink)))
@@ -49,6 +80,7 @@ def generate_signal_block(
     sample_rate: int = 48000,
     level_dbfs: float = -20.0,
     rng: Optional[np.random.Generator] = None,
+    highpass_hz: Optional[float] = None,
 ) -> np.ndarray:
     """Generate a stereo (frames, 2) float32 test signal block at a safe RMS level."""
     safe_db = min(float(level_dbfs), MAX_SAFE_LEVEL_DBFS)
@@ -58,14 +90,14 @@ def generate_signal_block(
     stereo = np.zeros((frames, 2), dtype=np.float32)
     if signal_type == SignalType.UNCORRELATED_PINK:
         # Two completely independent random draws ensure true uncorrelated L/R pink noise
-        stereo[:, 0] = _make_pink_channel(frames, sample_rate, gen) * gain
-        stereo[:, 1] = _make_pink_channel(frames, sample_rate, gen) * gain
+        stereo[:, 0] = _make_pink_channel(frames, sample_rate, gen, highpass_hz=highpass_hz) * gain
+        stereo[:, 1] = _make_pink_channel(frames, sample_rate, gen, highpass_hz=highpass_hz) * gain
     elif signal_type == SignalType.PINK_LEFT:
-        stereo[:, 0] = _make_pink_channel(frames, sample_rate, gen) * gain
+        stereo[:, 0] = _make_pink_channel(frames, sample_rate, gen, highpass_hz=highpass_hz) * gain
     elif signal_type == SignalType.PINK_RIGHT:
-        stereo[:, 1] = _make_pink_channel(frames, sample_rate, gen) * gain
+        stereo[:, 1] = _make_pink_channel(frames, sample_rate, gen, highpass_hz=highpass_hz) * gain
     elif signal_type == SignalType.PINK_MONO:
-        mono = _make_pink_channel(frames, sample_rate, gen) * gain
+        mono = _make_pink_channel(frames, sample_rate, gen, highpass_hz=highpass_hz) * gain
         stereo[:, 0] = mono
         stereo[:, 1] = mono
     elif signal_type == SignalType.IMPULSE_CLICK:
@@ -94,6 +126,7 @@ class TestSignalPlayer:
         self._cursor = 0
         self.active_signal: Optional[SignalType] = None
         self.active_level_dbfs: float = -20.0
+        self.active_highpass_hz: Optional[float] = None
 
     @property
     def is_playing(self) -> bool:
@@ -105,6 +138,7 @@ class TestSignalPlayer:
         level_dbfs: float = -20.0,
         output_device: Optional[int | str] = None,
         sample_rate: int = 48000,
+        highpass_hz: Optional[float] = None,
     ) -> dict[str, object]:
         self.stop()
         # Pre-generate 4 seconds of seamless stereo signal
@@ -113,12 +147,14 @@ class TestSignalPlayer:
             frames=sample_rate * 4,
             sample_rate=sample_rate,
             level_dbfs=level_dbfs,
+            highpass_hz=highpass_hz,
         )
         with self._lock:
             self._buffer = buf
             self._cursor = 0
             self.active_signal = signal_type
             self.active_level_dbfs = min(float(level_dbfs), MAX_SAFE_LEVEL_DBFS)
+            self.active_highpass_hz = highpass_hz
 
             try:
                 import sounddevice as sd  # type: ignore[import-untyped]
@@ -157,6 +193,7 @@ class TestSignalPlayer:
             "playing": True,
             "signal_type": signal_type.value,
             "level_dbfs": self.active_level_dbfs,
+            "highpass_hz": self.active_highpass_hz,
         }
 
     def stop(self) -> dict[str, object]:

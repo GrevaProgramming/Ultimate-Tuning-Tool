@@ -391,6 +391,7 @@ class MmmCoordinator:
         signal_type: SignalType = SignalType.PINK_MONO,
         output_device: Optional[int | str] = None,
         play_pink_noise: bool = True,
+        highpass_hz: Optional[float] = None,
     ) -> tuple[SweepResult, MeasurementBundle]:
         """Configure RTA, play pink noise, capture MMM averages, and pull raw RTA spectrum."""
         start_time = time.monotonic()
@@ -407,6 +408,7 @@ class MmmCoordinator:
                     signal_type=signal_type,
                     level_dbfs=level_dbfs,
                     output_device=output_device,
+                    highpass_hz=highpass_hz,
                 )
             except RuntimeError:
                 # Allow RTA capture even if local audio output device is unavailable

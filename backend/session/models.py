@@ -34,6 +34,7 @@ class DspMode(str, Enum):
 
 
 class TraceStage(str, Enum):
+    AMBIENT_BASELINE = "ambient_baseline"
     RAW = "raw"
     NEARFIELD_DISTORTION = "nearfield_distortion"
     LP_TA_PASS1 = "lp_ta_pass1"
@@ -43,6 +44,7 @@ class TraceStage(str, Enum):
 
 
 STAGE_LABELS: dict[TraceStage, str] = {
+    TraceStage.AMBIENT_BASELINE: "Ambient",
     TraceStage.RAW: "Raw",
     TraceStage.NEARFIELD_DISTORTION: "NF_Distortion",
     TraceStage.LP_TA_PASS1: "LP_TA",
@@ -218,10 +220,12 @@ class TuningSession(BaseModel):
     dirty_steps: list[int] = Field(default_factory=list)
     gain_staging: GainStagingState = Field(default_factory=GainStagingState)
     channels: list[ChannelConfig] = Field(default_factory=lambda: build_topology_channels("2way_front_sub"))
+    ambient_baseline_trace_id: Optional[str] = None
+    ambient_noise_floor_db: Optional[float] = None
     level_checks: list[LevelCheckResult] = Field(default_factory=list)
     ear_checks: list[EarCheckResult] = Field(default_factory=list)
     selected_target_curve_id: str = "audiofrog_wehmeyer"
-    max_boost_db: float = 3.0
+    max_boost_db: float = 4.5
     peq_bands_by_channel: dict[str, list[dict[str, Any]]] = Field(default_factory=dict)
     change_log: list[dict[str, str]] = Field(default_factory=list)
     apf_recommendations: list[dict[str, Any]] = Field(default_factory=list)

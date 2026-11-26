@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+from dataclasses import asdict
 from typing import Any, Optional
 import uuid
 
@@ -10,19 +11,28 @@ import httpx
 import numpy as np
 from pydantic import BaseModel, Field
 
-from backend.acoustic.crossovers import solve_lower_crossover
+from backend.acoustic.crossovers import build_crossover_plot, solve_lower_crossover
 from backend.acoustic.distortion import analyze_nearfield_distortion
-from backend.acoustic.safety import SafetyViolationError, validate_sweep_range
+from backend.acoustic.safety import (
+    SafetyViolationError,
+    validate_pink_noise_hpf,
+    validate_sweep_range,
+)
+from backend.acoustic.snr import SnrCheckResult, evaluate_snr
 from backend.acoustic.time_align import (
     compute_impulse_ta_pass,
     compute_ruler_delays,
     evaluate_ear_check,
 )
 from backend.audio.devices import list_audio_devices, parse_calibration_file
-from backend.audio.generator import SignalType, TestSignalPlayer
+from backend.audio.generator import SignalType, TestSignalPlayer, get_driver_pink_noise_hpf
 from backend.dsp_targets.base import DspInstructionCard
 from backend.dsp_targets.manual_dsp import ManualDspAdapter
-from backend.rew_bridge.automation import SweepCoordinator, SweepTriggerBackend
+from backend.rew_bridge.automation import (
+    MmmCoordinator,
+    SweepCoordinator,
+    SweepTriggerBackend,
+)
 from backend.rew_bridge.client import RewApiClient
 from backend.rew_bridge.mock_rew import create_mock_rew_app
 from backend.rew_bridge.models import (
@@ -92,16 +102,49 @@ class ChannelMeasureRequest(BaseModel):
     use_acoustic_timing_ref: bool = False
 
 
+class AmbientMeasureRequest(BaseModel):
+    duration_s: float = 4.0
+    averages: int = 16
+    use_mock: bool = False
+
+
+class RawMmmMeasureRequest(BaseModel):
+    channel_id: str
+    highpass_hz: Optional[float] = None
+    start_freq_hz: Optional[float] = None
+    end_freq_hz: Optional[float] = None
+    duration_s: float = 6.0
+    averages: int = 30
+    level_dbfs: float = -20.0
+    play_pink_noise: bool = True
+    crossovers_active: bool = False
+    pass_number: Optional[int] = None
+    use_mock: bool = False
+
+
 class MeasureResponse(BaseModel):
     trace: TraceRecord
     measurement_title: str
     trigger_method: str
     fr_points: int
     peak_time_ms: Optional[float] = None
+    snr_check: Optional[SnrCheckResult] = None
 
 
 class SolveLowerCrossoversRequest(BaseModel):
     channel_ids: Optional[list[str]] = None
+    mic_clipped_by_pair: dict[str, bool] = Field(default_factory=dict)
+
+
+class CrossoverPlotDto(BaseModel):
+    frequencies_hz: list[float]
+    raw_db: list[float]
+    electrical_filter_db: list[float]
+    combined_acoustic_db: list[float]
+    target_lr24_db: list[float]
+    corner_hz: float
+    slope_db: int
+    kind: str
 
 
 class PairCrossoverAnalysis(BaseModel):
@@ -114,6 +157,8 @@ class PairCrossoverAnalysis(BaseModel):
     electrical_slope_db: int
     electrical_type: str
     rationale: str
+    mic_clipped_backoff: bool = False
+    plot: Optional[CrossoverPlotDto] = None
 
 
 class SolveLowerCrossoversResponse(BaseModel):
@@ -137,6 +182,7 @@ class SignalStartRequest(BaseModel):
     signal_type: SignalType
     level_dbfs: float = -20.0
     output_device: Optional[int | str] = None
+    highpass_hz: Optional[float] = None
 
 
 class LevelCheckRequest(BaseModel):
@@ -148,6 +194,7 @@ class LevelCheckRequest(BaseModel):
 class SolveImpulseTaRequest(BaseModel):
     pass_number: int = 1
     measured_peaks_ms: Optional[dict[str, float]] = None
+    include_midbass: bool = True
 
 
 class SolveImpulseTaResponse(BaseModel):
@@ -202,6 +249,71 @@ class _MockTrigger(SweepTriggerBackend):
 
     def trigger_rew_measure(self) -> None:
         self.mock_app.state.add_synthetic_measurement(title=self.title)
+
+    def trigger_rew_rta(self, action: str = "toggle") -> None:
+        if action == "start":
+            self.mock_app.state.rta_state["running"] = True
+            self.mock_app.state.rta_state["has_data"] = True
+        elif action == "stop":
+            self.mock_app.state.rta_state["running"] = False
+
+
+def _snr_band_for_channel(channel: Optional[ChannelConfig]) -> tuple[float, float]:
+    if channel is None:
+        return (80.0, 12000.0)
+    if channel.driver_type == DriverType.SUBWOOFER:
+        return (25.0, 140.0)
+    if channel.driver_type == DriverType.MIDBASS:
+        return (60.0, 600.0)
+    if channel.driver_type == DriverType.MIDRANGE:
+        return (250.0, 4000.0)
+    if channel.driver_type == DriverType.TWEETER:
+        return (1500.0, 14000.0)
+    return (80.0, 12000.0)
+
+
+def _check_trace_snr(
+    store: SessionStore,
+    session: TuningSession,
+    bundle: MeasurementBundle,
+    channel: Optional[ChannelConfig] = None,
+) -> Optional[SnrCheckResult]:
+    """Check measurement FR against silent-cabin ambient baseline if available."""
+    if not session.ambient_baseline_trace_id or not bundle.frequency_response:
+        return None
+    try:
+        amb = store.load_trace_arrays(session.ambient_baseline_trace_id)
+    except Exception:
+        return None
+    if "fr_freqs" not in amb or "fr_mag" not in amb:
+        return None
+    return evaluate_snr(
+        signal_freqs_hz=bundle.frequency_response.frequencies_hz,
+        signal_spl_db=bundle.frequency_response.magnitude_db,
+        ambient_freqs_hz=amb["fr_freqs"].tolist(),
+        ambient_spl_db=amb["fr_mag"].tolist(),
+        band_hz=_snr_band_for_channel(channel),
+    )
+
+
+def _synthesize_ambient_mock_bundle(label: str) -> MeasurementBundle:
+    """Create a realistic silent cabin noise floor spectrum (low-end cabin rumble sloping down)."""
+    freqs = 20.0 * np.power(2.0, np.arange(480, dtype=np.float64) / 48.0)
+    rng = np.random.default_rng(101)
+    # Typical idle car cabin noise floor: ~40 dB @ 30 Hz dropping to ~24 dB @ 10 kHz
+    noise_db = 38.0 - 4.2 * np.log2(np.maximum(freqs / 40.0, 0.5)) + rng.normal(0.0, 0.8, size=len(freqs))
+    return MeasurementBundle(
+        summary=MeasurementSummary(id=str(uuid.uuid4()), title=label),
+        frequency_response=FrequencyResponseData(
+            frequencies_hz=np.round(freqs, 2).tolist(),
+            magnitude_db=np.round(noise_db, 2).tolist(),
+            phase_deg=[0.0] * len(freqs),
+            start_freq_hz=20.0,
+            ppo=48,
+            smoothing="None",
+            unit="SPL",
+        ),
+    )
 
 
 def _synthesize_driver_mock_bundle(
@@ -366,12 +478,14 @@ async def _capture_channel_measurement(
         trigger_method=trigger_method,
         pass_number=pass_num,
     )
+    snr_check = _check_trace_snr(store, session, bundle, channel)
     return MeasureResponse(
         trace=trace,
         measurement_title=bundle.summary.title or trace.label,
         trigger_method=trigger_method,
         fr_points=len(bundle.frequency_response.frequencies_hz) if bundle.frequency_response else 0,
         peak_time_ms=trace.peak_time_ms,
+        snr_check=snr_check,
     )
 
 
@@ -493,18 +607,169 @@ async def update_topology(
     return store.save_session(session)
 
 
-# ---- Step 2: Raw Driver Measurements ----
+# ---- Step 2: Ambient Baseline & Raw Band-Limited MMM Driver Captures ----
+
+@router.post("/sessions/{session_id}/measure/ambient", response_model=MeasureResponse)
+async def measure_ambient_baseline(
+    request: Request,
+    session_id: str,
+    payload: AmbientMeasureRequest,
+) -> MeasureResponse:
+    """Capture silent-cabin ambient noise floor via REW RTA for automatic SNR validation."""
+    store = _get_store(request)
+    session = _require_session(store, session_id)
+    pass_num = store.next_pass_number(session_id, "cabin_ambient", TraceStage.AMBIENT_BASELINE)
+    label = f"Cabin_Ambient_Baseline_Pass{pass_num}"
+
+    if payload.use_mock:
+        mock_app = create_mock_rew_app(pro_licensed=False)
+        transport = httpx.ASGITransport(app=mock_app)
+        async with RewApiClient(base_url="http://rew.mock", transport=transport) as client:
+            coord = MmmCoordinator(
+                client=client,
+                config=request.app.state.config,
+                signal_player=None,
+                uia_trigger=_MockTrigger(mock_app, title=label),
+            )
+            result, _ = await coord.capture_mmm(
+                label=label,
+                duration_s=0.05,
+                averages=payload.averages,
+                play_pink_noise=False,
+            )
+        bundle = _synthesize_ambient_mock_bundle(label)
+        trigger_method = result.trigger_method
+    else:
+        try:
+            async with RewApiClient(base_url=request.app.state.config.rew_base_url) as client:
+                coord = MmmCoordinator(
+                    client=client,
+                    config=request.app.state.config,
+                    signal_player=None,
+                )
+                result, bundle = await coord.capture_mmm(
+                    label=label,
+                    duration_s=payload.duration_s,
+                    averages=payload.averages,
+                    play_pink_noise=False,
+                )
+            trigger_method = result.trigger_method
+        except Exception as exc:
+            raise HTTPException(status_code=502, detail=f"REW Ambient RTA capture failed: {exc}") from exc
+
+    trace = store.save_trace(
+        session_id=session_id,
+        channel_id="cabin_ambient",
+        stage=TraceStage.AMBIENT_BASELINE,
+        bundle=bundle,
+        trigger_method=trigger_method,
+        pass_number=pass_num,
+    )
+    if bundle.frequency_response and bundle.frequency_response.magnitude_db:
+        session.ambient_noise_floor_db = round(float(np.median(bundle.frequency_response.magnitude_db)), 2)
+    session.ambient_baseline_trace_id = trace.trace_id
+    store.save_session(session)
+
+    return MeasureResponse(
+        trace=trace,
+        measurement_title=label,
+        trigger_method=trigger_method,
+        fr_points=len(bundle.frequency_response.frequencies_hz) if bundle.frequency_response else 0,
+        peak_time_ms=None,
+        snr_check=None,
+    )
+
 
 @router.post("/sessions/{session_id}/measure/raw", response_model=MeasureResponse)
 async def measure_raw_driver(
     request: Request,
     session_id: str,
-    payload: ChannelMeasureRequest,
+    payload: RawMmmMeasureRequest,
 ) -> MeasureResponse:
+    """Step 2: Capture driver response using band-limited pink noise + MMM RTA (~30 averages)."""
     store = _get_store(request)
     session = _require_session(store, session_id)
     channel = _require_channel(session, payload.channel_id)
-    return await _capture_channel_measurement(request, session, channel, TraceStage.RAW, payload)
+
+    requested_hpf = payload.highpass_hz if payload.highpass_hz is not None else payload.start_freq_hz
+    try:
+        effective_hpf = validate_pink_noise_hpf(
+            channel=channel,
+            highpass_hz=requested_hpf,
+            crossovers_active=payload.crossovers_active,
+        )
+    except SafetyViolationError as exc:
+        raise HTTPException(status_code=422, detail=str(exc)) from exc
+
+    pass_num = payload.pass_number or store.next_pass_number(session_id, channel.id, TraceStage.RAW)
+    label = store.format_trace_label(channel.id, TraceStage.RAW, pass_num)
+    player = _get_player(request)
+    sig_type = (
+        SignalType.PINK_LEFT
+        if channel.side == SpeakerSide.LEFT
+        else (SignalType.PINK_RIGHT if channel.side == SpeakerSide.RIGHT else SignalType.PINK_MONO)
+    )
+
+    if payload.use_mock:
+        mock_app = create_mock_rew_app(pro_licensed=False)
+        transport = httpx.ASGITransport(app=mock_app)
+        async with RewApiClient(base_url="http://rew.mock", transport=transport) as client:
+            coord = MmmCoordinator(
+                client=client,
+                config=request.app.state.config,
+                signal_player=None,
+                uia_trigger=_MockTrigger(mock_app, title=label),
+            )
+            result, _ = await coord.capture_mmm(
+                label=label,
+                duration_s=0.05,
+                averages=payload.averages,
+                play_pink_noise=False,
+                highpass_hz=effective_hpf,
+            )
+        bundle = _synthesize_driver_mock_bundle(channel, label, pass_number=pass_num)
+        bundle.impulse_response = None
+        bundle.distortion = None
+        trigger_method = result.trigger_method
+    else:
+        try:
+            async with RewApiClient(base_url=request.app.state.config.rew_base_url) as client:
+                coord = MmmCoordinator(
+                    client=client,
+                    config=request.app.state.config,
+                    signal_player=player if payload.play_pink_noise else None,
+                )
+                result, bundle = await coord.capture_mmm(
+                    label=label,
+                    duration_s=payload.duration_s,
+                    averages=payload.averages,
+                    level_dbfs=payload.level_dbfs,
+                    signal_type=sig_type,
+                    output_device=session.output_device,
+                    play_pink_noise=payload.play_pink_noise,
+                    highpass_hz=effective_hpf,
+                )
+            trigger_method = result.trigger_method
+        except Exception as exc:
+            raise HTTPException(status_code=502, detail=f"REW Raw MMM capture failed: {exc}") from exc
+
+    trace = store.save_trace(
+        session_id=session.session_id,
+        channel_id=channel.id,
+        stage=TraceStage.RAW,
+        bundle=bundle,
+        trigger_method=trigger_method,
+        pass_number=pass_num,
+    )
+    snr_check = _check_trace_snr(store, session, bundle, channel)
+    return MeasureResponse(
+        trace=trace,
+        measurement_title=label,
+        trigger_method=trigger_method,
+        fr_points=len(bundle.frequency_response.frequencies_hz) if bundle.frequency_response else 0,
+        peak_time_ms=None,
+        snr_check=snr_check,
+    )
 
 
 # ---- Step 3: Near-Field Distortion & Lower Crossover Solver ----
@@ -563,11 +828,13 @@ async def solve_lower_crossovers(
             dist_freqs = arrs.get("dist_freqs", np.array([])).tolist()
             dist_thd = arrs.get("dist_thd_pct", np.array([])).tolist()
 
+        mic_clipped = bool(payload.mic_clipped_by_pair.get(pair_key, False))
         floor_res = analyze_nearfield_distortion(
             frequencies_hz=dist_freqs,
             thd_percent=dist_thd,
             driver_type=rep.driver_type,
             min_safe_hz=rep.min_safe_hz,
+            mic_clipped_backoff=mic_clipped,
         )
 
         raw_freqs: list[float] = []
@@ -583,6 +850,15 @@ async def solve_lower_crossovers(
             raw_frequencies_hz=raw_freqs,
             raw_magnitude_db=raw_mag,
             target_hpf_hz=floor_res.recommended_hpf_hz,
+        )
+        plot_data = build_crossover_plot(
+            raw_frequencies_hz=raw_freqs,
+            raw_magnitude_db=raw_mag,
+            corner_hz=xover.electrical_hpf_hz,
+            electrical_slope_db=xover.electrical_slope_db,
+            electrical_type=xover.electrical_type,
+            kind="hpf",
+            target_corner_hz=floor_res.recommended_hpf_hz,
         )
 
         # Apply identical lower HPF to all drivers in the pair; keep LPF OFF until Step 6
@@ -606,6 +882,8 @@ async def solve_lower_crossovers(
                 electrical_slope_db=xover.electrical_slope_db,
                 electrical_type=xover.electrical_type,
                 rationale=floor_res.rationale,
+                mic_clipped_backoff=floor_res.mic_clipped_backoff,
+                plot=CrossoverPlotDto(**asdict(plot_data)) if plot_data is not None else None,
             )
         )
 
@@ -661,6 +939,7 @@ async def start_test_signal(request: Request, payload: SignalStartRequest) -> di
             signal_type=payload.signal_type,
             level_dbfs=payload.level_dbfs,
             output_device=payload.output_device,
+            highpass_hz=payload.highpass_hz,
         )
     except RuntimeError as exc:
         raise HTTPException(status_code=503, detail=str(exc)) from exc
@@ -731,18 +1010,31 @@ async def solve_impulse_ta(
     store = _get_store(request)
     session = _require_session(store, session_id)
 
-    peaks: dict[str, float] = dict(payload.measured_peaks_ms or {})
+    # Subwoofer is never time-aligned via Step 5 Impulse TA (stays on Step 4 ruler baseline
+    # until Step 8 Crossover Summation); Midbass can also stay on ruler baseline if skipped.
+    excluded_ids = {
+        c.id
+        for c in session.channels
+        if c.driver_type == DriverType.SUBWOOFER
+        or (not payload.include_midbass and c.driver_type == DriverType.MIDBASS)
+    }
+
+    peaks: dict[str, float] = {
+        cid: val for cid, val in (payload.measured_peaks_ms or {}).items() if cid not in excluded_ids
+    }
     if not peaks:
         stage = TraceStage.LP_TA_PASS2 if payload.pass_number >= 2 else TraceStage.LP_TA_PASS1
         traces = store.list_traces(session_id, stage=stage)
         for tr in traces:
-            if tr.peak_time_ms is not None:
+            if tr.channel_id not in excluded_ids and tr.peak_time_ms is not None:
                 peaks[tr.channel_id] = tr.peak_time_ms
 
     if not peaks:
         raise HTTPException(
             status_code=400,
-            detail=f"No Pass {payload.pass_number} listening-position impulse measurements found.",
+            detail="No Pass {} listening-position impulse measurements found for Tweeters/Midranges/Midbass.".format(
+                payload.pass_number
+            ),
         )
 
     updated_delays, notes = compute_impulse_ta_pass(
@@ -750,9 +1042,15 @@ async def solve_impulse_ta(
         measured_peaks_ms=peaks,
         pass_number=payload.pass_number,
     )
+    # Preserve ruler baseline delays for excluded bands (Subwoofer + skipped Midbass)
+    updated_delays = {cid: d for cid, d in updated_delays.items() if cid not in excluded_ids}
     for ch in session.channels:
         if ch.id in updated_delays:
             ch.dsp_state.delay_ms = updated_delays[ch.id]
+        elif ch.driver_type == DriverType.SUBWOOFER:
+            notes[ch.id] = "Subwoofer kept on Step 4 ruler baseline delay; fine-tuned via Step 8 crossover summation."
+        elif not payload.include_midbass and ch.driver_type == DriverType.MIDBASS:
+            notes[ch.id] = "Midbass kept on Step 4 ruler baseline delay (user skipped blurred cabin impulse)."
 
     if payload.pass_number >= 2 and 5 not in session.completed_steps:
         session.completed_steps.append(5)

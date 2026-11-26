@@ -57,7 +57,15 @@ def test_phase2_end_to_end_steps_0_to_5_and_persistence(monkeypatch, tmp_path: P
     assert topo_resp.status_code == 200
     assert len(topo_resp.json()["channels"]) == 5
 
-    # Step 2: Safety violation blocks tweeter < 800 Hz
+    # Step 2A: Ambient noise floor baseline + Band-limited Raw MMM with SNR check
+    amb_resp = client.post(
+        f"/api/sessions/{session_id}/measure/ambient",
+        json={"duration_s": 1.0, "averages": 16, "use_mock": True},
+    )
+    assert amb_resp.status_code == 200
+    assert amb_resp.json()["trace"]["stage"] == "ambient_baseline"
+
+    # Step 2B: Safety violation blocks tweeter pink noise < 600 Hz
     bad_sweep = client.post(
         f"/api/sessions/{session_id}/measure/raw",
         json={
@@ -69,18 +77,20 @@ def test_phase2_end_to_end_steps_0_to_5_and_persistence(monkeypatch, tmp_path: P
     )
     assert bad_sweep.status_code == 422
 
-    # Valid raw sweeps
+    # Valid raw MMM capture with SNR comparison
     raw_mb = client.post(
         f"/api/sessions/{session_id}/measure/raw",
         json={
             "channel_id": "FL_Midbass",
-            "start_freq_hz": 40.0,
-            "end_freq_hz": 20000.0,
+            "highpass_hz": 40.0,
+            "averages": 30,
             "use_mock": True,
         },
     )
     assert raw_mb.status_code == 200
     assert raw_mb.json()["trace"]["label"] == "FL_Midbass_Raw_Pass1"
+    assert raw_mb.json()["snr_check"]["baseline_available"] is True
+    assert raw_mb.json()["snr_check"]["passed"] is True
 
     # Step 3: Near-field distortion + Lower Crossover solver
     nf_mb = client.post(
@@ -96,11 +106,17 @@ def test_phase2_end_to_end_steps_0_to_5_and_persistence(monkeypatch, tmp_path: P
     assert nf_mb.status_code == 200
     assert nf_mb.json()["trace"]["label"] == "FL_Midbass_NF_Distortion_Pass1"
 
-    xover_resp = client.post(f"/api/sessions/{session_id}/solve/lower-crossovers", json={})
+    xover_resp = client.post(
+        f"/api/sessions/{session_id}/solve/lower-crossovers",
+        json={"mic_clipped_by_pair": {"midbass": True}},
+    )
     assert xover_resp.status_code == 200
     xover_data = xover_resp.json()
     assert "Manual DSP" in xover_data["dsp_card"]["title"]
     assert any(r["value"] == "OFF / Bypass" for r in xover_data["dsp_card"]["rows"])
+    mb_analysis = next(a for a in xover_data["analyses"] if a["pair_key"] == "midbass")
+    assert mb_analysis["mic_clipped_backoff"] is True
+    assert mb_analysis["plot"] is not None
 
     # Step 4: Ruler TA & Level Check
     ruler_resp = client.post(
@@ -140,9 +156,14 @@ def test_phase2_end_to_end_steps_0_to_5_and_persistence(monkeypatch, tmp_path: P
         )
         assert lp1.status_code == 200
 
-    ta1 = client.post(f"/api/sessions/{session_id}/solve/impulse-ta", json={"pass_number": 1})
+    ta1 = client.post(
+        f"/api/sessions/{session_id}/solve/impulse-ta",
+        json={"pass_number": 1, "include_midbass": False},
+    )
     assert ta1.status_code == 200
     assert "Pass 1" in ta1.json()["dsp_card"]["title"]
+    assert "Subwoofer" not in ta1.json()["delays_ms"]
+    assert "FL_Midbass" not in ta1.json()["delays_ms"]
 
     ear_resp = client.post(
         f"/api/sessions/{session_id}/ear-check",

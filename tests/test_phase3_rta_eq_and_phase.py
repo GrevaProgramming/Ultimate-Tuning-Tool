@@ -10,7 +10,11 @@ import numpy as np
 import pytest
 
 from backend.acoustic.crossovers import solve_upper_crossover
-from backend.acoustic.eq_engine import run_unsmoothed_eq_engine
+from backend.acoustic.eq_engine import (
+    average_fr_traces,
+    compute_weakest_speaker_target_shift,
+    run_unsmoothed_eq_engine,
+)
 from backend.acoustic.phase import solve_inter_pair_phase, solve_intra_pair_phase
 from backend.acoustic.targets import evaluate_target_curve, list_target_curves
 from backend.app import create_app
@@ -231,4 +235,56 @@ def test_phase3_steps_6_to_8_api_flow(monkeypatch, tmp_path: Path) -> None:
     ph_data = ph_solve.json()
     assert len(ph_data["intra_pair"]) >= 1
     assert len(ph_data["inter_pair"]) >= 1
+    assert len(ph_data["inter_pair"][0]["sum_freqs_hz"]) > 10
     assert "Phase Alignment" in ph_data["dsp_card"]["title"]
+
+    # Higher-accuracy 2-trace MMM averaging & upper-crossover plots
+    mmm2 = client.post(
+        f"/api/sessions/{sid}/measure/mmm",
+        json={"channel_id": "FL_Midbass", "use_mock": True},
+    )
+    assert mmm2.status_code == 200
+    eq2 = client.post(
+        f"/api/sessions/{sid}/solve/eq",
+        json={"channel_id": "FL_Midbass", "higher_accuracy": True, "max_boost_db": 4.5},
+    )
+    assert eq2.status_code == 200
+    assert eq2.json()["traces_averaged"] == 2
+    assert eq2.json()["low_end_capped"] is True
+    assert any(a["plot"] is not None for a in up_x.json()["analyses"] if a["electrical_lpf_hz"] is not None)
+
+
+def test_low_end_boost_restraint_and_weakest_speaker_leveling() -> None:
+    freqs = np.geomspace(20.0, 20000.0, 240)
+    # Deep sub dip that would normally trigger big boost, limited by low-end cap
+    dip_sub = 74.0 - 7.0 * np.exp(-0.5 * ((freqs - 40.0) / 10.0) ** 2)
+    eq_res = run_unsmoothed_eq_engine(
+        frequencies_hz=freqs.tolist(),
+        magnitude_db=dip_sub.tolist(),
+        target_curve_id="audiofrog_wehmeyer",
+        hpf_hz=20.0,
+        lpf_hz=120.0,
+        max_boost_db=4.5,
+    )
+    for b in eq_res.bands:
+        if b.freq_hz < 60.0:
+            assert b.gain_db <= 1.5 + 1e-6
+
+    avg_f, avg_m, _ = average_fr_traces([
+        (freqs.tolist(), np.full_like(freqs, 70.0).tolist(), None),
+        (freqs.tolist(), np.full_like(freqs, 73.01).tolist(), None),
+    ])
+    assert len(avg_f) == 288
+    assert 71.4 <= avg_m[0] <= 72.1
+
+    plan = compute_weakest_speaker_target_shift(
+        channel_specs=[
+            ("weak", "Weak Mid", freqs.tolist(), np.full_like(freqs, 72.0).tolist(), 200.0, 4000.0),
+            ("loud", "Loud Midbass", freqs.tolist(), np.full_like(freqs, 82.0).tolist(), 60.0, 300.0),
+        ],
+        target_curve_id="harman_car",
+        max_boost_db=4.5,
+    )
+    assert plan is not None
+    assert plan.limiting_channel_id == "weak"
+    assert plan.downward_shift_db > 0.0

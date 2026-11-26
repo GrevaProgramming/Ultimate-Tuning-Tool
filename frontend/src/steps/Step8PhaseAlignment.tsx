@@ -2,6 +2,7 @@ import { useEffect, useState } from "react";
 import {
   api,
   ChannelConfig,
+  SnrCheckResult,
   SolvePhaseResponse,
   TracePlotData,
   TraceRecord,
@@ -21,6 +22,7 @@ export function Step8PhaseAlignment({ session, useMock, onSessionUpdate }: Props
   const [traces, setTraces] = useState<TraceRecord[]>([]);
   const [measuringId, setMeasuringId] = useState<string | null>(null);
   const [selectedPlot, setSelectedPlot] = useState<TracePlotData | null>(null);
+  const [snrResult, setSnrResult] = useState<SnrCheckResult | null>(null);
   const [phaseReport, setPhaseReport] = useState<SolvePhaseResponse | null>(null);
   const [err, setErr] = useState<string | null>(null);
 
@@ -45,6 +47,7 @@ export function Step8PhaseAlignment({ session, useMock, onSessionUpdate }: Props
         level_dbfs: -18,
         use_mock: useMock,
       });
+      setSnrResult(res.snr_check || null);
       await loadTraces();
       const plot = await api.getTracePlot(session.session_id, res.trace.trace_id);
       setSelectedPlot(plot);
@@ -71,8 +74,9 @@ export function Step8PhaseAlignment({ session, useMock, onSessionUpdate }: Props
       <MicDisciplineBanner
         technique="Stationary Mic"
         muteOthers
-        volumeHint="Post-EQ Stationary Sweeps"
-        instruction="Mount the mic stationary at the exact listening position with EQ & crossovers active. Measure each channel individually so we can align Intra-Pair (L vs R) and Inter-Pair (Sub↔Midbass, Midbass↔Midrange, Midrange↔Tweeter) phase."
+        volumeLockReminder
+        volumeHint="Post-EQ Stationary Sweeps | Sub ↔ Midbass Fine-Tuned Here"
+        instruction="Mount the mic stationary at the exact listening position with EQ & crossovers active. Measure each channel individually so we can align Intra-Pair (L vs R) phase and Inter-Pair crossover summation (maximizing Sub ↔ Midbass summed amplitude across the crossover)."
       />
 
       <div className="card">
@@ -92,6 +96,11 @@ export function Step8PhaseAlignment({ session, useMock, onSessionUpdate }: Props
         {err && (
           <div className="banner danger" style={{ marginTop: "0.75rem" }}>
             {err}
+          </div>
+        )}
+        {snrResult?.warning && (
+          <div className="banner warn" style={{ marginTop: "0.75rem" }}>
+            {snrResult.warning}
           </div>
         )}
 
@@ -161,6 +170,23 @@ export function Step8PhaseAlignment({ session, useMock, onSessionUpdate }: Props
                 ))}
               </div>
             </div>
+            {phaseReport.inter_pair
+              .filter((r) => r.sum_freqs_hz?.length > 0)
+              .map((r, idx) => (
+                <AcousticChart
+                  key={`sum-${idx}`}
+                  plot={null}
+                  mode="phase_sum"
+                  sumSeries={{
+                    freqsHz: r.sum_freqs_hz,
+                    beforeDb: r.sum_before_db,
+                    afterDb: r.sum_after_db,
+                    crossoverHz: r.crossover_hz,
+                    gainDb: r.sum_gain_at_xo_db,
+                    label: `${r.lower_label} ↔ ${r.upper_label}`,
+                  }}
+                />
+              ))}
             <ManualDspCard card={phaseReport.dsp_card} />
           </div>
         )}

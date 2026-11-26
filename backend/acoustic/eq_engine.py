@@ -59,6 +59,126 @@ class EqEngineResult:
     null_masks: list[NullMaskZone] = field(default_factory=list)
     reflection_spikes: list[ReflectionSpikeMarker] = field(default_factory=list)
     bands: list[PeqBand] = field(default_factory=list)
+    target_offset_db: float = 0.0
+    low_end_capped: bool = True
+
+
+@dataclass(slots=True)
+class WeakestSpeakerTargetPlan:
+    """System-wide target curve alignment anchored to the weakest speaker."""
+
+    limiting_channel_id: str
+    limiting_channel_label: str
+    system_offset_db: float
+    median_offset_db: float
+    downward_shift_db: float
+    per_channel_offset_db: dict[str, float]
+
+
+def _max_boost_for_freq(freq_hz: float, user_max_boost_db: float) -> float:
+    """Apply conservative frequency-weighted low-end boost ceiling."""
+    if freq_hz < 60.0:
+        return min(user_max_boost_db, 1.5)
+    if freq_hz < 120.0:
+        t = (freq_hz - 60.0) / 60.0
+        cap = 1.5 + t * (3.0 - 1.5)
+        return min(user_max_boost_db, cap)
+    if freq_hz < 250.0:
+        t = (freq_hz - 120.0) / 130.0
+        cap = 3.0 + t * max(0.0, user_max_boost_db - 3.0)
+        return min(user_max_boost_db, cap)
+    return user_max_boost_db
+
+
+def average_fr_traces(
+    traces: list[tuple[list[float], list[float], Optional[list[float]]]],
+) -> tuple[list[float], list[float], list[float]]:
+    """Compute a linear-power average across 2+ MMM FR measurements."""
+    if not traces:
+        raise ValueError("At least one trace is required for averaging.")
+    if len(traces) == 1:
+        f0, m0, p0 = traces[0]
+        return f0, m0, (p0 if p0 is not None else [])
+
+    lo = max(float(min(t[0])) for t in traces if t[0])
+    hi = min(float(max(t[0])) for t in traces if t[0])
+    grid = np.geomspace(max(15.0, lo), min(22000.0, hi), 288)
+
+    power_sum = np.zeros_like(grid)
+    phase_sum = np.zeros_like(grid)
+    phase_count = 0
+
+    for freqs, mags, phases in traces:
+        rf = np.asarray(freqs, dtype=np.float64)
+        rm = np.asarray(mags, dtype=np.float64)
+        order = np.argsort(rf)
+        rf, rm = rf[order], rm[order]
+        m_interp = np.interp(grid, rf, rm)
+        power_sum += 10.0 ** (m_interp / 10.0)
+        if phases and len(phases) == len(freqs):
+            rp = np.unwrap(np.deg2rad(np.asarray(phases, dtype=np.float64)[order]))
+            phase_sum += np.rad2deg(np.interp(grid, rf, rp))
+            phase_count += 1
+
+    avg_mag_db = 10.0 * np.log10(np.maximum(power_sum / float(len(traces)), 1e-12))
+    avg_phase_deg = (phase_sum / float(phase_count)) if phase_count > 0 else np.zeros_like(grid)
+    return (
+        np.round(grid, 2).tolist(),
+        np.round(avg_mag_db, 2).tolist(),
+        np.round(avg_phase_deg, 2).tolist() if phase_count > 0 else [],
+    )
+
+
+def compute_weakest_speaker_target_shift(
+    channel_specs: list[tuple[str, str, list[float], list[float], Optional[float], Optional[float]]],
+    target_curve_id: str,
+    max_boost_db: float = 4.5,
+) -> Optional[WeakestSpeakerTargetPlan]:
+    """Shift system target level downward to anchor on the weakest channel (avoiding boost clipping)."""
+    if not channel_specs:
+        return None
+
+    per_channel_median: dict[str, float] = {}
+    per_channel_ceiling: dict[str, float] = {}
+    labels: dict[str, str] = {}
+
+    for ch_id, ch_label, freqs_hz, mag_db, hpf_hz, lpf_hz in channel_specs:
+        if not freqs_hz or not mag_db:
+            continue
+        rf = np.asarray(freqs_hz, dtype=np.float64)
+        rm = np.asarray(mag_db, dtype=np.float64)
+        order = np.argsort(rf)
+        rf, rm = rf[order], rm[order]
+        lo = max(20.0, float(rf[0]), float(hpf_hz or 35.0))
+        hi = min(20000.0, float(rf[-1]), float(lpf_hz or 16000.0))
+        if hi <= lo * 1.15:
+            lo, hi = max(20.0, float(rf[0])), min(20000.0, float(rf[-1]))
+        grid = np.geomspace(lo, hi, 96)
+        smooth = fractional_octave_smooth(grid, np.interp(grid, rf, rm), 1.0 / 3.0)
+        rel_target = np.asarray(evaluate_target_curve(target_curve_id, grid.tolist()), dtype=np.float64)
+        diff = smooth - rel_target
+        med_offset = float(np.median(diff))
+        p30_offset = float(np.percentile(diff, 30)) + min(float(max_boost_db), 3.0) * 0.35
+        per_channel_median[ch_id] = round(med_offset, 2)
+        per_channel_ceiling[ch_id] = round(min(med_offset, p30_offset), 2)
+        labels[ch_id] = ch_label
+
+    if not per_channel_median:
+        return None
+
+    limiting_id = min(per_channel_ceiling, key=lambda k: per_channel_ceiling[k])
+    system_offset = per_channel_median[limiting_id]
+    median_offset = float(np.median(list(per_channel_median.values())))
+    shift_down = max(0.0, median_offset - system_offset)
+
+    return WeakestSpeakerTargetPlan(
+        limiting_channel_id=limiting_id,
+        limiting_channel_label=labels[limiting_id],
+        system_offset_db=round(system_offset, 2),
+        median_offset_db=round(median_offset, 2),
+        downward_shift_db=round(shift_down, 2),
+        per_channel_offset_db=per_channel_median,
+    )
 
 
 def fractional_octave_smooth(
@@ -194,8 +314,9 @@ def run_unsmoothed_eq_engine(
     phase_deg: Optional[list[float]] = None,
     hpf_hz: Optional[float] = None,
     lpf_hz: Optional[float] = None,
-    max_boost_db: float = 3.0,
+    max_boost_db: float = 4.5,
     max_bands: int = 10,
+    forced_target_offset_db: Optional[float] = None,
 ) -> EqEngineResult:
     """Analyze raw unsmoothed FR, mask cancellations, cut reflection spikes, and shape to target."""
     if not frequencies_hz or not magnitude_db or len(frequencies_hz) != len(magnitude_db):
@@ -237,7 +358,11 @@ def run_unsmoothed_eq_engine(
     if not np.any(pass_mask):
         pass_mask = (grid >= lo_band) & (grid <= hi_band)
 
-    level_offset = float(np.median(smooth_db[pass_mask] - rel_target[pass_mask]))
+    level_offset = (
+        float(forced_target_offset_db)
+        if forced_target_offset_db is not None
+        else float(np.median(smooth_db[pass_mask] - rel_target[pass_mask]))
+    )
     target_db = rel_target + level_offset
 
     # 1. Add surgical high-Q cuts on detected reflection spikes first
@@ -278,7 +403,8 @@ def run_unsmoothed_eq_engine(
             if any(abs(np.log2(fc / b.freq_hz)) < 0.25 for b in bands if b.role == "tonal_shape"):
                 continue
 
-            gain = float(np.clip(err * 0.75, -9.0, capped_boost))
+            local_max_boost = _max_boost_for_freq(float(fc), capped_boost)
+            gain = float(np.clip(err * 0.75, -9.0, local_max_boost))
             if abs(gain) < 0.8:
                 continue
             if gain > 0 and boost_forbidden[idx_nearest]:
@@ -320,4 +446,6 @@ def run_unsmoothed_eq_engine(
         null_masks=nulls,
         reflection_spikes=spikes,
         bands=bands,
+        target_offset_db=round(level_offset, 2),
+        low_end_capped=True,
     )

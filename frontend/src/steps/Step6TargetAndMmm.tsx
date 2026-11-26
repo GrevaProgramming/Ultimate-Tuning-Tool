@@ -1,13 +1,15 @@
 import { useEffect, useState } from "react";
 import {
   api,
+  CrossoverPlotData,
   DspInstructionCard,
+  SnrCheckResult,
   TargetCurveSpec,
   TracePlotData,
   TraceRecord,
   TuningSession,
 } from "../api/client";
-import { AcousticChart } from "../components/AcousticChart";
+import { AcousticChart, TargetCurveSparkline } from "../components/AcousticChart";
 import { ManualDspCard } from "../components/ManualDspCard";
 import { MicDisciplineBanner } from "../components/MicDisciplineBanner";
 
@@ -24,7 +26,9 @@ export function Step6TargetAndMmm({ session, useMock, onSessionUpdate, onNext }:
   const [traces, setTraces] = useState<TraceRecord[]>([]);
   const [measuringId, setMeasuringId] = useState<string | null>(null);
   const [selectedPlot, setSelectedPlot] = useState<TracePlotData | null>(null);
+  const [snrResult, setSnrResult] = useState<SnrCheckResult | null>(null);
   const [lpfCard, setLpfCard] = useState<DspInstructionCard | null>(null);
+  const [lpfPlots, setLpfPlots] = useState<Array<{ channel_id: string; plot: CrossoverPlotData }>>([]);
   const [err, setErr] = useState<string | null>(null);
 
   const loadTraces = async () => {
@@ -50,9 +54,10 @@ export function Step6TargetAndMmm({ session, useMock, onSessionUpdate, onNext }:
       const res = await api.measureMmm(session.session_id, {
         channel_id: channelId,
         duration_s: 6.0,
-        averages: 50,
+        averages: 30,
         use_mock: useMock,
       });
+      setSnrResult(res.snr_check || null);
       await loadTraces();
       const plot = await api.getTracePlot(session.session_id, res.trace.trace_id);
       setSelectedPlot(plot);
@@ -68,6 +73,11 @@ export function Step6TargetAndMmm({ session, useMock, onSessionUpdate, onNext }:
     try {
       const res = await api.solveUpperCrossovers(session.session_id);
       setLpfCard(res.dsp_card);
+      setLpfPlots(
+        (res.analyses || [])
+          .filter((a): a is typeof a & { plot: CrossoverPlotData } => Boolean(a.plot))
+          .map((a) => ({ channel_id: a.channel_id, plot: a.plot }))
+      );
       onSessionUpdate(res.session);
     } catch (ex) {
       setErr(ex instanceof Error ? ex.message : String(ex));
@@ -79,13 +89,18 @@ export function Step6TargetAndMmm({ session, useMock, onSessionUpdate, onNext }:
       <MicDisciplineBanner
         technique="Moving Mic Method (MMM)"
         muteOthers
-        volumeHint="Pink Noise + REW RTA Spectrum Averaging"
-        instruction="Move the microphone continuously in a slow 8-inch figure-8 / oval pattern around the headrest listening zone while pink noise plays. Keep Lower Crossovers active and Upper Crossovers OFF until you solve them below."
+        volumeLockReminder
+        volumeHint="Moderate-to-Loud Comfortable Volume (~30 RTA Averages)"
+        instruction="Move the microphone continuously in a slow 8-inch figure-8 / oval pattern around your head and ears while band-limited pink noise plays (~30 averages). Keep Lower Crossovers active and Upper Crossovers OFF until you solve them below."
       />
 
       <div className="card">
         <h2>Step 6A: Select Car Audio Target House Curve</h2>
-        <p className="muted">Ranked by car audio SQ popularity. Pick the tonal balance you want to aim for:</p>
+        <p className="muted">Ranked by car audio SQ popularity. Compare curve shapes and pick your tonal balance:</p>
+
+        <div style={{ marginTop: "0.75rem" }}>
+          <AcousticChart plot={null} mode="target_compare" targetCurves={curves} selectedCurveId={selectedCurve} />
+        </div>
 
         <div style={{ display: "flex", flexDirection: "column", gap: "0.55rem", marginTop: "0.75rem" }}>
           {curves.map((c) => {
@@ -95,8 +110,9 @@ export function Step6TargetAndMmm({ session, useMock, onSessionUpdate, onNext }:
                 key={c.id}
                 style={{
                   display: "flex",
-                  alignItems: "flex-start",
-                  gap: "0.65rem",
+                  alignItems: "center",
+                  justifyContent: "space-between",
+                  gap: "0.75rem",
                   padding: "0.65rem 0.85rem",
                   borderRadius: "8px",
                   border: `1px solid ${active ? "var(--accent)" : "var(--border)"}`,
@@ -104,24 +120,27 @@ export function Step6TargetAndMmm({ session, useMock, onSessionUpdate, onNext }:
                   cursor: "pointer",
                 }}
               >
-                <input
-                  type="radio"
-                  name="target-curve"
-                  checked={active}
-                  onChange={() => handleSelectCurve(c.id)}
-                  style={{ marginTop: "0.25rem" }}
-                />
-                <div>
+                <div style={{ display: "flex", alignItems: "flex-start", gap: "0.65rem" }}>
+                  <input
+                    type="radio"
+                    name="target-curve"
+                    checked={active}
+                    onChange={() => handleSelectCurve(c.id)}
+                    style={{ marginTop: "0.25rem" }}
+                  />
                   <div>
-                    <strong>
-                      #{c.rank} {c.name}
-                    </strong>{" "}
-                    <span className="badge ok">{c.sound_tag}</span>
-                  </div>
-                  <div className="muted" style={{ fontSize: "0.84rem", marginTop: "0.2rem" }}>
-                    {c.description}
+                    <div>
+                      <strong>
+                        #{c.rank} {c.name}
+                      </strong>{" "}
+                      <span className="badge ok">{c.sound_tag}</span>
+                    </div>
+                    <div className="muted" style={{ fontSize: "0.84rem", marginTop: "0.2rem" }}>
+                      {c.description}
+                    </div>
                   </div>
                 </div>
+                <TargetCurveSparkline curve={c} active={active} />
               </label>
             );
           })}
@@ -149,6 +168,16 @@ export function Step6TargetAndMmm({ session, useMock, onSessionUpdate, onNext }:
         {err && (
           <div className="banner danger" style={{ marginTop: "0.75rem" }}>
             {err}
+          </div>
+        )}
+        {snrResult?.warning && (
+          <div className="banner warn" style={{ marginTop: "0.75rem" }}>
+            {snrResult.warning}
+          </div>
+        )}
+        {snrResult && snrResult.baseline_available && snrResult.passed && (
+          <div className="banner ok" style={{ marginTop: "0.75rem", fontSize: "0.85rem" }}>
+            SNR Check Passed: +{snrResult.snr_margin_db?.toFixed(1)} dB above cabin noise floor
           </div>
         )}
 
@@ -194,6 +223,15 @@ export function Step6TargetAndMmm({ session, useMock, onSessionUpdate, onNext }:
         <div style={{ marginTop: "0.85rem" }}>
           <AcousticChart plot={selectedPlot} mode="fr" />
         </div>
+
+        {lpfPlots.map((lp) => (
+          <div key={lp.channel_id} style={{ marginTop: "0.75rem" }}>
+            <div className="muted" style={{ fontSize: "0.84rem", marginBottom: "0.25rem" }}>
+              Upper Crossover (LPF) Curve — <strong>{lp.channel_id}</strong>
+            </div>
+            <AcousticChart plot={null} mode="crossover" crossoverPlot={lp.plot} />
+          </div>
+        ))}
 
         {lpfCard && <ManualDspCard card={lpfCard} />}
       </div>

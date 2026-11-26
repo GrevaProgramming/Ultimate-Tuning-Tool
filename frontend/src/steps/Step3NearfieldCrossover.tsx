@@ -2,7 +2,9 @@ import { useEffect, useState } from "react";
 import {
   api,
   ChannelConfig,
+  CrossoverPlotData,
   DspInstructionCard,
+  SnrCheckResult,
   TracePlotData,
   TraceRecord,
   TuningSession,
@@ -23,6 +25,8 @@ export function Step3NearfieldCrossover({ session, useMock, onSessionUpdate, onN
   const [selectedPlot, setSelectedPlot] = useState<TracePlotData | null>(null);
   const [measuringId, setMeasuringId] = useState<string | null>(null);
   const [dspCard, setDspCard] = useState<DspInstructionCard | null>(null);
+  const [micClipped, setMicClipped] = useState<Record<string, boolean>>({});
+  const [snrResult, setSnrResult] = useState<SnrCheckResult | null>(null);
   const [analyses, setAnalyses] = useState<
     Array<{
       pair_key: string;
@@ -34,6 +38,8 @@ export function Step3NearfieldCrossover({ session, useMock, onSessionUpdate, onN
       electrical_slope_db: number;
       electrical_type: string;
       rationale: string;
+      mic_clipped_backoff: boolean;
+      plot?: CrossoverPlotData | null;
     }>
   >([]);
   const [err, setErr] = useState<string | null>(null);
@@ -65,9 +71,10 @@ export function Step3NearfieldCrossover({ session, useMock, onSessionUpdate, onN
         channel_id: ch.id,
         start_freq_hz: ch.min_safe_hz,
         end_freq_hz: ch.driver_type === "subwoofer" ? 250 : 20000,
-        level_dbfs: -15,
+        level_dbfs: -12,
         use_mock: useMock,
       });
+      setSnrResult(res.snr_check || null);
       await loadTraces();
       const plot = await api.getTracePlot(session.session_id, res.trace.trace_id);
       setSelectedPlot(plot);
@@ -81,7 +88,7 @@ export function Step3NearfieldCrossover({ session, useMock, onSessionUpdate, onN
   const handleSolve = async () => {
     setErr(null);
     try {
-      const res = await api.solveLowerCrossovers(session.session_id);
+      const res = await api.solveLowerCrossovers(session.session_id, micClipped);
       setAnalyses(res.analyses);
       setDspCard(res.dsp_card);
       onSessionUpdate(res.session);
@@ -95,8 +102,12 @@ export function Step3NearfieldCrossover({ session, useMock, onSessionUpdate, onN
       <MicDisciplineBanner
         technique="Near-Field Mic"
         muteOthers
-        volumeHint="High Volume (-15 dBFS) for THD Clarity"
-        instruction="Place the mic a few inches directly in front of one driver per pair (defaulting to driver's side). Mute all other channels, sweep at fairly high volume, and discover the distortion floor."
+        volumeHint="MAX CLEAN VOLUME (Step 0/1 limit — ONLY step run at full clean volume)"
+        instruction={`Place the mic a few inches directly in front of one driver per pair, mute all other speakers, and test at your established Max Clean Volume${
+          session.gain_staging.head_unit_max_clean_volume
+            ? ` (${session.gain_staging.head_unit_max_clean_volume})`
+            : ""
+        }. A driver can play deeper quietly than cleanly at full power. If your mic clips, lower volume slightly and check the Mic Clipped toggle below.`}
       />
 
       <div className="card">
@@ -123,11 +134,17 @@ export function Step3NearfieldCrossover({ session, useMock, onSessionUpdate, onN
             {err}
           </div>
         )}
+        {snrResult?.warning && (
+          <div className="banner warn" style={{ marginTop: "0.75rem" }}>
+            {snrResult.warning}
+          </div>
+        )}
 
         <div style={{ display: "flex", flexDirection: "column", gap: "0.6rem", marginTop: "0.85rem" }}>
           {pairReps.map((ch) => {
             const nfTrace = traces.find((t) => t.channel_id === ch.id);
             const analysis = analyses.find((a) => a.pair_key === ch.pair_key);
+            const clipped = Boolean(micClipped[ch.pair_key]);
             return (
               <div
                 key={ch.id}
@@ -140,7 +157,7 @@ export function Step3NearfieldCrossover({ session, useMock, onSessionUpdate, onN
                   border: "1px solid var(--border)",
                 }}
               >
-                <div>
+                <div style={{ flex: "1 1 320px" }}>
                   <strong>{ch.label}</strong>{" "}
                   <span className="badge muted">Pair: {ch.pair_key}</span>
                   {nfTrace && (
@@ -148,6 +165,14 @@ export function Step3NearfieldCrossover({ session, useMock, onSessionUpdate, onN
                       {nfTrace.label}
                     </span>
                   )}
+                  <label style={{ display: "inline-flex", alignItems: "center", gap: "0.35rem", marginLeft: "0.75rem", fontSize: "0.82rem", cursor: "pointer" }}>
+                    <input
+                      type="checkbox"
+                      checked={clipped}
+                      onChange={(e) => setMicClipped({ ...micClipped, [ch.pair_key]: e.target.checked })}
+                    />
+                    My mic clipped / had to back off volume
+                  </label>
                   {analysis && (
                     <div className="muted" style={{ marginTop: "0.25rem", fontSize: "0.82rem" }}>
                       THD spike: {analysis.distortion_spike_hz} Hz | Natural roll-off:{" "}
@@ -156,6 +181,11 @@ export function Step3NearfieldCrossover({ session, useMock, onSessionUpdate, onN
                         {analysis.electrical_hpf_hz} Hz @ {analysis.electrical_slope_db} dB/oct{" "}
                         {analysis.electrical_type}
                       </strong>
+                      {analysis.mic_clipped_backoff && (
+                        <span className="badge warn" style={{ marginLeft: "0.4rem" }}>
+                          Conservative Margin (+35%)
+                        </span>
+                      )}
                     </div>
                   )}
                 </div>
@@ -178,6 +208,15 @@ export function Step3NearfieldCrossover({ session, useMock, onSessionUpdate, onN
             markerHz={analyses[0]?.electrical_hpf_hz}
           />
         </div>
+
+        {analyses.filter((a) => a.plot).map((a) => (
+          <div key={a.pair_key} style={{ marginTop: "0.75rem" }}>
+            <div className="muted" style={{ fontSize: "0.84rem", marginBottom: "0.25rem" }}>
+              Lower Crossover Curve — <strong>{a.pair_key}</strong>
+            </div>
+            <AcousticChart plot={null} mode="crossover" crossoverPlot={a.plot} />
+          </div>
+        ))}
 
         {dspCard && <ManualDspCard card={dspCard} />}
       </div>

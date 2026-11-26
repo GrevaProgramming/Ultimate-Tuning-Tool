@@ -12,7 +12,8 @@ interface Props {
 
 export function Step7UnsmoothedEq({ session, onSessionUpdate, onNext }: Props) {
   const [channelId, setChannelId] = useState(session.channels[0]?.id || "");
-  const [maxBoost, setMaxBoost] = useState(session.max_boost_db || 3.0);
+  const [maxBoost, setMaxBoost] = useState(session.max_boost_db || 4.5);
+  const [higherAccuracy, setHigherAccuracy] = useState(false);
   const [result, setResult] = useState<SolveEqResponse | null>(null);
   const [busy, setBusy] = useState(false);
   const [err, setErr] = useState<string | null>(null);
@@ -26,6 +27,8 @@ export function Step7UnsmoothedEq({ session, onSessionUpdate, onNext }: Props) {
         channel_id: channelId,
         target_curve_id: session.selected_target_curve_id,
         max_boost_db: maxBoost,
+        higher_accuracy: higherAccuracy,
+        use_weakest_speaker_leveling: true,
       });
       setResult(res);
       onSessionUpdate(res.session);
@@ -40,7 +43,9 @@ export function Step7UnsmoothedEq({ session, onSessionUpdate, onNext }: Props) {
     <div style={{ display: "flex", flexDirection: "column", gap: "1rem" }}>
       <MicDisciplineBanner
         technique="Moving Mic Method (MMM)"
-        instruction="The Unsmoothed-Aware EQ Engine inspects raw unsmoothed FR + phase to mask narrow cancellation nulls (so we never dump amp power into a null) and apply high-Q surgical cuts to narrow reflection spikes before broad shaping."
+        volumeLockReminder
+        volumeHint="Moderate-to-Loud Comfortable Volume | Low-End Boosts Auto-Restrained (<60 Hz ≤ 1.5 dB)"
+        instruction="The Unsmoothed-Aware EQ Engine masks narrow acoustic cancellation nulls (do not boost) and applies high-Q surgical cuts to sharp reflection peaks before broad shaping. System target level automatically aligns down to your weakest speaker to save amp headroom."
       />
 
       <div className="card">
@@ -81,6 +86,15 @@ export function Step7UnsmoothedEq({ session, onSessionUpdate, onNext }: Props) {
             />
           </label>
 
+          <label style={{ display: "inline-flex", alignItems: "center", gap: "0.4rem", fontSize: "0.84rem", cursor: "pointer" }}>
+            <input
+              type="checkbox"
+              checked={higherAccuracy}
+              onChange={(e) => setHigherAccuracy(e.target.checked)}
+            />
+            Higher Accuracy (2-Measurement Power Average)
+          </label>
+
           <button className="btn primary" onClick={handleSolve} disabled={busy || !channelId}>
             {busy ? "Optimizing..." : "Run Unsmoothed-Aware EQ"}
           </button>
@@ -94,6 +108,20 @@ export function Step7UnsmoothedEq({ session, onSessionUpdate, onNext }: Props) {
 
         {result && (
           <div style={{ marginTop: "1rem", display: "flex", flexDirection: "column", gap: "0.75rem" }}>
+            <div className="row" style={{ gap: "0.5rem" }}>
+              <span className="badge ok">
+                {result.traces_averaged >= 2 ? `Higher Accuracy (${result.traces_averaged}-Trace Power Avg)` : "Single MMM Trace"}
+              </span>
+              {result.limiting_channel_label && (
+                <span className="badge info">
+                  System Target Anchored to Weakest Speaker: {result.limiting_channel_label} (
+                  -{result.target_shift_db.toFixed(1)} dB shift)
+                </span>
+              )}
+              {result.low_end_capped && (
+                <span className="badge muted">Low-End Boost Cap Active (&lt;60 Hz ≤ 1.5 dB)</span>
+              )}
+            </div>
             <AcousticChart
               plot={null}
               mode="fr"

@@ -36,6 +36,10 @@ class InterPairPhaseResult:
     recommended_delay_tweak_ms: float
     target_channel_ids: list[str]
     guidance: str
+    sum_freqs_hz: list[float] = field(default_factory=list)
+    sum_before_db: list[float] = field(default_factory=list)
+    sum_after_db: list[float] = field(default_factory=list)
+    sum_gain_at_xo_db: float = 0.0
 
 
 @dataclass(slots=True)
@@ -165,6 +169,8 @@ def solve_inter_pair_phase(
     upper_freqs_hz: list[float],
     upper_phase_deg: list[float],
     lower_channel_ids: list[str],
+    lower_mag_db: Optional[list[float]] = None,
+    upper_mag_db: Optional[list[float]] = None,
 ) -> Optional[InterPairPhaseResult]:
     """Align phase between adjacent speaker pairs across crossover_hz ± 1/4 octave."""
     if not lower_freqs_hz or not lower_phase_deg or not upper_freqs_hz or not upper_phase_deg:
@@ -184,11 +190,29 @@ def solve_inter_pair_phase(
     p_lo = np.rad2deg(np.interp(grid, lf, lp))
     p_hi = np.rad2deg(np.interp(grid, uf, up))
 
+    if lower_mag_db and len(lower_mag_db) == len(lower_freqs_hz):
+        m_lo = 10.0 ** (np.interp(grid, lf, np.asarray(lower_mag_db, dtype=np.float64)) / 20.0)
+    else:
+        m_lo = np.ones_like(grid)
+    if upper_mag_db and len(upper_mag_db) == len(upper_freqs_hz):
+        m_hi = 10.0 ** (np.interp(grid, uf, np.asarray(upper_mag_db, dtype=np.float64)) / 20.0)
+    else:
+        m_hi = np.ones_like(grid)
+
     # Allow wider delay window (half-period at low crossover frequencies, capped at 6 ms)
     max_delay = min(6.0, max(0.5, 500.0 / max(crossover_hz, 40.0)))
     invert, delay_ms, err_before, err_after = _evaluate_candidate_delay_and_polarity(
         grid, p_hi, p_lo, delay_range_ms=max_delay, steps=61
     )
+
+    z_lo_before = m_lo * np.exp(1j * np.deg2rad(p_lo))
+    z_hi = m_hi * np.exp(1j * np.deg2rad(p_hi))
+    sum_before = 20.0 * np.log10(np.maximum(np.abs(z_lo_before + z_hi), 1e-6))
+
+    p_lo_after = p_lo + (180.0 if invert else 0.0) - (360.0 * grid * (delay_ms / 1000.0))
+    z_lo_after = m_lo * np.exp(1j * np.deg2rad(p_lo_after))
+    sum_after = 20.0 * np.log10(np.maximum(np.abs(z_lo_after + z_hi), 1e-6))
+    sum_gain_db = round(float(np.mean(sum_after) - np.mean(sum_before)), 2)
 
     actions: list[str] = []
     if invert:
@@ -200,7 +224,8 @@ def solve_inter_pair_phase(
     else:
         guidance = (
             f"Across {crossover_hz:.0f} Hz ({lower_label} ↔ {upper_label}): {' and '.join(actions)} "
-            f"(cuts crossover phase delta from {err_before:.1f}° to {err_after:.1f}°)."
+            f"(cuts crossover phase delta from {err_before:.1f}° to {err_after:.1f}°; "
+            f"{sum_gain_db:+.1f} dB summed SPL gain)."
         )
 
     return InterPairPhaseResult(
@@ -213,6 +238,10 @@ def solve_inter_pair_phase(
         recommended_delay_tweak_ms=delay_ms,
         target_channel_ids=lower_channel_ids,
         guidance=guidance,
+        sum_freqs_hz=np.round(grid, 2).tolist(),
+        sum_before_db=np.round(sum_before, 2).tolist(),
+        sum_after_db=np.round(sum_after, 2).tolist(),
+        sum_gain_at_xo_db=sum_gain_db,
     )
 
 

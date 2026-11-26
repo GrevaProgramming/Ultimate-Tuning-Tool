@@ -15,7 +15,7 @@ import { Step9IterationHub } from "./steps/Step9IterationHub";
 const STEPS = [
   { id: 0, title: "0. Gain Staging", phase: "P2" },
   { id: 1, title: "1. Hardware & Topology", phase: "P2" },
-  { id: 2, title: "2. Raw Driver Sweeps", phase: "P2" },
+  { id: 2, title: "2. Ambient & Raw MMM", phase: "P2" },
   { id: 3, title: "3. Near-Field & Lower Xover", phase: "P2" },
   { id: 4, title: "4. Ruler TA & Level Match", phase: "P2" },
   { id: 5, title: "5. 2-Pass Impulse TA", phase: "P2" },
@@ -156,7 +156,12 @@ export function App() {
           />
         )}
         {activeSession && activeStep === 2 && (
-          <Step2RawSweeps session={activeSession} useMock={useMock} onNext={() => setActiveStep(3)} />
+          <Step2RawSweeps
+            session={activeSession}
+            useMock={useMock}
+            onSessionUpdate={handleSessionUpdate}
+            onNext={() => setActiveStep(3)}
+          />
         )}
         {activeSession && activeStep === 3 && (
           <Step3NearfieldCrossover

@@ -68,7 +68,8 @@ export function Step4RulerAndLevels({ session, onSessionUpdate, onNext }: Props)
     <div style={{ display: "flex", flexDirection: "column", gap: "1rem" }}>
       <MicDisciplineBanner
         technique="Pre-Mic Setup"
-        instruction="Measure tape-measure distances from headrest center to each speaker first, then use your ears with uncorrelated pink noise (one pair at a time, then full system) to eliminate L/R level skew before impulse TA."
+        volumeLockReminder
+        instruction="Measure tape-measure distances from headrest center to each speaker first, then use your ears with uncorrelated pink noise (one pair at a time, then full system) at a moderate-to-loud comfortable listening volume to eliminate L/R level skew before impulse TA."
       />
 
       <div className="card">

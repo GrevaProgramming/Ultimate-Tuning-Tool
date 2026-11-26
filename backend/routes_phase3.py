@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+from dataclasses import asdict
 from typing import Any, Optional
 
 from fastapi import APIRouter, HTTPException, Request
@@ -9,8 +10,12 @@ import httpx
 import numpy as np
 from pydantic import BaseModel, Field
 
-from backend.acoustic.crossovers import solve_upper_crossover
-from backend.acoustic.eq_engine import run_unsmoothed_eq_engine
+from backend.acoustic.crossovers import build_crossover_plot, solve_upper_crossover
+from backend.acoustic.eq_engine import (
+    average_fr_traces,
+    compute_weakest_speaker_target_shift,
+    run_unsmoothed_eq_engine,
+)
 from backend.acoustic.phase import (
     InterPairPhaseResult,
     IntraPairPhaseResult,
@@ -19,7 +24,7 @@ from backend.acoustic.phase import (
 )
 from backend.acoustic.safety import SafetyViolationError, validate_sweep_range
 from backend.acoustic.targets import evaluate_target_curve, get_target_curve, list_target_curves
-from backend.audio.generator import SignalType
+from backend.audio.generator import SignalType, get_driver_pink_noise_hpf
 from backend.dsp_targets.base import DspInstructionCard, DspInstructionRow
 from backend.dsp_targets.manual_dsp import ManualDspAdapter
 from backend.rew_bridge.automation import MmmCoordinator, SweepCoordinator, SweepTriggerBackend
@@ -28,7 +33,9 @@ from backend.rew_bridge.mock_rew import create_mock_rew_app
 from backend.rew_bridge.models import SweepRequest
 from backend.routes_phase2 import (
     ChannelMeasureRequest,
+    CrossoverPlotDto,
     MeasureResponse,
+    _check_trace_snr,
     _get_player,
     _get_store,
     _require_channel,
@@ -60,13 +67,13 @@ class TargetCurveResponse(BaseModel):
 
 class UpdateTargetCurveRequest(BaseModel):
     target_curve_id: str
-    max_boost_db: float = 3.0
+    max_boost_db: float = 4.5
 
 
 class MmmMeasureRequest(BaseModel):
     channel_id: str
     duration_s: float = 6.0
-    averages: int = 50
+    averages: int = 30
     level_dbfs: float = -20.0
     play_pink_noise: bool = True
     use_mock: bool = False
@@ -77,6 +84,8 @@ class SolveEqRequest(BaseModel):
     target_curve_id: Optional[str] = None
     max_boost_db: Optional[float] = None
     max_bands: int = 10
+    higher_accuracy: bool = False
+    use_weakest_speaker_leveling: bool = True
 
 
 class NullMaskDto(BaseModel):
@@ -117,6 +126,11 @@ class SolveEqResponse(BaseModel):
     bands: list[PeqBandDto]
     dsp_card: DspInstructionCard
     session: TuningSession
+    traces_averaged: int = 1
+    limiting_channel_id: Optional[str] = None
+    limiting_channel_label: Optional[str] = None
+    target_shift_db: float = 0.0
+    low_end_capped: bool = True
 
 
 class UpperCrossoverDto(BaseModel):
@@ -127,6 +141,7 @@ class UpperCrossoverDto(BaseModel):
     electrical_slope_db: Optional[int]
     electrical_type: Optional[str]
     notes: str
+    plot: Optional[CrossoverPlotDto] = None
 
 
 class SolveUpperCrossoversResponse(BaseModel):
@@ -157,6 +172,10 @@ class InterPairPhaseDto(BaseModel):
     recommended_delay_tweak_ms: float
     target_channel_ids: list[str]
     guidance: str
+    sum_freqs_hz: list[float] = Field(default_factory=list)
+    sum_before_db: list[float] = Field(default_factory=list)
+    sum_after_db: list[float] = Field(default_factory=list)
+    sum_gain_at_xo_db: float = 0.0
 
 
 class SolvePhaseResponse(BaseModel):
@@ -267,6 +286,12 @@ async def measure_mmm(
         bundle.distortion = None
         trigger_method = result.trigger_method
     else:
+        safe_hpf = channel.dsp_state.hpf_hz or get_driver_pink_noise_hpf(channel.driver_type)
+        sig_type = (
+            SignalType.PINK_LEFT
+            if channel.side == SpeakerSide.LEFT
+            else (SignalType.PINK_RIGHT if channel.side == SpeakerSide.RIGHT else SignalType.PINK_MONO)
+        )
         try:
             async with RewApiClient(base_url=request.app.state.config.rew_base_url) as client:
                 coord = MmmCoordinator(
@@ -279,9 +304,10 @@ async def measure_mmm(
                     duration_s=payload.duration_s,
                     averages=payload.averages,
                     level_dbfs=payload.level_dbfs,
-                    signal_type=SignalType.PINK_MONO,
+                    signal_type=sig_type,
                     output_device=session.output_device,
                     play_pink_noise=payload.play_pink_noise,
+                    highpass_hz=safe_hpf,
                 )
             trigger_method = result.trigger_method
         except Exception as exc:
@@ -295,12 +321,14 @@ async def measure_mmm(
         trigger_method=trigger_method,
         pass_number=pass_num,
     )
+    snr_check = _check_trace_snr(store, session, bundle, channel)
     return MeasureResponse(
         trace=trace,
         measurement_title=label,
         trigger_method=trigger_method,
         fr_points=len(bundle.frequency_response.frequencies_hz) if bundle.frequency_response else 0,
         peak_time_ms=None,
+        snr_check=snr_check,
     )
 
 
@@ -315,26 +343,77 @@ async def solve_unsmoothed_eq(
     channel = _require_channel(session, payload.channel_id)
 
     traces = store.list_traces(session_id, channel_id=channel.id)
-    chosen: Optional[TraceRecord] = None
+    chosen_list: list[TraceRecord] = []
     for st in (TraceStage.MMM_EQ, TraceStage.LP_TA_PASS2, TraceStage.LP_TA_PASS1, TraceStage.RAW):
         matches = [t for t in traces if t.stage == st and t.has_fr]
         if matches:
-            chosen = matches[-1]
+            chosen_list = matches[-2:] if payload.higher_accuracy else [matches[-1]]
             break
 
-    if chosen is None:
+    if not chosen_list:
         raise HTTPException(
             status_code=400,
             detail=f"No frequency response measurement found for '{channel.label}'. Capture MMM first.",
         )
 
-    arrays = store.load_trace_arrays(chosen.trace_id)
-    freqs = arrays["fr_freqs"].tolist()
-    mags = arrays["fr_mag"].tolist()
-    phase = arrays["fr_phase"].tolist() if "fr_phase" in arrays and len(arrays["fr_phase"]) == len(freqs) else None
+    loaded_for_avg: list[tuple[list[float], list[float], Optional[list[float]]]] = []
+    for tr in chosen_list:
+        arrays = store.load_trace_arrays(tr.trace_id)
+        f_tr = arrays["fr_freqs"].tolist()
+        m_tr = arrays["fr_mag"].tolist()
+        p_tr = (
+            arrays["fr_phase"].tolist()
+            if "fr_phase" in arrays and len(arrays["fr_phase"]) == len(f_tr)
+            else None
+        )
+        loaded_for_avg.append((f_tr, m_tr, p_tr))
+
+    if len(loaded_for_avg) >= 2:
+        freqs, mags, avg_phase = average_fr_traces(loaded_for_avg)
+        phase: Optional[list[float]] = avg_phase if avg_phase else None
+    else:
+        freqs, mags, phase = loaded_for_avg[0]
 
     curve_id = payload.target_curve_id or session.selected_target_curve_id
     max_boost = payload.max_boost_db if payload.max_boost_db is not None else session.max_boost_db
+
+    # System-wide weakest-speaker target curve leveling
+    limiting_id: Optional[str] = None
+    limiting_label: Optional[str] = None
+    target_shift_db = 0.0
+    forced_offset: Optional[float] = None
+    if payload.use_weakest_speaker_leveling:
+        all_traces = store.list_traces(session_id)
+        specs: list[tuple[str, str, list[float], list[float], Optional[float], Optional[float]]] = []
+        for sch in session.channels:
+            sch_traces = [t for t in all_traces if t.channel_id == sch.id and t.has_fr]
+            sch_chosen = None
+            for st in (TraceStage.MMM_EQ, TraceStage.LP_TA_PASS2, TraceStage.LP_TA_PASS1, TraceStage.RAW):
+                m_st = [t for t in sch_traces if t.stage == st]
+                if m_st:
+                    sch_chosen = m_st[-1]
+                    break
+            if sch_chosen is not None:
+                if sch.id == channel.id:
+                    specs.append((sch.id, sch.label, freqs, mags, sch.dsp_state.hpf_hz or sch.min_safe_hz, sch.dsp_state.lpf_hz))
+                else:
+                    s_arrs = store.load_trace_arrays(sch_chosen.trace_id)
+                    if "fr_freqs" in s_arrs and "fr_mag" in s_arrs:
+                        specs.append((
+                            sch.id,
+                            sch.label,
+                            s_arrs["fr_freqs"].tolist(),
+                            s_arrs["fr_mag"].tolist(),
+                            sch.dsp_state.hpf_hz or sch.min_safe_hz,
+                            sch.dsp_state.lpf_hz,
+                        ))
+        if len(specs) >= 2:
+            plan = compute_weakest_speaker_target_shift(specs, target_curve_id=curve_id, max_boost_db=max_boost)
+            if plan is not None:
+                forced_offset = plan.system_offset_db
+                limiting_id = plan.limiting_channel_id
+                limiting_label = plan.limiting_channel_label
+                target_shift_db = plan.downward_shift_db
 
     eq_res = run_unsmoothed_eq_engine(
         frequencies_hz=freqs,
@@ -345,6 +424,7 @@ async def solve_unsmoothed_eq(
         lpf_hz=channel.dsp_state.lpf_hz,
         max_boost_db=max_boost,
         max_bands=payload.max_bands,
+        forced_target_offset_db=forced_offset,
     )
 
     band_dicts = [
@@ -404,6 +484,11 @@ async def solve_unsmoothed_eq(
         bands=[PeqBandDto(**bd) for bd in band_dicts],
         dsp_card=card,
         session=session,
+        traces_averaged=len(chosen_list),
+        limiting_channel_id=limiting_id,
+        limiting_channel_label=limiting_label,
+        target_shift_db=target_shift_db,
+        low_end_capped=eq_res.low_end_capped,
     )
 
 
@@ -452,6 +537,17 @@ async def solve_upper_crossovers(request: Request, session_id: str) -> SolveUppe
             mags = arrs.get("fr_mag", np.array([])).tolist()
 
         rec = solve_upper_crossover(ch, next_up, freqs, mags)
+        plot_data = None
+        if rec.electrical_lpf_hz is not None and rec.electrical_slope_db is not None:
+            plot_data = build_crossover_plot(
+                raw_frequencies_hz=freqs,
+                raw_magnitude_db=mags,
+                corner_hz=rec.electrical_lpf_hz,
+                electrical_slope_db=rec.electrical_slope_db,
+                electrical_type=rec.electrical_type or "Linkwitz-Riley",
+                kind="lpf",
+                target_corner_hz=(next_up.dsp_state.hpf_hz or rec.electrical_lpf_hz) if next_up else rec.electrical_lpf_hz,
+            )
         ch.dsp_state.lpf_hz = rec.electrical_lpf_hz
         ch.dsp_state.lpf_slope_db = rec.electrical_slope_db
         ch.dsp_state.lpf_type = rec.electrical_type
@@ -465,6 +561,7 @@ async def solve_upper_crossovers(request: Request, session_id: str) -> SolveUppe
                 electrical_slope_db=rec.electrical_slope_db,
                 electrical_type=rec.electrical_type,
                 notes=rec.notes,
+                plot=CrossoverPlotDto(**asdict(plot_data)) if plot_data is not None else None,
             )
         )
 
@@ -550,12 +647,14 @@ async def measure_phase(
         trigger_method=trigger_method,
         pass_number=pass_num,
     )
+    snr_check = _check_trace_snr(store, session, bundle, channel)
     return MeasureResponse(
         trace=trace,
         measurement_title=label,
         trigger_method=trigger_method,
         fr_points=len(bundle.frequency_response.frequencies_hz) if bundle.frequency_response else 0,
         peak_time_ms=trace.peak_time_ms,
+        snr_check=snr_check,
     )
 
 
@@ -579,11 +678,15 @@ async def solve_phase_alignment(request: Request, session_id: str) -> SolvePhase
             detail="Capture stationary-mic phase sweeps for at least 2 channels before solving phase alignment.",
         )
 
-    loaded: dict[str, tuple[list[float], list[float]]] = {}
+    loaded: dict[str, tuple[list[float], list[float], list[float]]] = {}
     for cid, tr in phase_traces.items():
         arrs = store.load_trace_arrays(tr.trace_id)
         if "fr_freqs" in arrs and "fr_phase" in arrs and len(arrs["fr_phase"]) > 0:
-            loaded[cid] = (arrs["fr_freqs"].tolist(), arrs["fr_phase"].tolist())
+            loaded[cid] = (
+                arrs["fr_freqs"].tolist(),
+                arrs["fr_phase"].tolist(),
+                arrs["fr_mag"].tolist() if "fr_mag" in arrs else [],
+            )
 
     intra_results: list[IntraPairPhaseResult] = []
     inter_results: list[InterPairPhaseResult] = []
@@ -598,8 +701,8 @@ async def solve_phase_alignment(request: Request, session_id: str) -> SolvePhase
         left = next((c for c in pchs if c.side == SpeakerSide.LEFT), None)
         right = next((c for c in pchs if c.side == SpeakerSide.RIGHT), None)
         if left and right and left.id in loaded and right.id in loaded:
-            lf, lp = loaded[left.id]
-            rf, rp = loaded[right.id]
+            lf, lp, _lm = loaded[left.id]
+            rf, rp, _rm = loaded[right.id]
             res = solve_intra_pair_phase(
                 pair_key=pk,
                 left_channel_id=left.id,
@@ -644,8 +747,8 @@ async def solve_phase_alignment(request: Request, session_id: str) -> SolvePhase
         if not low_rep or not high_rep:
             continue
         xover_hz = high_rep.dsp_state.hpf_hz or low_rep.dsp_state.lpf_hz or high_rep.min_safe_hz
-        lf, lp = loaded[low_rep.id]
-        hf, hp = loaded[high_rep.id]
+        lf, lp, lm = loaded[low_rep.id]
+        hf, hp, hm = loaded[high_rep.id]
         inter = solve_inter_pair_phase(
             lower_label=low_pk,
             upper_label=high_pk,
@@ -655,6 +758,8 @@ async def solve_phase_alignment(request: Request, session_id: str) -> SolvePhase
             upper_freqs_hz=hf,
             upper_phase_deg=hp,
             lower_channel_ids=[c.id for c in low_chs],
+            lower_mag_db=lm,
+            upper_mag_db=hm,
         )
         if inter is not None:
             inter_results.append(inter)
@@ -710,6 +815,10 @@ async def solve_phase_alignment(request: Request, session_id: str) -> SolvePhase
                 recommended_delay_tweak_ms=r.recommended_delay_tweak_ms,
                 target_channel_ids=r.target_channel_ids,
                 guidance=r.guidance,
+                sum_freqs_hz=r.sum_freqs_hz,
+                sum_before_db=r.sum_before_db,
+                sum_after_db=r.sum_after_db,
+                sum_gain_at_xo_db=r.sum_gain_at_xo_db,
             )
             for r in inter_results
         ],

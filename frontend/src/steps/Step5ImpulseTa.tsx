@@ -4,6 +4,7 @@ import {
   ChannelConfig,
   DspInstructionCard,
   EarCheckResult,
+  SnrCheckResult,
   TracePlotData,
   TraceRecord,
   TuningSession,
@@ -25,6 +26,8 @@ export function Step5ImpulseTa({ session, useMock, onSessionUpdate, onJumpToStep
   const [measuringId, setMeasuringId] = useState<string | null>(null);
   const [selectedPlot, setSelectedPlot] = useState<TracePlotData | null>(null);
   const [dspCard, setDspCard] = useState<DspInstructionCard | null>(null);
+  const [includeMidbass, setIncludeMidbass] = useState<boolean>(true);
+  const [snrResult, setSnrResult] = useState<SnrCheckResult | null>(null);
   const [earPair, setEarPair] = useState<string>("tweeter");
   const [earResult, setEarResult] = useState<EarCheckResult | null>(null);
   const [err, setErr] = useState<string | null>(null);
@@ -47,10 +50,11 @@ export function Step5ImpulseTa({ session, useMock, onSessionUpdate, onJumpToStep
         channel_id: ch.id,
         start_freq_hz: startFreq,
         end_freq_hz: ch.driver_type === "subwoofer" ? 250 : 20000,
-        level_dbfs: -15,
+        level_dbfs: -18,
         pass_number: passNum,
         use_mock: useMock,
       });
+      setSnrResult(res.snr_check || null);
       await loadTraces();
       const plot = await api.getTracePlot(session.session_id, res.trace.trace_id);
       setSelectedPlot(plot);
@@ -61,10 +65,12 @@ export function Step5ImpulseTa({ session, useMock, onSessionUpdate, onJumpToStep
     }
   };
 
-  const handleSolveTa = async () => {
+  const handleSolveTa = async (overrideIncludeMidbass?: boolean) => {
     setErr(null);
+    const inc = overrideIncludeMidbass ?? includeMidbass;
+    if (overrideIncludeMidbass === false) setIncludeMidbass(false);
     try {
-      const res = await api.solveImpulseTa(session.session_id, passNum);
+      const res = await api.solveImpulseTa(session.session_id, passNum, inc);
       setDspCard(res.dsp_card);
       onSessionUpdate(res.session);
     } catch (ex) {
@@ -84,8 +90,9 @@ export function Step5ImpulseTa({ session, useMock, onSessionUpdate, onJumpToStep
       <MicDisciplineBanner
         technique="Stationary Mic"
         muteOthers
-        volumeHint="High Volume (-15 dBFS) | Lower Xovers ON, Upper Xovers OFF"
-        instruction="Keep the mic completely stationary at the exact listening position. Ensure Lower Crossovers (HPF) are active and Upper Crossovers (LPF) are still OFF. Do NOT adjust Phase until Step 8 (after Step 6 EQ)."
+        volumeLockReminder
+        volumeHint="Moderate-to-Loud Comfortable Volume | Lower Xovers ON, Upper Xovers OFF"
+        instruction="Keep the mic stationary at the exact listening position. Align Tweeters & Midranges via Impulse Peak TA. Midbass impulse TA is optional (door reflections often blur low peaks—skip & keep Ruler Baseline if noisy). Subwoofers stay on Step 4 Ruler Baseline until Step 8 Crossover Summation."
       />
 
       <div className="card">
@@ -117,11 +124,18 @@ export function Step5ImpulseTa({ session, useMock, onSessionUpdate, onJumpToStep
             {err}
           </div>
         )}
+        {snrResult?.warning && (
+          <div className="banner warn" style={{ marginTop: "0.75rem" }}>
+            {snrResult.warning}
+          </div>
+        )}
 
         <div style={{ display: "flex", flexDirection: "column", gap: "0.6rem", marginTop: "0.85rem" }}>
           {session.channels.map((ch) => {
             const stageFilter = passNum === 1 ? "lp_ta_pass1" : "lp_ta_pass2";
             const tr = traces.filter((t) => t.channel_id === ch.id && t.stage === stageFilter).pop();
+            const isSub = ch.driver_type === "subwoofer";
+            const isMidbass = ch.driver_type === "midbass";
             return (
               <div
                 key={ch.id}
@@ -132,33 +146,63 @@ export function Step5ImpulseTa({ session, useMock, onSessionUpdate, onJumpToStep
                   background: "var(--bg-elevated)",
                   borderRadius: "8px",
                   border: "1px solid var(--border)",
+                  opacity: isSub || (isMidbass && !includeMidbass) ? 0.75 : 1,
                 }}
               >
                 <div>
                   <strong>{ch.label}</strong>{" "}
                   <span className="badge muted">Current Delay: {ch.dsp_state.delay_ms.toFixed(2)} ms</span>
-                  {tr && (
+                  {isSub && (
+                    <span className="badge ok" style={{ marginLeft: "0.4rem" }}>
+                      Ruler Baseline Kept (Fine-tuned in Step 8)
+                    </span>
+                  )}
+                  {isMidbass && !includeMidbass && (
+                    <span className="badge warn" style={{ marginLeft: "0.4rem" }}>
+                      Bypassed (Ruler Baseline Kept)
+                    </span>
+                  )}
+                  {tr && !isSub && (
                     <span className="badge ok" style={{ marginLeft: "0.4rem" }}>
                       {tr.label} ({tr.peak_time_ms?.toFixed(2) ?? "?"} ms)
                     </span>
                   )}
                 </div>
-                <button
-                  className="btn primary"
-                  disabled={measuringId !== null}
-                  onClick={() => handleMeasure(ch)}
-                >
-                  {measuringId === ch.id ? "Sweeping..." : `Sweep Pass ${passNum}`}
-                </button>
+                {isSub ? (
+                  <span className="muted" style={{ fontSize: "0.82rem" }}>
+                    No Impulse TA needed for Sub
+                  </span>
+                ) : (
+                  <button
+                    className="btn primary"
+                    disabled={measuringId !== null}
+                    onClick={() => handleMeasure(ch)}
+                  >
+                    {measuringId === ch.id ? "Sweeping..." : `Sweep Pass ${passNum}`}
+                  </button>
+                )}
               </div>
             );
           })}
         </div>
 
-        <div className="row" style={{ marginTop: "0.85rem" }}>
-          <button className="btn primary" onClick={handleSolveTa}>
-            Calculate Pass {passNum} Impulse Delays
-          </button>
+        <div className="row" style={{ marginTop: "0.85rem", justifyContent: "space-between" }}>
+          <div className="row">
+            <button className="btn primary" onClick={() => handleSolveTa()}>
+              Calculate Pass {passNum} Impulse Delays
+            </button>
+            <button className="btn" onClick={() => handleSolveTa(false)}>
+              Skip Blurred Midbass &amp; Keep Ruler Baseline
+            </button>
+          </div>
+          <label style={{ display: "inline-flex", alignItems: "center", gap: "0.4rem", fontSize: "0.84rem", cursor: "pointer" }}>
+            <input
+              type="checkbox"
+              checked={includeMidbass}
+              onChange={(e) => setIncludeMidbass(e.target.checked)}
+            />
+            Include Midbass in Impulse TA
+          </label>
         </div>
 
         <div style={{ marginTop: "0.85rem" }}>

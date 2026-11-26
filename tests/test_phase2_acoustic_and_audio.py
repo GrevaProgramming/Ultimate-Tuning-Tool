@@ -6,11 +6,17 @@ import numpy as np
 import pytest
 
 from backend.acoustic.crossovers import (
+    build_crossover_plot,
     estimate_natural_rolloff_db_per_oct,
     solve_lower_crossover,
 )
 from backend.acoustic.distortion import analyze_nearfield_distortion
-from backend.acoustic.safety import SafetyViolationError, validate_sweep_range
+from backend.acoustic.safety import (
+    SafetyViolationError,
+    validate_pink_noise_hpf,
+    validate_sweep_range,
+)
+from backend.acoustic.snr import LOW_SNR_WARNING, evaluate_snr
 from backend.acoustic.time_align import (
     compute_impulse_ta_pass,
     compute_ruler_delays,
@@ -127,3 +133,54 @@ def test_parse_calibration_file() -> None:
     assert info.min_freq_hz == 10.0
     assert info.max_freq_hz == 20000.0
     assert info.sensitivity_offset_db == -1.25
+
+
+def test_band_limited_pink_noise_hpf_and_safety() -> None:
+    rng = np.random.default_rng(7)
+    block = generate_signal_block(
+        SignalType.PINK_MONO,
+        frames=48000,
+        sample_rate=48000,
+        level_dbfs=-20.0,
+        rng=rng,
+        highpass_hz=600.0,
+    )
+    spec = np.abs(np.fft.rfft(block[:, 0])) ** 2
+    freqs = np.fft.rfftfreq(48000, d=1.0 / 48000.0)
+    sub_energy = float(np.mean(spec[(freqs >= 30.0) & (freqs <= 200.0)]))
+    pass_energy = float(np.mean(spec[(freqs >= 1200.0) & (freqs <= 4800.0)]))
+    assert 10.0 * np.log10(max(pass_energy, 1e-12) / max(sub_energy, 1e-12)) > 20.0
+
+    channels = build_topology_channels("3way_front_sub")
+    tw = next(c for c in channels if c.id == "FL_Tweeter")
+    mr = next(c for c in channels if c.id == "FL_Midrange")
+    assert validate_pink_noise_hpf(tw) == 600.0
+    assert validate_pink_noise_hpf(mr) == 100.0
+    with pytest.raises(SafetyViolationError):
+        validate_pink_noise_hpf(tw, highpass_hz=350.0)
+
+
+def test_snr_evaluation_and_mic_clipping_backoff() -> None:
+    freqs = np.geomspace(20.0, 20000.0, 200)
+    amb = np.full_like(freqs, 35.0)
+    quiet = np.full_like(freqs, 42.0)
+    loud = np.full_like(freqs, 68.0)
+
+    low_res = evaluate_snr(freqs.tolist(), quiet.tolist(), freqs.tolist(), amb.tolist())
+    assert low_res.passed is False
+    assert low_res.warning == LOW_SNR_WARNING
+
+    ok_res = evaluate_snr(freqs.tolist(), loud.tolist(), freqs.tolist(), amb.tolist())
+    assert ok_res.passed is True
+    assert ok_res.snr_margin_db is not None and ok_res.snr_margin_db >= 25.0
+
+    thd = 0.5 + (10.0 / (1.0 + (freqs / 65.0) ** 4))
+    norm_nf = analyze_nearfield_distortion(freqs.tolist(), thd.tolist(), DriverType.MIDBASS, 40.0, mic_clipped_backoff=False)
+    clip_nf = analyze_nearfield_distortion(freqs.tolist(), thd.tolist(), DriverType.MIDBASS, 40.0, mic_clipped_backoff=True)
+    assert clip_nf.recommended_hpf_hz > norm_nf.recommended_hpf_hz
+
+    mags = 82.0 - 12.0 * np.maximum(0.0, np.log2(75.0 / freqs))
+    plot = build_crossover_plot(freqs.tolist(), mags.tolist(), 80.0, 12, "Butterworth", kind="hpf")
+    assert plot is not None
+    assert len(plot.frequencies_hz) == len(plot.combined_acoustic_db) == len(plot.target_lr24_db)
+    assert plot.combined_acoustic_db[0] < plot.raw_db[0]
