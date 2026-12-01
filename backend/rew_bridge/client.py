@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import asyncio
 import time
 from typing import Any, Optional
 
@@ -46,6 +47,92 @@ def _is_pro_error(response: httpx.Response) -> bool:
     return "pro" in text and ("license" in text or "upgrade" in text or "required" in text)
 
 
+def sanitize_frequency_response(
+    freqs: list[float],
+    mags: list[float],
+    phases: list[float],
+) -> tuple[list[float], list[float], list[float], list[str]]:
+    """Validate frequency axis & magnitude/phase payloads and repair isolated glitches."""
+    n = min(len(freqs), len(mags))
+    if n < 16 or freqs[0] <= 0.0 or (freqs[n - 1] / max(freqs[0], 1e-6)) < 2.0:
+        raise RewApiError("Truncated or incomplete frequency axis received from REW.", status_code=422)
+
+    f_arr = np.asarray(freqs[:n], dtype=np.float64)
+    m_arr = np.asarray(mags[:n], dtype=np.float64)
+    if not np.all(np.isfinite(f_arr)) or not np.all(np.diff(f_arr) > 0):
+        raise RewApiError("Invalid non-monotonic or non-finite frequency axis received from REW.", status_code=422)
+
+    warnings: list[str] = []
+    finite_mask = np.isfinite(m_arr)
+    non_finite_count = int(np.sum(~finite_mask))
+    if non_finite_count > 0:
+        if (non_finite_count / float(n)) > 0.25 or int(np.sum(finite_mask)) < 8:
+            raise RewApiError("REW returned corrupted (NaN/Inf) measurement data.", status_code=422)
+        m_arr = m_arr.copy()
+        idx = np.arange(n, dtype=np.float64)
+        m_arr[~finite_mask] = np.interp(idx[~finite_mask], idx[finite_mask], m_arr[finite_mask])
+        warnings.append(f"Interpolated {non_finite_count} non-finite magnitude sample(s) from neighboring bins.")
+        record_event(
+            "rew_bridge",
+            "trace_sanitized",
+            {"non_finite_mag_count": non_finite_count, "points": n},
+            level="WARN",
+        )
+
+    # Clamp extreme ultra-narrow bumped-mic transient spikes (> +22 dB above local 1/3-oct median across <= 4 bins)
+    clamped_bins = 0
+    local_med = np.empty_like(m_arr)
+    inv_cbrt2 = 2.0 ** (-1.0 / 6.0)
+    cbrt2 = 2.0 ** (1.0 / 6.0)
+    for i in range(n):
+        lo_idx = int(np.searchsorted(f_arr, f_arr[i] * inv_cbrt2, side="left"))
+        hi_idx = int(np.searchsorted(f_arr, f_arr[i] * cbrt2, side="right"))
+        if hi_idx - lo_idx < 3:
+            lo_idx = max(0, i - 3)
+            hi_idx = min(n, i + 4)
+        local_med[i] = float(np.median(m_arr[lo_idx:hi_idx]))
+
+    spike_mask = m_arr > (local_med + 22.0)
+    if np.any(spike_mask):
+        i = 0
+        m_clean = m_arr.copy()
+        while i < n:
+            if not spike_mask[i]:
+                i += 1
+                continue
+            j = i
+            while j < n and spike_mask[j]:
+                j += 1
+            if (j - i) <= 4:
+                m_clean[i:j] = local_med[i:j]
+                clamped_bins += (j - i)
+            i = j
+        if clamped_bins > 0:
+            m_arr = m_clean
+            warnings.append(f"Clamped {clamped_bins} bumped-mic transient spike bin(s) (> +22 dB over local median).")
+            record_event(
+                "rew_bridge",
+                "bumped_mic_spike_sanitized",
+                {"clamped_bins": clamped_bins, "points": n},
+                level="WARN",
+            )
+
+    out_phases: list[float] = []
+    if len(phases) >= n:
+        p_arr = np.asarray(phases[:n], dtype=np.float64)
+        p_fin = np.isfinite(p_arr)
+        p_bad = int(np.sum(~p_fin))
+        if p_bad > 0:
+            if (p_bad / float(n)) > 0.25 or int(np.sum(p_fin)) < 8:
+                raise RewApiError("REW returned corrupted (NaN/Inf) phase data.", status_code=422)
+            p_arr = p_arr.copy()
+            idx = np.arange(n, dtype=np.float64)
+            p_arr[~p_fin] = np.interp(idx[~p_fin], idx[p_fin], p_arr[p_fin])
+        out_phases = p_arr.tolist()
+
+    return f_arr.tolist(), m_arr.tolist(), out_phases, warnings
+
+
 class RewApiClient:
     """Typed asynchronous wrapper around REW's local REST API."""
 
@@ -79,20 +166,56 @@ class RewApiClient:
             raise RuntimeError("RewApiClient must be used as an async context manager ('async with').")
         return self._client
 
+    async def _get_with_retry(
+        self,
+        path: str,
+        params: Optional[dict[str, Any]] = None,
+        retries: int = 2,
+    ) -> httpx.Response:
+        """Issue an idempotent GET request with bounded retries on timeouts, disconnects, or HTTP 503."""
+        backoff_s = 0.02 if self._transport is not None else 0.25
+        last_exc: Optional[Exception] = None
+        for attempt in range(retries + 1):
+            try:
+                resp = await self.client.get(path, params=params)
+                if resp.status_code == 503 and attempt < retries:
+                    record_event(
+                        "rew_bridge",
+                        "http_retry",
+                        {"path": path, "attempt": attempt + 1, "reason": "http_503"},
+                        level="WARN",
+                    )
+                    await asyncio.sleep(backoff_s * (attempt + 1))
+                    continue
+                return resp
+            except (httpx.TimeoutException, httpx.ConnectError, httpx.RemoteProtocolError) as exc:
+                last_exc = exc
+                if attempt >= retries:
+                    raise
+                record_event(
+                    "rew_bridge",
+                    "http_retry",
+                    {"path": path, "attempt": attempt + 1, "reason": type(exc).__name__},
+                    level="WARN",
+                )
+                await asyncio.sleep(backoff_s * (attempt + 1))
+        assert last_exc is not None
+        raise last_exc
+
     async def get_version(self) -> dict[str, Any]:
-        resp = await self.client.get("/version")
+        resp = await self._get_with_retry("/version")
         resp.raise_for_status()
         return dict(resp.json())
 
     async def get_openapi_spec(self) -> Optional[dict[str, Any]]:
         for path in ("/doc.json", "/openapi.json", "/swagger.json"):
-            resp = await self.client.get(path)
+            resp = await self._get_with_retry(path)
             if resp.status_code == 200:
                 return dict(resp.json())
         return None
 
     async def list_measurements(self) -> list[MeasurementSummary]:
-        resp = await self.client.get("/measurements")
+        resp = await self._get_with_retry("/measurements")
         resp.raise_for_status()
         payload = resp.json()
 
@@ -132,7 +255,7 @@ class RewApiClient:
         return results
 
     async def get_measurement(self, measurement_id: str) -> MeasurementSummary:
-        resp = await self.client.get(f"/measurements/{measurement_id}")
+        resp = await self._get_with_retry(f"/measurements/{measurement_id}")
         resp.raise_for_status()
         item = resp.json()
         return MeasurementSummary(
@@ -191,7 +314,7 @@ class RewApiClient:
     ) -> FrequencyResponseData:
         """Fetch raw (default smoothing='None') magnitude and phase arrays."""
         params: dict[str, Any] = {"unit": unit, "smoothing": smoothing}
-        resp = await self.client.get(f"/measurements/{measurement_id}/frequency-response", params=params)
+        resp = await self._get_with_retry(f"/measurements/{measurement_id}/frequency-response", params=params)
         resp.raise_for_status()
         data = resp.json()
 
@@ -220,6 +343,7 @@ class RewApiClient:
             ppo=ppo,
             freq_step_hz=freq_step,
         )
+        freqs, magnitudes, phases, _ = sanitize_frequency_response(freqs, magnitudes, phases)
         return FrequencyResponseData(
             frequencies_hz=freqs,
             magnitude_db=magnitudes,
@@ -239,7 +363,7 @@ class RewApiClient:
     ) -> ImpulseResponseData:
         """Fetch impulse response samples and timing metadata."""
         params = {"unit": unit, "normalised": str(normalised).lower()}
-        resp = await self.client.get(f"/measurements/{measurement_id}/impulse-response", params=params)
+        resp = await self._get_with_retry(f"/measurements/{measurement_id}/impulse-response", params=params)
         resp.raise_for_status()
         data = resp.json()
 
@@ -287,7 +411,7 @@ class RewApiClient:
     ) -> DistortionData:
         """Fetch harmonic distortion table (THD and individual harmonics)."""
         params = {"unit": unit, "ppo": ppo}
-        resp = await self.client.get(f"/measurements/{measurement_id}/distortion", params=params)
+        resp = await self._get_with_retry(f"/measurements/{measurement_id}/distortion", params=params)
         resp.raise_for_status()
         try:
             return parse_distortion_payload(resp.json())
@@ -348,6 +472,17 @@ class RewApiClient:
             raise RewProRequiredError(
                 "Automated sweep triggering via REST API requires REW Pro.",
                 resp.status_code,
+            )
+        if resp.status_code == 409 or "maximum number of measurements" in (resp.text or "").lower():
+            record_event(
+                "rew_bridge",
+                "max_measurements_limit",
+                {"endpoint": "POST /measure/command", "status_code": resp.status_code},
+                level="WARN",
+            )
+            raise RewApiError(
+                "REW reached its maximum measurement limit. Clear old measurements in REW and retry.",
+                status_code=409,
             )
         resp.raise_for_status()
         return dict(resp.json()) if resp.content else {}
@@ -436,7 +571,7 @@ class RewApiClient:
     # ---- RTA / Moving Mic Method (MMM) endpoints ----
 
     async def get_rta_status(self) -> dict[str, Any]:
-        resp = await self.client.get("/rta/status")
+        resp = await self._get_with_retry("/rta/status")
         resp.raise_for_status()
         return dict(resp.json())
 
@@ -480,7 +615,7 @@ class RewApiClient:
 
     async def get_rta_captured_data(self) -> Optional[FrequencyResponseData]:
         """Fetch latest RTA spectrum FR data, or None if REW reports no data yet."""
-        resp = await self.client.get("/rta/captured-data")
+        resp = await self._get_with_retry("/rta/captured-data")
         resp.raise_for_status()
         data = resp.json()
         if not isinstance(data, dict):
@@ -508,6 +643,7 @@ class RewApiClient:
             ppo=ppo,
             freq_step_hz=freq_step,
         )
+        freqs, magnitudes, phases, _ = sanitize_frequency_response(freqs, magnitudes, phases)
         return FrequencyResponseData(
             frequencies_hz=freqs,
             magnitude_db=magnitudes,

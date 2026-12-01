@@ -195,7 +195,8 @@ def create_app(config: Optional[AppConfig] = None) -> FastAPI:
 
     @app.get("/api/rew/status", response_model=RewDetectionStatus)
     async def get_rew_status() -> RewDetectionStatus:
-        return await check_rew_status(app.state.config)
+        transport = getattr(app.state, "rew_transport", None)
+        return await check_rew_status(app.state.config, transport=transport)
 
     @app.post("/api/rew/path", response_model=RewDetectionStatus)
     async def set_rew_path(payload: RewPathUpdateRequest) -> RewDetectionStatus:
@@ -204,12 +205,14 @@ def create_app(config: Optional[AppConfig] = None) -> FastAPI:
             raise HTTPException(status_code=400, detail=f"Executable not found: {exe}")
         app.state.config.rew_executable_path = str(exe.resolve())
         save_config(app.state.config)
-        return await check_rew_status(app.state.config, persist_if_discovered=False)
+        transport = getattr(app.state, "rew_transport", None)
+        return await check_rew_status(app.state.config, persist_if_discovered=False, transport=transport)
 
     @app.post("/api/rew/launch", response_model=RewDetectionStatus)
     async def launch_rew() -> RewDetectionStatus:
+        transport = getattr(app.state, "rew_transport", None)
         try:
-            return await ensure_rew_running(app.state.config, launch_if_needed=True)
+            return await ensure_rew_running(app.state.config, launch_if_needed=True, transport=transport)
         except RewNotFoundError as exc:
             raise HTTPException(status_code=404, detail=str(exc)) from exc
         except RewVersionUnsupportedError as exc:

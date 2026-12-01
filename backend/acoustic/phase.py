@@ -3,9 +3,12 @@
 from __future__ import annotations
 
 from dataclasses import dataclass, field
+import math
 from typing import Optional
 
 import numpy as np
+
+from backend.acoustic.crossovers import _filter_response_db
 
 
 @dataclass(slots=True)
@@ -40,6 +43,9 @@ class InterPairPhaseResult:
     sum_before_db: list[float] = field(default_factory=list)
     sum_after_db: list[float] = field(default_factory=list)
     sum_gain_at_xo_db: float = 0.0
+    geometric_null_detected: bool = False
+    geometric_null_freq_hz: Optional[float] = None
+    geometric_null_warning: Optional[str] = None
 
 
 @dataclass(slots=True)
@@ -62,6 +68,8 @@ class ApfRecommendation:
     rms_phase_error_before_deg: float
     rms_phase_error_after_deg: float
     linear_delay_stripped_ms: float
+    beneficial: bool = True
+    peak_group_delay_ms: float = 0.0
     frequencies_hz: list[float] = field(default_factory=list)
     phase_diff_before_deg: list[float] = field(default_factory=list)
     phase_diff_after_deg: list[float] = field(default_factory=list)
@@ -193,6 +201,66 @@ def solve_intra_pair_phase(
     )
 
 
+def detect_geometric_crossover_null(
+    freqs_hz: list[float],
+    mag_db: list[float],
+    crossover_hz: float,
+    min_dip_db: float = 9.0,
+    role: str = "upper",
+) -> tuple[bool, Optional[float], float]:
+    """Detect an unfixable single-driver SBIR/geometric dip inside crossover_hz ± ~1/3 oct."""
+    if not freqs_hz or not mag_db or len(freqs_hz) != len(mag_db) or crossover_hz <= 0.0:
+        return False, None, 0.0
+
+    f = np.asarray(freqs_hz, dtype=np.float64)
+    m = np.asarray(mag_db, dtype=np.float64)
+    finite = np.isfinite(f) & np.isfinite(m) & (f > 0.0)
+    if int(np.sum(finite)) < 16:
+        return False, None, 0.0
+    f = f[finite]
+    m = m[finite]
+
+    # Compensate for the expected LR24 crossover skirt so monotonic HPF/LPF knees stay flat
+    # while true geometric/SBIR dips right on top of the crossover remain clearly exposed.
+    kind = "lpf" if role == "lower" else "hpf"
+    xo_skirt_db = np.maximum(-30.0, _filter_response_db(f, float(crossover_hz), 24, "Linkwitz-Riley", kind))
+    m_comp = m - xo_skirt_db
+
+    xo_lo = crossover_hz * 0.78
+    xo_hi = crossover_hz * 1.28
+    in_band = np.where((f >= xo_lo) & (f <= xo_hi))[0]
+    if len(in_band) == 0:
+        return False, None, 0.0
+
+    # Sample up to 24 candidate center bins across the crossover zone and measure V/U valley depth
+    best_dip = 0.0
+    best_freq: Optional[float] = None
+    step = max(1, len(in_band) // 24)
+    for idx in in_band[::step]:
+        fc = float(f[idx])
+        c_mask = (f >= fc * 0.94) & (f <= fc * 1.06)
+        l_mask = (f >= fc / 1.48) & (f <= fc / 1.25)
+        r_mask = (f >= fc * 1.25) & (f <= fc * 1.48)
+        if not (np.any(c_mask) and np.any(l_mask) and np.any(r_mask)):
+            continue
+        m_c = float(np.median(m_comp[c_mask]))
+        m_l = float(np.median(m_comp[l_mask]))
+        m_r = float(np.median(m_comp[r_mask]))
+        if min(m_l, m_r) - m_c < 4.0:
+            continue
+        bridge = 0.5 * (m_l + m_r)
+        dip = bridge - m_c
+        if dip > best_dip:
+            best_dip = dip
+            local_idxs = np.where(c_mask)[0]
+            min_idx = int(local_idxs[int(np.argmin(m_comp[local_idxs]))])
+            best_freq = float(f[min_idx])
+
+    if best_freq is not None and best_dip >= min_dip_db:
+        return True, round(best_freq, 1), round(best_dip, 1)
+    return False, None, round(best_dip, 1)
+
+
 def solve_inter_pair_phase(
     lower_label: str,
     upper_label: str,
@@ -232,6 +300,37 @@ def solve_inter_pair_phase(
     else:
         m_hi = np.ones_like(grid)
 
+    geo_null_detected = False
+    geo_null_freq: Optional[float] = None
+    geo_null_warning: Optional[str] = None
+    affected_label = lower_label
+    if lower_mag_db and len(lower_mag_db) == len(lower_freqs_hz):
+        hit_lo, f_lo_null, dip_lo = detect_geometric_crossover_null(
+            lower_freqs_hz, lower_mag_db, crossover_hz, role="lower"
+        )
+    else:
+        hit_lo, f_lo_null, dip_lo = False, None, 0.0
+    if upper_mag_db and len(upper_mag_db) == len(upper_freqs_hz):
+        hit_hi, f_hi_null, dip_hi = detect_geometric_crossover_null(
+            upper_freqs_hz, upper_mag_db, crossover_hz, role="upper"
+        )
+    else:
+        hit_hi, f_hi_null, dip_hi = False, None, 0.0
+
+    if hit_lo or hit_hi:
+        geo_null_detected = True
+        if hit_hi and (not hit_lo or dip_hi >= dip_lo):
+            geo_null_freq = f_hi_null
+            affected_label = upper_label
+        else:
+            geo_null_freq = f_lo_null
+            affected_label = lower_label
+        freq_str = f" (~{geo_null_freq:.0f} Hz on {affected_label})" if geo_null_freq else ""
+        geo_null_warning = (
+            f"Geometric null detected in crossover range{freq_str} — phase/polarity adjustments cannot fix this; "
+            f"try shifting the crossover frequency up or down."
+        )
+
     # Allow wider delay window (half-period at low crossover frequencies, capped at 6 ms)
     max_delay = min(6.0, max(0.5, 500.0 / max(crossover_hz, 40.0)))
     invert, delay_ms, err_before, err_after = _evaluate_candidate_delay_and_polarity(
@@ -247,6 +346,14 @@ def solve_inter_pair_phase(
     sum_after = 20.0 * np.log10(np.maximum(np.abs(z_lo_after + z_hi), 1e-6))
     sum_gain_db = round(float(np.mean(sum_after) - np.mean(sum_before)), 2)
 
+    # Avoid bogus polarity flips / delay shifts when chasing a single-driver geometric dip with <1.5 dB real gain
+    if geo_null_detected and sum_gain_db < 1.5 and (invert or abs(delay_ms) >= 0.02):
+        invert = False
+        delay_ms = 0.0
+        err_after = err_before
+        sum_after = sum_before
+        sum_gain_db = 0.0
+
     actions: list[str] = []
     if invert:
         actions.append(f"Invert polarity on {lower_label}")
@@ -260,6 +367,8 @@ def solve_inter_pair_phase(
             f"(cuts crossover phase delta from {err_before:.1f}° to {err_after:.1f}°; "
             f"{sum_gain_db:+.1f} dB summed SPL gain)."
         )
+    if geo_null_warning:
+        guidance = f"{guidance} {geo_null_warning}"
 
     return InterPairPhaseResult(
         lower_label=lower_label,
@@ -275,6 +384,9 @@ def solve_inter_pair_phase(
         sum_before_db=np.round(sum_before, 2).tolist(),
         sum_after_db=np.round(sum_after, 2).tolist(),
         sum_gain_at_xo_db=sum_gain_db,
+        geometric_null_detected=geo_null_detected,
+        geometric_null_freq_hz=geo_null_freq,
+        geometric_null_warning=geo_null_warning,
     )
 
 
@@ -329,6 +441,7 @@ def optimize_lr_apf(
     base_delay_ms = round(float(base_slope / 0.36), 3)
     residual_before = _wrap_deg(raw_diff - (base_c0 + base_slope * grid))
     rms_before = float(np.sqrt(np.mean(residual_before**2)))
+    base_coherence = float(np.mean(np.cos(np.deg2rad(residual_before))))
 
     # Search 1st-order & 2nd-order APF applied to Left (+apf) or Right (-apf),
     # stripping residual linear delay jointly so localized APF bends aren't masked by OLS tilt.
@@ -336,7 +449,7 @@ def optimize_lr_apf(
     q_candidates = (0.5, 0.71, 1.0, 1.5, 2.5, 4.0)
 
     best_rms = rms_before
-    best_cfg: Optional[tuple[str, int, float, Optional[float], float, np.ndarray, np.ndarray]] = None
+    best_cfg: Optional[tuple[str, int, float, Optional[float], float, float, np.ndarray, np.ndarray]] = None
 
     def _eval_candidate(
         target_id: str,
@@ -350,13 +463,26 @@ def optimize_lr_apf(
         delay_ms = float(slope / 0.36)
         if abs(delay_ms) > 2.5:
             return
+        peak_gd_ms = (
+            1000.0 / (math.pi * max(fc, 1.0))
+            if order == 1
+            else (1000.0 * (2.0 * float(q_val or 0.71))) / (math.pi * max(fc, 1.0))
+        )
+        if peak_gd_ms > 12.0:
+            return
         cand_after = _wrap_deg(adjusted - (c0 + slope * grid))
+        cand_before = _wrap_deg(raw_diff - (c0 + slope * grid))
+        rms_true_before = float(np.sqrt(np.mean(cand_before**2)))
+        true_before_coh = float(np.mean(np.cos(np.deg2rad(cand_before))))
+        cand_coh = float(np.mean(np.cos(np.deg2rad(cand_after))))
+        if cand_coh <= max(base_coherence, true_before_coh) + 0.02:
+            return
         rms = float(np.sqrt(np.mean(cand_after**2)))
+        if rms >= 75.0 or (rms_true_before - rms) < 5.0:
+            return
         if rms < best_rms:
             best_rms = rms
-            # Compute before-APF residual at the true stripped linear delay for fair comparison
-            cand_before = _wrap_deg(raw_diff - (c0 + slope * grid))
-            best_cfg = (target_id, order, fc, q_val, round(delay_ms, 3), cand_before, cand_after)
+            best_cfg = (target_id, order, fc, q_val, round(delay_ms, 3), round(peak_gd_ms, 2), cand_before, cand_after)
 
     for fc in fc_candidates:
         phi1 = first_order_apf_phase_deg(grid, float(fc))
@@ -378,16 +504,18 @@ def optimize_lr_apf(
             rms_phase_error_before_deg=round(rms_before, 1),
             rms_phase_error_after_deg=round(rms_before, 1),
             linear_delay_stripped_ms=base_delay_ms,
+            beneficial=False,
+            peak_group_delay_ms=0.0,
             frequencies_hz=np.round(grid, 2).tolist(),
             phase_diff_before_deg=np.round(residual_before, 2).tolist(),
             phase_diff_after_deg=np.round(residual_before, 2).tolist(),
             guidance=(
-                f"Post-EQ L/R residual phase mismatch is already low ({rms_before:.1f}° RMS after stripping "
-                f"{base_delay_ms:+.2f} ms linear delay). No All-Pass Filter needed."
+                f"No beneficial APF found — bypassed is better (residual L/R phase RMS {rms_before:.1f}° "
+                f"after stripping {base_delay_ms:+.2f} ms linear delay; an APF would not cleanly improve L/R coherence or group delay)."
             ),
         )
 
-    target_id, order, fc_hz, q_opt, stripped_ms, best_before, best_after = best_cfg
+    target_id, order, fc_hz, q_opt, stripped_ms, peak_gd_ms, best_before, best_after = best_cfg
     rms_true_before = float(np.sqrt(np.mean(best_before**2)))
     q_text = f", Q={q_opt:.2f}" if q_opt is not None else ""
     return ApfRecommendation(
@@ -399,13 +527,15 @@ def optimize_lr_apf(
         rms_phase_error_before_deg=round(rms_true_before, 1),
         rms_phase_error_after_deg=round(best_rms, 1),
         linear_delay_stripped_ms=stripped_ms,
+        beneficial=True,
+        peak_group_delay_ms=peak_gd_ms,
         frequencies_hz=np.round(grid, 2).tolist(),
         phase_diff_before_deg=np.round(best_before, 2).tolist(),
         phase_diff_after_deg=np.round(best_after, 2).tolist(),
         guidance=(
             f"Apply {order}{'st' if order == 1 else 'nd'}-order All-Pass Filter on {target_id} at "
             f"{fc_hz:.1f} Hz{q_text} (drops localized L-R phase error from {rms_true_before:.1f}° to {best_rms:.1f}° RMS "
-            f"after stripping {stripped_ms:+.2f} ms linear delay)."
+            f"after stripping {stripped_ms:+.2f} ms linear delay; peak group delay +{peak_gd_ms:.2f} ms)."
         ),
     )
 

@@ -160,13 +160,14 @@ def detect_sweep_safety_issues(
                 low_thd_spike = True
 
         attenuation_db = (pb_spl - below_spl) if below_spl is not None else None
+        min_atten_db = 2.5 if channel.driver_type == DriverType.SUBWOOFER else 6.0
         noise_masked = ambient_noise_floor_db is not None and (
-            (pb_spl - ambient_noise_floor_db) < 12.0
-            or (below_spl is not None and below_spl <= ambient_noise_floor_db + 8.0)
+            (pb_spl - ambient_noise_floor_db) < 15.0
+            or (below_spl is not None and below_spl <= ambient_noise_floor_db + 11.0)
         )
         if not noise_masked and (
-            (attenuation_db is not None and attenuation_db < 6.0)
-            or (low_thd_spike and (attenuation_db is None or attenuation_db < 10.0))
+            (attenuation_db is not None and attenuation_db < min_atten_db)
+            or (low_thd_spike and (attenuation_db is None or attenuation_db < (min_atten_db + 4.0)))
         ):
             report.missing_starter_hpf = True
             report.warnings.append(

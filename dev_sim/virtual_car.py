@@ -355,6 +355,11 @@ class VirtualCar:
                 continue
             cabin_db += spike.gain_db * np.exp(-0.5 * ((freqs - spike.freq_hz) / max(spike.bandwidth_hz, 2.0)) ** 2)
 
+        if driver.channel_id in self.cabin.apf_phase_chaos_channels:
+            # Multi-wrap non-minimum-phase cabin reflections that 1st/2nd-order APFs cannot improve
+            logf = np.log2(np.maximum(freqs, 20.0) / 100.0)
+            non_min_phase_deg += 155.0 * np.sin(3.4 * logf) + 115.0 * np.cos(8.7 * logf)
+
         total_db = driver.sensitivity_db + lf_db + hf_db + breakup_db + cabin_db
         mag = np.power(10.0, total_db / 20.0)
 
@@ -569,6 +574,14 @@ class VirtualCar:
             if ov.inject_inf and len(mags) > 12:
                 mags = mags.copy()
                 mags[12] = float("inf")
+            if ov.bumped_mic_spike and len(mags) > 80:
+                mags = mags.copy()
+                sp_idx = min(len(mags) - 5, max(40, len(mags) // 2))
+                mags[sp_idx : sp_idx + 2] += 30.0
+            if ov.truncated_axis and len(mags) > 10:
+                freqs = freqs[:10]
+                mags = mags[:10]
+                phase_deg = phase_deg[:10]
 
         clipped = any(ov.clip_nearfield for ov in ovs)
         headroom_db = 0.0 if clipped else 6.5

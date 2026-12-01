@@ -26,6 +26,7 @@ from dev_sim.faults import (
     CabinSpikeSpec,
     DspConstraintSpec,
     HumanChaosSpec,
+    ProtocolFaultSpec,
     SimScenarioConfig,
     TraceOverrideSpec,
 )
@@ -65,6 +66,24 @@ def generate_fuzz_scenarios(count: int, seed: int = 42) -> list[SimScenarioConfi
     topologies = ("3way_front_sub", "2way_front_sub", "2way_front")
     target_curves = tuple(c.id for c in list_target_curves())
     sub_xo_choices: list[Optional[float]] = [None, 50.0, 80.0, 120.0]
+    cal_modes: tuple[
+        Literal[
+            "valid_90deg",
+            "comma_delimited",
+            "corrupt_sens",
+            "out_of_range",
+            "malformed",
+            "double_cal_rew",
+        ],
+        ...,
+    ] = (
+        "valid_90deg",
+        "comma_delimited",
+        "corrupt_sens",
+        "out_of_range",
+        "malformed",
+        "double_cal_rew",
+    )
     scenarios: list[SimScenarioConfig] = []
 
     for i in range(count):
@@ -141,6 +160,27 @@ def generate_fuzz_scenarios(count: int, seed: int = 42) -> list[SimScenarioConfi
                 bandwidth_hz=round(rng.uniform(12.0, 24.0), 1),
             )
         ]
+
+        # High-Q panel resonance (+8 to +14 dB, Q 6-12) adjacent to tight -15 to -24 dB null (35%)
+        if rng.random() < 0.35:
+            res_freq = round(rng.uniform(420.0, 2600.0), 1)
+            res_q = rng.uniform(6.0, 12.0)
+            res_bw = round(max(12.0, res_freq / (2.355 * res_q)), 1)
+            spikes.append(
+                CabinSpikeSpec(
+                    freq_hz=res_freq,
+                    gain_db=round(rng.uniform(8.0, 14.0), 1),
+                    bandwidth_hz=res_bw,
+                )
+            )
+            nulls.append(
+                CabinNullSpec(
+                    freq_hz=round(res_freq * rng.uniform(1.08, 1.14), 1),
+                    depth_db=round(rng.uniform(15.0, 24.0), 1),
+                    bandwidth_hz=round(max(6.0, res_bw * 0.75), 1),
+                )
+            )
+
         quant = DspConstraintSpec(
             freq_step_hz=5.0 if rng.random() < 0.35 else None,
             delay_step_ms=0.1 if rng.random() < 0.35 else None,
@@ -158,6 +198,51 @@ def generate_fuzz_scenarios(count: int, seed: int = 42) -> list[SimScenarioConfi
                 )
             )
             expected["expect_nearfield_clip"] = True
+
+        # Bumped-mic transient spikes & isolated NaN/Inf glitches during MMM sweeps (25%)
+        if rng.random() < 0.25 and drivers:
+            glitch_drv = rng.choice(drivers)
+            overrides.append(
+                TraceOverrideSpec(
+                    channel_id=glitch_drv.channel_id,
+                    stage="mmm_eq",
+                    bumped_mic_spike=True,
+                    inject_nan=(i % 2 == 0),
+                    inject_inf=(i % 2 == 1),
+                )
+            )
+
+        # Geometry-induced single-driver crossover null (~35%; measurable above noise floor when <= 55 dB)
+        if rng.random() < 0.35:
+            geo_target = "midbass" if (i % 2 == 0) else "tweeter"
+            expected["inject_geo_xo_null_target"] = geo_target
+            if noise_floor <= 55.0:
+                expected["expect_geometric_xo_null"] = True
+
+        # Non-minimum-phase multi-wrap APF chaos (~25%)
+        apf_chaos_chs: list[str] = []
+        if rng.random() < 0.25 and drivers:
+            chaos_drv = next((d for d in drivers if d.side == "left"), drivers[0])
+            apf_chaos_chs.append(chaos_drv.channel_id)
+            expected["expect_apf_no_harm"] = True
+
+        # Staged REW handshake chaos & transient GET timeout/disconnect (~25%)
+        rew_handshake_chaos = rng.random() < 0.25
+        protocol_faults = ProtocolFaultSpec()
+        if rew_handshake_chaos:
+            protocol_faults.startup_connect_refused_count = rng.randint(1, 2)
+            protocol_faults.startup_503_count = rng.randint(1, 2)
+            if i % 2 == 0:
+                protocol_faults.timeout_endpoints = {"/measurements": 1}
+            else:
+                protocol_faults.disconnect_endpoints = {"/rta/captured-data": 1}
+
+        cal_fuzz_mode = cal_modes[i % len(cal_modes)]
+        if cal_fuzz_mode == "double_cal_rew":
+            protocol_faults.rew_already_has_cal = True
+            expected["expect_no_double_cal"] = True
+        elif cal_fuzz_mode in ("out_of_range", "malformed"):
+            expected["expect_cal_rejected"] = True
 
         has_sub_and_mb = any(d.driver_type == "subwoofer" for d in drivers) and any(
             d.driver_type == "midbass" for d in drivers
@@ -187,6 +272,8 @@ def generate_fuzz_scenarios(count: int, seed: int = 42) -> list[SimScenarioConfi
             sub_align_xo_override_hz=sub_xo_override,
             skip_starter_hpf=skip_hpf,
             wrong_speaker_mute_test=wrong_spk,
+            cal_fuzz_mode=cal_fuzz_mode,
+            rew_handshake_chaos=rew_handshake_chaos,
         )
 
         scenarios.append(
@@ -202,9 +289,11 @@ def generate_fuzz_scenarios(count: int, seed: int = 42) -> list[SimScenarioConfi
                     ambient_noise_floor_db=noise_floor,
                     nulls=nulls,
                     reflection_spikes=spikes,
+                    apf_phase_chaos_channels=apf_chaos_chs,
                 ),
                 dsp_constraints=quant,
                 trace_overrides=overrides,
+                protocol_faults=protocol_faults,
                 human_chaos=chaos,
                 expected=expected,
             )
@@ -315,16 +404,67 @@ async def _run_scenario_inside_app(scenario: SimScenarioConfig) -> GradeReport:
                 )
                 gs_resp.raise_for_status()
 
-                # Step 1: Mic calibration
+                # Step 1a: Optional REW handshake recovery verification (staged 503 + connection refused)
+                if scenario.human_chaos.rew_handshake_chaos:
+                    launch_resp = await client.post("/api/rew/launch")
+                    launch_resp.raise_for_status()
+                    if launch_resp.json().get("api_reachable"):
+                        obs["rew_handshake_recovered"] = True
+
+                # Step 1: Mic calibration (including malformed / out-of-range / double-cal chaos)
                 if not scenario.skip_cal_file:
+                    cal_mode = scenario.human_chaos.cal_fuzz_mode or "valid_90deg"
+                    obs["cal_fuzz_mode"] = cal_mode
+                    cal_payloads = {
+                        "valid_90deg": (
+                            "umik1_90deg_sim.cal",
+                            "Sens Factor = -0.45 dB\n* 90 deg calibration\n10.0 -1.2\n100.0 0.0\n1000.0 0.1\n10000.0 -1.6\n20000.0 -3.2\n",
+                        ),
+                        "comma_delimited": (
+                            "umik1_csv.cal",
+                            "20.0,-1.5\n100.0,0.0\n1000.0,0.5\n12000.0,-2.0\n",
+                        ),
+                        "corrupt_sens": (
+                            "corrupt_sens.cal",
+                            "Sens Factor = GARBAGE dB\n20.0 -0.5\n500.0 0.1\n10000.0 -1.0\n",
+                        ),
+                        "out_of_range": (
+                            "narrow_band.cal",
+                            "20.0 0.0\n500.0 0.2\n1200.0 -0.3\n",
+                        ),
+                        "malformed": (
+                            "malformed.cal",
+                            "* broken cal\nbad line here\n100.0 NaN\n1000.0 95.0\n",
+                        ),
+                        "double_cal_rew": (
+                            "umik1_double_guard.cal",
+                            "Sens Factor = -0.45 dB\n20.0 -0.4\n100.0 0.0\n1000.0 0.0\n10000.0 -0.8\n20000.0 -1.8\n",
+                        ),
+                    }
+                    c_name, c_body = cal_payloads.get(cal_mode, cal_payloads["valid_90deg"])
                     cal_resp = await client.post(
                         f"/api/sessions/{sid}/calibration",
-                        json={
-                            "filename": "umik1_sim.txt",
-                            "content": "Sens Factor =-0.45dB\n20.0 -0.2\n100.0 0.0\n1000.0 0.0\n10000.0 -0.5\n",
-                        },
+                        json={"filename": c_name, "content": c_body},
                     )
+                    if cal_resp.status_code in (400, 422):
+                        obs["cal_rejected_invalid"] = True
+                        obs["guardrail_422_count"] += 1
+                        cal_resp = await client.post(
+                            f"/api/sessions/{sid}/calibration",
+                            json={"filename": "umik1_sim.txt", "content": cal_payloads["valid_90deg"][1]},
+                        )
                     cal_resp.raise_for_status()
+                    if cal_mode == "double_cal_rew":
+                        from backend.audio.devices import should_apply_software_cal
+                        from backend.session.models import CalibrationFileInfo
+
+                        cal_model = CalibrationFileInfo.model_validate(cal_resp.json())
+                        if cal_model.rew_cal_status == "loaded_in_rew" and not should_apply_software_cal(cal_model):
+                            obs["double_cal_prevented"] = True
+                            obs["double_cal_applied"] = False
+                        else:
+                            obs["double_cal_applied"] = True
+
                     await client.patch(
                         f"/api/sessions/{sid}/calibration/rew-status",
                         json={"user_confirmed_loaded_in_rew": True},
@@ -688,6 +828,35 @@ async def _run_scenario_inside_app(scenario: SimScenarioConfig) -> GradeReport:
                 uxo_resp.raise_for_status()
                 await _sync_dsp(sid)
 
+                geo_target = scenario.expected.get("inject_geo_xo_null_target")
+                if geo_target:
+                    cur_s = (await client.get(f"/api/sessions/{sid}")).json()
+                    cur_chs = cur_s.get("channels", [])
+                    target_ch = next((c for c in cur_chs if c.get("driver_type") == geo_target), None)
+                    if target_ch is not None:
+                        has_sub_ch = any(c.get("driver_type") == "subwoofer" for c in cur_chs)
+                        if geo_target == "midbass" and not has_sub_ch:
+                            # 2way_front has no subwoofer below midbass; midbass's inter-pair crossover is its upper LPF
+                            tw_peer = next((c for c in cur_chs if c.get("driver_type") in ("midrange", "tweeter")), None)
+                            xo_hz = float(
+                                ((tw_peer or {}).get("dsp_state") or {}).get("hpf_hz")
+                                or (target_ch.get("dsp_state") or {}).get("lpf_hz")
+                                or 2900.0
+                            )
+                        else:
+                            xo_hz = float((target_ch.get("dsp_state") or {}).get("hpf_hz") or (80.0 if geo_target == "midbass" else 3000.0))
+                        null_hz = round(xo_hz * 1.04, 1)
+                        bw_hz = round(max(4.0, null_hz * 0.055), 1)
+                        await client.post(
+                            "/api/dev/sim/add-null",
+                            json={
+                                "freq_hz": null_hz,
+                                "depth_db": 17.5,
+                                "bandwidth_hz": bw_hz,
+                                "channel_ids": [target_ch["id"]],
+                            },
+                        )
+
                 current_step = "step7_mmm_and_eq"
                 step7_avgs = max(1, int(scenario.human_chaos.step7_multi_avg_count or 1))
                 obs["step7_avg_count"] = step7_avgs
@@ -778,6 +947,8 @@ async def _run_scenario_inside_app(scenario: SimScenarioConfig) -> GradeReport:
                 sp_resp = await client.post(f"/api/sessions/{sid}/solve/phase")
                 sp_resp.raise_for_status()
                 sp_json = sp_resp.json()
+                if any(ip.get("geometric_null_detected") for ip in sp_json.get("inter_pair", [])):
+                    obs["geometric_xo_null_detected"] = True
                 if scenario.human_chaos.double_click_solve_phase:
                     sp_dup = await client.post(f"/api/sessions/{sid}/solve/phase")
                     sp_dup.raise_for_status()
@@ -885,6 +1056,18 @@ async def _run_scenario_inside_app(scenario: SimScenarioConfig) -> GradeReport:
 
                 apf_resp = await client.post(f"/api/sessions/{sid}/solve/apf", json={})
                 apf_resp.raise_for_status()
+                apf_recs = apf_resp.json().get("recommendations", []) or []
+                obs["apf_beneficial_count"] = sum(1 for r in apf_recs if r.get("beneficial"))
+                obs["apf_max_group_delay_ms"] = max(
+                    (float(r.get("peak_group_delay_ms", 0.0) or 0.0) for r in apf_recs if r.get("beneficial")),
+                    default=0.0,
+                )
+                chaos_set = set(scenario.cabin.apf_phase_chaos_channels)
+                if chaos_set:
+                    chaos_pairs = {c.get("pair_key") for c in channels if c.get("id") in chaos_set}
+                    obs["apf_chaos_beneficial_count"] = sum(
+                        1 for r in apf_recs if r.get("beneficial") and r.get("pair_key") in chaos_pairs
+                    )
 
                 # Pull final session + scoped telemetry events
                 session_data = (await client.get(f"/api/sessions/{sid}")).json()
@@ -894,6 +1077,8 @@ async def _run_scenario_inside_app(scenario: SimScenarioConfig) -> GradeReport:
                 )
                 diag_resp.raise_for_status()
                 events = diag_resp.json().get("events", [])
+                if any(e.get("event") in ("bumped_mic_spike_sanitized", "trace_sanitized") for e in events):
+                    obs["bumped_mic_spike_sanitized"] = True
         except Exception as exc:
             obs["failing_step"] = current_step
             obs["unhandled_exception"] = f"{type(exc).__name__}: {exc}"

@@ -192,10 +192,14 @@ def discover_rew_executable(configured_path: Optional[str] = None) -> tuple[Opti
     return None, None
 
 
-async def probe_rew_api(base_url: str, timeout: float = 1.5) -> tuple[bool, Optional[str]]:
+async def probe_rew_api(
+    base_url: str,
+    timeout: float = 1.5,
+    transport: Optional[httpx.AsyncBaseTransport] = None,
+) -> tuple[bool, Optional[str]]:
     """Check if REW's REST API is responding and return (reachable, version)."""
     try:
-        async with httpx.AsyncClient(base_url=base_url, timeout=timeout) as client:
+        async with httpx.AsyncClient(base_url=base_url, timeout=timeout, transport=transport) as client:
             resp = await client.get("/version")
             if resp.status_code == 200:
                 data = resp.json()
@@ -206,7 +210,28 @@ async def probe_rew_api(base_url: str, timeout: float = 1.5) -> tuple[bool, Opti
     return False, None
 
 
-async def check_rew_status(config: AppConfig, persist_if_discovered: bool = True) -> RewDetectionStatus:
+async def wait_for_rew_api(
+    base_url: str,
+    timeout_s: float = 10.0,
+    poll_interval_s: float = 0.1,
+    transport: Optional[httpx.AsyncBaseTransport] = None,
+) -> tuple[bool, Optional[str]]:
+    """Poll REW's /version endpoint across transient startup 503/connection-refused/timeout errors."""
+    deadline = asyncio.get_running_loop().time() + max(0.05, float(timeout_s))
+    while True:
+        reachable, version = await probe_rew_api(base_url, timeout=min(1.5, max(0.2, timeout_s)), transport=transport)
+        if reachable:
+            return True, version
+        if asyncio.get_running_loop().time() >= deadline:
+            return False, None
+        await asyncio.sleep(max(0.01, float(poll_interval_s)))
+
+
+async def check_rew_status(
+    config: AppConfig,
+    persist_if_discovered: bool = True,
+    transport: Optional[httpx.AsyncBaseTransport] = None,
+) -> RewDetectionStatus:
     """Run first-run REW detection, version check, and API reachability check."""
     exe_path, source = discover_rew_executable(config.rew_executable_path)
     if exe_path and persist_if_discovered and config.rew_executable_path != str(exe_path):
@@ -214,7 +239,8 @@ async def check_rew_status(config: AppConfig, persist_if_discovered: bool = True
         save_config(config)
 
     installed_version = get_windows_exe_version(exe_path) if exe_path else None
-    reachable, api_version = await probe_rew_api(config.rew_base_url)
+    probe_url = "http://rew.sim" if transport is not None else config.rew_base_url
+    reachable, api_version = await probe_rew_api(probe_url, transport=transport)
 
     effective_version = api_version or installed_version
     api_supported = True if reachable else is_api_version_supported(effective_version)
@@ -238,7 +264,7 @@ async def check_rew_status(config: AppConfig, persist_if_discovered: bool = True
         installed_version=installed_version,
         api_supported=api_supported,
         api_reachable=reachable,
-        api_url=config.rew_base_url,
+        api_url=probe_url,
         rew_version=api_version,
         download_url=REW_DOWNLOAD_URL,
         prompt_message=prompt_message,
@@ -249,11 +275,28 @@ async def ensure_rew_running(
     config: AppConfig,
     launch_if_needed: bool = True,
     startup_timeout_seconds: float = 40.0,
+    transport: Optional[httpx.AsyncBaseTransport] = None,
+    poll_interval_s: Optional[float] = None,
 ) -> RewDetectionStatus:
     """Ensure REW is running with its REST API enabled; launch with -api if needed."""
-    status = await check_rew_status(config)
+    status = await check_rew_status(config, transport=transport)
     if status.api_reachable:
         return status
+
+    if transport is not None:
+        reachable, version = await wait_for_rew_api(
+            "http://rew.sim",
+            timeout_s=min(float(startup_timeout_seconds), 5.0),
+            poll_interval_s=poll_interval_s or 0.02,
+            transport=transport,
+        )
+        if reachable:
+            status.found = True
+            status.api_reachable = True
+            status.api_supported = True
+            status.rew_version = version
+            return status
+        raise TimeoutError("Simulated REW REST API did not become reachable in time.")
 
     if not launch_if_needed:
         return status
@@ -288,15 +331,16 @@ async def ensure_rew_running(
         creationflags=creationflags,
     )
 
-    deadline = asyncio.get_running_loop().time() + startup_timeout_seconds
-    while asyncio.get_running_loop().time() < deadline:
-        reachable, version = await probe_rew_api(config.rew_base_url, timeout=1.0)
-        if reachable:
-            status.api_reachable = True
-            status.api_supported = True
-            status.rew_version = version
-            return status
-        await asyncio.sleep(0.5)
+    reachable, version = await wait_for_rew_api(
+        config.rew_base_url,
+        timeout_s=startup_timeout_seconds,
+        poll_interval_s=poll_interval_s or 0.5,
+    )
+    if reachable:
+        status.api_reachable = True
+        status.api_supported = True
+        status.rew_version = version
+        return status
 
     raise TimeoutError(
         f"Launched REW from {exe}, but REST API at {config.rew_base_url} did not respond within {startup_timeout_seconds:.0f}s."

@@ -183,6 +183,25 @@ def evaluate_scenario(
         if not observations.get("wrong_speaker_detected"):
             failures.append("expected_wrong_speaker_detector_missing")
 
+    if expected.get("expect_geometric_xo_null"):
+        if not observations.get("geometric_xo_null_detected"):
+            failures.append("expected_geometric_xo_null_warning_missing")
+
+    if expected.get("expect_cal_rejected"):
+        if not observations.get("cal_rejected_invalid"):
+            failures.append("expected_invalid_cal_rejection_missing")
+
+    if expected.get("expect_no_double_cal"):
+        if observations.get("double_cal_applied"):
+            failures.append("unexpected_double_calibration_detected")
+
+    if expected.get("expect_apf_no_harm"):
+        max_gd = float(observations.get("apf_max_group_delay_ms", 0.0) or 0.0)
+        if max_gd > 12.5:
+            failures.append(f"apf_excessive_group_delay:{max_gd}ms")
+        if int(observations.get("apf_chaos_beneficial_count", 0) or 0) > 0:
+            failures.append("apf_applied_filter_on_unfixable_chaos_pair")
+
     # Step 4 automated mic leveling invariants: cut-only gains (<= 0.05 dB)
     mic_gains = observations.get("mic_level_session_gains_db") or {}
     for g_cid, g_val in mic_gains.items():
@@ -224,6 +243,14 @@ def evaluate_scenario(
         "sub_align_converged": observations.get("sub_align_converged"),
         "wrong_speaker_detected": bool(observations.get("wrong_speaker_detected", False)),
         "missing_starter_hpf_detected": bool(observations.get("missing_starter_hpf_detected", False)),
+        "geometric_xo_null_detected": bool(observations.get("geometric_xo_null_detected", False)),
+        "rew_handshake_recovered": bool(observations.get("rew_handshake_recovered", False)),
+        "cal_fuzz_mode": observations.get("cal_fuzz_mode"),
+        "cal_rejected_invalid": bool(observations.get("cal_rejected_invalid", False)),
+        "double_cal_prevented": bool(observations.get("double_cal_prevented", False)),
+        "bumped_mic_spike_sanitized": bool(observations.get("bumped_mic_spike_sanitized", False)),
+        "apf_beneficial_count": observations.get("apf_beneficial_count", 0),
+        "apf_max_group_delay_ms": observations.get("apf_max_group_delay_ms", 0.0),
         "trigger_methods": sorted(set(observations.get("trigger_methods", []))),
     }
 

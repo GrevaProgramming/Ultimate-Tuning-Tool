@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import math
 import re
 from typing import Optional
 
@@ -197,7 +198,7 @@ def list_audio_devices() -> dict[str, list[AudioDeviceInfo]]:
 
 def parse_calibration_points(content: str) -> tuple[list[float], list[float], Optional[float]]:
     """Extract sorted (frequencies_hz, offsets_db, sens_offset_db) from a REW .cal/.txt string."""
-    pts: list[tuple[float, float]] = []
+    pts_by_freq: dict[float, float] = {}
     sens_offset: Optional[float] = None
 
     for raw_line in content.splitlines():
@@ -207,7 +208,12 @@ def parse_calibration_points(content: str) -> tuple[list[float], list[float], Op
         if "sens factor" in line.lower():
             match = re.search(r"([+-]?\d+(?:\.\d+)?)\s*dB", line, re.IGNORECASE)
             if match:
-                sens_offset = float(match.group(1))
+                try:
+                    val = float(match.group(1))
+                    if math.isfinite(val) and abs(val) <= 40.0:
+                        sens_offset = val
+                except ValueError:
+                    sens_offset = None
             continue
         if line.startswith(("*", "#", ";", '"', "//")):
             continue
@@ -218,12 +224,17 @@ def parse_calibration_points(content: str) -> tuple[list[float], list[float], Op
         try:
             freq = float(parts[0])
             db = float(parts[1])
-            if 1.0 <= freq <= 100000.0:
-                pts.append((freq, db))
+            if (
+                math.isfinite(freq)
+                and math.isfinite(db)
+                and 1.0 <= freq <= 100000.0
+                and abs(db) <= 40.0
+            ):
+                pts_by_freq[freq] = db
         except ValueError:
             continue
 
-    pts.sort(key=lambda p: p[0])
+    pts = sorted(pts_by_freq.items(), key=lambda p: p[0])
     return [p[0] for p in pts], [p[1] for p in pts], sens_offset
 
 
@@ -236,11 +247,18 @@ def parse_calibration_file(content: str, filename: str = "mic.cal") -> Calibrati
             f"Calibration file '{filename}' must contain at least 2 valid 'freq dB' numeric rows."
         )
 
+    min_f = min(freqs)
+    max_f = max(freqs)
+    if min_f > 200.0 or max_f < 5000.0:
+        raise ValueError(
+            f"Calibration file '{filename}' frequency table ({min_f:.1f}–{max_f:.1f} Hz) is out of range; expected coverage across at least 200 Hz–5000 Hz."
+        )
+
     return CalibrationFileInfo(
         filename=filename,
         point_count=len(freqs),
-        min_freq_hz=min(freqs),
-        max_freq_hz=max(freqs),
+        min_freq_hz=min_f,
+        max_freq_hz=max_f,
         sensitivity_offset_db=sens_offset,
         raw_content=content,
     )

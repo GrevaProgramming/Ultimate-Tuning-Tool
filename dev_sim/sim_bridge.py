@@ -12,7 +12,13 @@ from pydantic import BaseModel, Field
 from backend.diagnostics import record_event
 from backend.rew_bridge.automation import SweepTriggerBackend
 from backend.rew_bridge.codec import encode_base64_float32
-from dev_sim.faults import FaultInjector, ProtocolFaultSpec, SimScenarioConfig, TraceOverrideSpec
+from dev_sim.faults import (
+    CabinNullSpec,
+    FaultInjector,
+    ProtocolFaultSpec,
+    SimScenarioConfig,
+    TraceOverrideSpec,
+)
 from dev_sim.virtual_car import VirtualCar
 
 
@@ -171,6 +177,13 @@ def create_sim_rew_app(state: SimRewState) -> FastAPI:
     rew = FastAPI(title="Simulated REW 5.40 API", version="5.40.0-sim")
 
     def _guard_protocol(path: str) -> None:
+        if path == "/version":
+            if state.faults.check_startup_connect_refused():
+                raise httpx.ConnectError("Simulated REW connection refused during startup")
+            if state.faults.check_startup_503():
+                raise HTTPException(status_code=503, detail="REW API starting up (503)")
+        if state.faults.check_disconnect(path):
+            raise httpx.RemoteProtocolError(f"Simulated mid-session disconnect on {path}")
         if state.faults.check_timeout(path):
             raise httpx.ReadTimeout(f"Simulated REW timeout on {path}")
         if state.faults.check_http_500(path):
@@ -329,6 +342,12 @@ def create_sim_rew_app(state: SimRewState) -> FastAPI:
         _guard_protocol("/measure/command")
         if not state.faults.protocol.pro_licensed:
             raise HTTPException(status_code=401, detail="A Pro upgrade license is required for this action")
+        max_lim = state.faults.protocol.max_measurements_limit
+        if max_lim is not None and len(state.measurements) >= int(max_lim):
+            raise HTTPException(
+                status_code=409,
+                detail=f"Maximum number of measurements ({max_lim}) reached in REW.",
+            )
         rec = state.trigger_sweep_measurement()
         return {"message": "Starting measurement", "uuid": rec.uuid}
 
@@ -338,11 +357,22 @@ def create_sim_rew_app(state: SimRewState) -> FastAPI:
         _find(measurement_id)
         return {"status": "ok", "command": payload.get("command")}
 
+    @rew.get("/audio/input-cal")
+    def get_input_cal() -> dict[str, Any]:
+        _guard_protocol("/audio/input-cal")
+        if state.faults.protocol.rew_already_has_cal:
+            return {"file": "umik1_rew_preloaded_90deg.cal", "enabled": True}
+        if state.loaded_cal_paths:
+            return {"file": state.loaded_cal_paths[-1], "enabled": True}
+        return {"file": "", "enabled": False}
+
     @rew.post("/audio/input-cal")
     def set_input_cal(payload: dict[str, Any]) -> dict[str, Any]:
         _guard_protocol("/audio/input-cal")
         if state.faults.protocol.missing_cal_file_error:
             raise HTTPException(status_code=400, detail="Missing mic calibration file in REW")
+        if not state.faults.protocol.pro_licensed:
+            raise HTTPException(status_code=401, detail="A Pro upgrade license is required for this action")
         path = str(payload.get("file", ""))
         state.loaded_cal_paths.append(path)
         return {"message": f"Calibration loaded: {path}"}
@@ -511,6 +541,19 @@ def build_dev_sim_router(app: FastAPI) -> APIRouter:
         st = _state()
         st.faults.trace_overrides.append(override.model_copy(deep=True))
         return {"trace_overrides_count": len(st.faults.trace_overrides)}
+
+    @router.post("/add-null")
+    async def sim_add_cabin_null(null_spec: CabinNullSpec) -> dict[str, Any]:
+        st = _state()
+        st.car.cabin.nulls.append(null_spec.model_copy(deep=True))
+        return {"nulls_count": len(st.car.cabin.nulls)}
+
+    @router.post("/clear-measurements")
+    async def sim_clear_measurements() -> dict[str, Any]:
+        st = _state()
+        cleared = len(st.measurements)
+        st.measurements.clear()
+        return {"cleared": cleared}
 
     @router.get("/state")
     async def sim_get_state() -> dict[str, Any]:

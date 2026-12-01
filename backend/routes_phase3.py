@@ -275,6 +275,9 @@ class InterPairPhaseDto(BaseModel):
     sum_before_db: list[float] = Field(default_factory=list)
     sum_after_db: list[float] = Field(default_factory=list)
     sum_gain_at_xo_db: float = 0.0
+    geometric_null_detected: bool = False
+    geometric_null_freq_hz: Optional[float] = None
+    geometric_null_warning: Optional[str] = None
 
 
 class SolvePhaseResponse(BaseModel):
@@ -1557,6 +1560,8 @@ async def solve_phase_alignment(request: Request, session_id: str) -> SolvePhase
         )
         if inter is not None:
             inter_results.append(inter)
+            if inter.geometric_null_warning:
+                warnings.append(inter.geometric_null_warning)
             if not already_applied:
                 for lc in low_chs:
                     if inter.invert_lower_polarity:
@@ -1589,6 +1594,7 @@ async def solve_phase_alignment(request: Request, session_id: str) -> SolvePhase
     any_phase_worsened = any(
         r.mean_phase_error_after_deg > r.mean_phase_error_before_deg + 1.0 for r in intra_results
     ) or any(r.phase_diff_after_deg > r.phase_diff_before_deg + 1.0 for r in inter_results)
+    geo_null_count = sum(1 for r in inter_results if r.geometric_null_detected)
     record_event(
         "solver",
         "phase_alignment",
@@ -1600,6 +1606,8 @@ async def solve_phase_alignment(request: Request, session_id: str) -> SolvePhase
             "intra_phase_err_after_deg": {r.pair_key: r.mean_phase_error_after_deg for r in intra_results},
             "inter_phase_err_before_deg": {f"{r.lower_label}_{r.upper_label}": r.phase_diff_before_deg for r in inter_results},
             "inter_phase_err_after_deg": {f"{r.lower_label}_{r.upper_label}": r.phase_diff_after_deg for r in inter_results},
+            "geometric_null_detected": geo_null_count > 0,
+            "geometric_null_count": geo_null_count,
             "any_phase_worsened": any_phase_worsened,
             "already_applied": already_applied,
             "warnings": warnings,
@@ -1635,6 +1643,9 @@ async def solve_phase_alignment(request: Request, session_id: str) -> SolvePhase
                 sum_before_db=r.sum_before_db,
                 sum_after_db=r.sum_after_db,
                 sum_gain_at_xo_db=r.sum_gain_at_xo_db,
+                geometric_null_detected=r.geometric_null_detected,
+                geometric_null_freq_hz=r.geometric_null_freq_hz,
+                geometric_null_warning=r.geometric_null_warning,
             )
             for r in inter_results
         ],

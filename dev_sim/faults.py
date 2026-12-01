@@ -55,6 +55,7 @@ class CabinAcousticsSpec(BaseModel):
     reflection_spikes: list[CabinSpikeSpec] = Field(default_factory=list)
     blurred_impulse_channels: list[str] = Field(default_factory=list)
     double_peak_impulse_channels: list[str] = Field(default_factory=list)
+    apf_phase_chaos_channels: list[str] = Field(default_factory=list)
 
 
 class DspConstraintSpec(BaseModel):
@@ -85,6 +86,8 @@ class TraceOverrideSpec(BaseModel):
     blur_impulse: bool = False
     double_peak_impulse: bool = False
     wrong_timing_ref: bool = False
+    bumped_mic_spike: bool = False
+    truncated_axis: bool = False
     noise_floor_override_db: Optional[float] = None
 
 
@@ -92,12 +95,17 @@ class ProtocolFaultSpec(BaseModel):
     """Faults injected inside the simulated REW REST bridge."""
 
     pro_licensed: bool = False
+    startup_503_count: int = 0
+    startup_connect_refused_count: int = 0
     http_500_endpoints: dict[str, int] = Field(default_factory=dict)  # substr -> remaining count (-1 sticky)
     http_403_endpoints: dict[str, int] = Field(default_factory=dict)
     timeout_endpoints: dict[str, int] = Field(default_factory=dict)
+    disconnect_endpoints: dict[str, int] = Field(default_factory=dict)
     malformed_base64_endpoints: dict[str, int] = Field(default_factory=dict)
     missing_distortion_columns: bool = False
     missing_cal_file_error: bool = False
+    max_measurements_limit: Optional[int] = None
+    rew_already_has_cal: bool = False
 
 
 class HumanChaosSpec(BaseModel):
@@ -117,6 +125,17 @@ class HumanChaosSpec(BaseModel):
     step7_multi_avg_count: int = 1
     sub_align_mode: Optional[Literal["max_summation", "inverted_null"]] = None
     sub_align_xo_override_hz: Optional[float] = None
+    cal_fuzz_mode: Optional[
+        Literal[
+            "valid_90deg",
+            "comma_delimited",
+            "corrupt_sens",
+            "out_of_range",
+            "malformed",
+            "double_cal_rew",
+        ]
+    ] = None
+    rew_handshake_chaos: bool = False
     exclude_channels: list[str] = Field(default_factory=list)
 
 
@@ -174,6 +193,23 @@ class FaultInjector:
 
     def check_timeout(self, path: str) -> bool:
         return self._consume_matching(self.protocol.timeout_endpoints, path, "timeout")
+
+    def check_disconnect(self, path: str) -> bool:
+        return self._consume_matching(self.protocol.disconnect_endpoints, path, "disconnect")
+
+    def check_startup_connect_refused(self) -> bool:
+        if self.protocol.startup_connect_refused_count > 0:
+            self.protocol.startup_connect_refused_count -= 1
+            self.fault_log.append({"kind": "startup_connect_refused", "path": "/version"})
+            return True
+        return False
+
+    def check_startup_503(self) -> bool:
+        if self.protocol.startup_503_count > 0:
+            self.protocol.startup_503_count -= 1
+            self.fault_log.append({"kind": "startup_503", "path": "/version"})
+            return True
+        return False
 
     def check_http_500(self, path: str) -> bool:
         return self._consume_matching(self.protocol.http_500_endpoints, path, "http_500")

@@ -483,6 +483,10 @@ def run_unsmoothed_eq_engine(
     for n in nulls:
         boost_forbidden |= (grid >= n.low_hz) & (grid <= n.high_hz)
 
+    def _in_null_mask(freq_val: float) -> bool:
+        r_val = round(float(freq_val), 1)
+        return any((n.low_hz <= freq_val <= n.high_hz) or (n.low_hz <= r_val <= n.high_hz) for n in nulls)
+
     # 2. Iterative greedy broad tonal shaping across remaining passband
     current_smooth = fractional_octave_smooth(grid, apply_peq_cascade(grid, raw_db, bands), 1.0 / 6.0)
     candidate_freqs = np.geomspace(lo_band * 1.05, hi_band * 0.92, 48)
@@ -498,7 +502,8 @@ def run_unsmoothed_eq_engine(
             err = float(residual[idx_nearest])
             if abs(err) < 1.0:
                 continue
-            if err > 0 and boost_forbidden[idx_nearest]:
+            forbidden = bool(boost_forbidden[idx_nearest]) or _in_null_mask(float(fc))
+            if err > 0 and forbidden:
                 continue
             if any(abs(np.log2(fc / b.freq_hz)) < 0.25 for b in bands if b.role == "tonal_shape"):
                 continue
@@ -507,7 +512,7 @@ def run_unsmoothed_eq_engine(
             gain = float(np.clip(err * 0.75, -9.0, local_max_boost))
             if abs(gain) < 0.8:
                 continue
-            if gain > 0 and boost_forbidden[idx_nearest]:
+            if gain > 0 and forbidden:
                 continue
 
             q_val = 1.4 if gain > 0 else 2.2

@@ -113,6 +113,8 @@ class ApfRecommendationDto(BaseModel):
     rms_phase_error_before_deg: float
     rms_phase_error_after_deg: float
     linear_delay_stripped_ms: float
+    beneficial: bool = True
+    peak_group_delay_ms: float = 0.0
     frequencies_hz: list[float]
     phase_diff_before_deg: list[float]
     phase_diff_after_deg: list[float]
@@ -315,14 +317,18 @@ async def solve_optional_apf(
         if rec is None:
             continue
         recs.append(rec)
-        q_txt = f" | Q={rec.q:.2f}" if rec.q is not None else ""
+        if rec.beneficial:
+            q_txt = f" | Q={rec.q:.2f}" if rec.q is not None else ""
+            dsp_val = f"{'1st' if rec.order == 1 else '2nd'}-Order APF @ {rec.freq_hz:.1f} Hz{q_txt}"
+        else:
+            dsp_val = "Bypass (no APF needed)"
         dsp_rows.append(
             DspInstructionRow(
                 id=f"apf_{pk}",
                 channel_id=rec.target_channel_id,
                 channel_label=rec.target_channel_id,
                 setting=f"All-Pass Filter ({pk})",
-                value=f"{'1st' if rec.order == 1 else '2nd'}-Order APF @ {rec.freq_hz:.1f} Hz{q_txt}",
+                value=dsp_val,
                 notes=rec.guidance,
             )
         )
@@ -342,8 +348,11 @@ async def solve_optional_apf(
             "q": r.q,
             "rms_phase_error_before_deg": r.rms_phase_error_before_deg,
             "rms_phase_error_after_deg": r.rms_phase_error_after_deg,
+            "beneficial": r.beneficial,
+            "peak_group_delay_ms": r.peak_group_delay_ms,
         }
         for r in recs
+        if r.beneficial
     ]
     if 9 not in session.completed_steps:
         session.completed_steps.append(9)
@@ -351,12 +360,16 @@ async def solve_optional_apf(
 
     card = ManualDspAdapter().format_apf_recommendations(dsp_rows)
     any_apf_worsened = any(r.rms_phase_error_after_deg > r.rms_phase_error_before_deg + 0.5 for r in recs)
+    max_gd_ms = round(max((r.peak_group_delay_ms for r in recs if r.beneficial), default=0.0), 2)
+    beneficial_count = sum(1 for r in recs if r.beneficial)
     record_event(
         "solver",
         "solve_apf",
         {
             "session_id": session_id,
             "rec_count": len(recs),
+            "beneficial_count": beneficial_count,
+            "max_apf_group_delay_ms": max_gd_ms,
             "rms_phase_err_before_deg": {r.pair_key: r.rms_phase_error_before_deg for r in recs},
             "rms_phase_err_after_deg": {r.pair_key: r.rms_phase_error_after_deg for r in recs},
             "any_apf_worsened": any_apf_worsened,
@@ -373,6 +386,8 @@ async def solve_optional_apf(
                 rms_phase_error_before_deg=r.rms_phase_error_before_deg,
                 rms_phase_error_after_deg=r.rms_phase_error_after_deg,
                 linear_delay_stripped_ms=r.linear_delay_stripped_ms,
+                beneficial=r.beneficial,
+                peak_group_delay_ms=r.peak_group_delay_ms,
                 frequencies_hz=r.frequencies_hz,
                 phase_diff_before_deg=r.phase_diff_before_deg,
                 phase_diff_after_deg=r.phase_diff_after_deg,

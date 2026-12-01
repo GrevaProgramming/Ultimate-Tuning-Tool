@@ -5,6 +5,25 @@ All notable changes to **Ultimate Tuning Tool (UTT)** are documented in this fil
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [1.3.1] - 2026-12-01
+
+### Added
+- **REW `-api` Handshake Retry & Protocol Recovery:** Added `wait_for_rew_api`, idempotent `GET` retries across transient `503`/timeout/disconnect failures (`_get_with_retry`), and actionable `409` max-measurement-limit error handling (`trigger_pro_sweep`).
+- **Measurement Payload & Trace Sanitization:** Added `sanitize_frequency_response` to reject truncated axes and >25% corrupted payloads while cleanly interpolating isolated `NaN`/`Inf` samples and clamping narrow bumped-mic transient spikes (`<= 4` bins, `> +22 dB`).
+- **Geometric Crossover Null Detection & Advisory:** Added LR24 skirt-compensated single-driver dip detection inside `detect_geometric_crossover_null` / `solve_inter_pair_phase` to surface an advisory warning (*"Geometric null detected in crossover range — phase/polarity adjustments cannot fix this; try shifting the crossover frequency up or down"*) and avoid bogus polarity flips.
+- **Expanded `dev_sim/` Chaos Fuzzing:** Added REW startup `503`/connection-refused chaos, mid-session disconnects, `.cal` format/range/double-cal fuzz modes, bumped-mic/truncated traces, high-Q panel resonances next to deep tight nulls, single-driver crossover SBIR dips, and multi-wrap APF phase chaos.
+
+### Fixed
+- **EQ Null-Mask Boundary Gap (`eq_engine.py`):** Checked continuous candidate frequencies directly against every masked null's `[low_hz, high_hz]` range in addition to the nearest grid bin so adjacent high-Q panel resonances never place boost PEQ bands inside narrow nulls.
+- **APF No-Harm Rejection (`phase.py`):** Required candidates to beat the true stripped-delay baseline RMS by `>= 5.0°`, keep RMS `< 75°`, improve circular coherence by `+0.02`, and stay `<= 12.0 ms` peak group delay, cleanly returning *"No beneficial APF found — bypassed is better"* on unfixable multi-wrap phase responses.
+- **Stricter `.cal` Validation & Double-Cal Guard (`devices.py`):** Required finite values, realistic `±40 dB` bounds, and full audible-band coverage (`min <= 200 Hz`, `max >= 5000 Hz`) while safely ignoring malformed `Sens Factor` lines.
+- **Cabin Noise Masking & Subsonic Safety (`safety.py`):** Aligned missing-starter-HPF `noise_masked` threshold with the `15 dB` SNR floor (with `+11 dB` low-end tilt allowance) and calibrated subsonic attenuation (`2.5 dB` for `20–22 Hz` vs `25 Hz` LR24).
+
+### Verified
+- `pytest -v`: **81/81** unit and integration tests passing.
+- `dev_sim.runner --all`: **9/9** built-in virtual car scenarios passing.
+- `dev_sim.runner --fuzz 50 --seed 99`: **50/50** chaos fuzz seeds passing.
+
 ## [1.3.0] - 2026-12-01
 
 ### Added
