@@ -30,20 +30,34 @@ try {
     }
 
     Write-Host "[3/4] Smoke-testing frozen RewCarTuner.exe..." -ForegroundColor Cyan
+    if (Test-Path (Join-Path $Root "dist\RewCarTuner\_internal\dev_sim")) {
+        throw "dev_sim must not be bundled in release build!"
+    }
     & $FrozenExe --smoke-test
     if ($LASTEXITCODE -ne 0) { throw "Frozen executable smoke test failed" }
 
     $IsccPaths = @(
-        (Get-Command "ISCC.exe" -ErrorAction SilentlyContinue | Select-Object -ExpandProperty Source -ErrorAction SilentlyContinue),
-        "C:\Program Files (x86)\Inno Setup 6\ISCC.exe",
-        "C:\Program Files\Inno Setup 6\ISCC.exe"
-    ) | Where-Object { $_ -and (Test-Path $_) }
+        @(
+            (Get-Command "ISCC.exe" -ErrorAction SilentlyContinue | Select-Object -ExpandProperty Source -ErrorAction SilentlyContinue),
+            (Join-Path $env:LOCALAPPDATA "Programs\Inno Setup 7\ISCC.exe"),
+            "C:\Program Files\Inno Setup 7\ISCC.exe",
+            (Join-Path $env:LOCALAPPDATA "Programs\Inno Setup 6\ISCC.exe"),
+            "C:\Program Files (x86)\Inno Setup 6\ISCC.exe",
+            "C:\Program Files\Inno Setup 6\ISCC.exe"
+        ) | Where-Object { $_ -and (Test-Path $_) }
+    )
 
-    if ($IsccPaths) {
+    if ($IsccPaths.Count -gt 0) {
         $Iscc = $IsccPaths[0]
         Write-Host "[4/4] Building Windows installer via Inno Setup ($Iscc)..." -ForegroundColor Cyan
         & $Iscc (Join-Path $Root "installer\rew-car-tuner.iss")
         if ($LASTEXITCODE -ne 0) { throw "Inno Setup build failed" }
+        $SetupExe = Get-ChildItem (Join-Path $Root "dist\installer\UTT-Setup-*.exe") -ErrorAction SilentlyContinue |
+            Sort-Object LastWriteTime -Descending |
+            Select-Object -First 1
+        if ($SetupExe) {
+            Write-Host "Installer built: $($SetupExe.FullName) ($($SetupExe.Length) bytes)" -ForegroundColor Green
+        }
     } else {
         Write-Host "[4/4] Inno Setup (ISCC.exe) not found; skipping .exe installer creation. Frozen app ready at dist\RewCarTuner\" -ForegroundColor Yellow
     }
