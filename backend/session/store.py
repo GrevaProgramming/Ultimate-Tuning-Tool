@@ -17,9 +17,11 @@ from backend.paths import get_projects_dir, get_user_data_dir
 from backend.rew_bridge.models import MeasurementBundle
 from backend.session.models import (
     DspMode,
+    PresetSnapshotRecord,
     STAGE_LABELS,
     TraceRecord,
     TraceStage,
+    TuningMode,
     TuningSession,
     build_topology_channels,
 )
@@ -73,6 +75,20 @@ class SessionStore:
                     FOREIGN KEY (session_id) REFERENCES sessions(session_id) ON DELETE CASCADE
                 );
                 CREATE INDEX IF NOT EXISTS idx_traces_session ON traces(session_id, created_at);
+                CREATE TABLE IF NOT EXISTS preset_snapshots (
+                    snapshot_id TEXT PRIMARY KEY,
+                    session_id TEXT NOT NULL,
+                    title TEXT NOT NULL,
+                    step_tag TEXT NOT NULL,
+                    original_filename TEXT NOT NULL,
+                    size_bytes INTEGER NOT NULL,
+                    starred INTEGER NOT NULL DEFAULT 0,
+                    notes TEXT NOT NULL DEFAULT '',
+                    file_path TEXT NOT NULL,
+                    created_at TEXT NOT NULL,
+                    FOREIGN KEY (session_id) REFERENCES sessions(session_id) ON DELETE CASCADE
+                );
+                CREATE INDEX IF NOT EXISTS idx_presets_session ON preset_snapshots(session_id, created_at);
                 """
             )
 
@@ -82,12 +98,14 @@ class SessionStore:
         vehicle: str = "",
         topology_preset: str = "2way_front_sub",
         dsp_mode: DspMode = DspMode.MANUAL,
+        tuning_mode: TuningMode = TuningMode.FRESH,
     ) -> TuningSession:
         session = TuningSession(
             name=name.strip() or "New Car Audio Tune",
             vehicle=vehicle.strip(),
             topology_preset=topology_preset,
             dsp_mode=dsp_mode,
+            tuning_mode=tuning_mode,
             channels=build_topology_channels(topology_preset),
         )
         return self.save_session(session)
@@ -140,6 +158,11 @@ class SessionStore:
                     if p.is_dir():
                         p.rmdir()
                 session_dir.rmdir()
+            for cal_root in {get_user_data_dir() / "calibrations", self.db_path.parent / "calibrations"}:
+                if cal_root.exists():
+                    for cal_file in cal_root.glob(f"{session_id}_*"):
+                        if cal_file.is_file():
+                            cal_file.unlink(missing_ok=True)
         return deleted
 
     def next_pass_number(self, session_id: str, channel_id: str, stage: TraceStage) -> int:
@@ -299,6 +322,28 @@ class SessionStore:
         with np.load(str(npz_path), allow_pickle=False) as data:
             return {key: data[key].copy() for key in data.files}
 
+    def delete_channel_traces(
+        self,
+        session_id: str,
+        channel_id: str,
+        stage: TraceStage,
+    ) -> int:
+        """Delete all saved traces (SQLite rows + .npz files) for a single channel and stage."""
+        with self._connect() as conn:
+            rows = conn.execute(
+                "SELECT trace_id, npz_path FROM traces WHERE session_id = ? AND channel_id = ? AND stage = ?",
+                (session_id, channel_id, stage.value),
+            ).fetchall()
+            if not rows:
+                return 0
+            conn.execute(
+                "DELETE FROM traces WHERE session_id = ? AND channel_id = ? AND stage = ?",
+                (session_id, channel_id, stage.value),
+            )
+        for r in rows:
+            Path(r["npz_path"]).unlink(missing_ok=True)
+        return len(rows)
+
     def export_session_archive(self, session_id: str) -> bytes:
         """Package a session and all of its measurement traces into a portable .zip archive."""
         session = self.get_session(session_id)
@@ -390,3 +435,184 @@ class SessionStore:
                         ),
                     )
         return session
+
+    # ---- DSP Preset Snapshot Vault (Rolling 20 + Star Protection) ----
+
+    def _row_to_snapshot(self, row: sqlite3.Row) -> PresetSnapshotRecord:
+        return PresetSnapshotRecord(
+            snapshot_id=row["snapshot_id"],
+            session_id=row["session_id"],
+            title=row["title"],
+            step_tag=row["step_tag"],
+            original_filename=row["original_filename"],
+            size_bytes=int(row["size_bytes"]),
+            starred=bool(row["starred"]),
+            notes=row["notes"] or "",
+            created_at=row["created_at"],
+        )
+
+    def save_preset_snapshot(
+        self,
+        session_id: str,
+        title: str,
+        step_tag: str,
+        original_filename: str,
+        raw_bytes: bytes,
+        *,
+        starred: bool = False,
+        notes: str = "",
+        max_unstarred: int = 20,
+    ) -> PresetSnapshotRecord:
+        """Persist a DSP preset file and enforce a rolling unstarred cap (starred always kept)."""
+        snapshot_id = str(uuid.uuid4())
+        safe_name = "".join(c if c.isalnum() or c in "._-" else "_" for c in Path(original_filename).name) or "preset.bin"
+        presets_dir = self.projects_dir / session_id / "presets"
+        presets_dir.mkdir(parents=True, exist_ok=True)
+        dest_path = presets_dir / f"{snapshot_id}_{safe_name}"
+        dest_path.write_bytes(raw_bytes)
+
+        created_at = datetime.now(timezone.utc).isoformat()
+        with self._connect() as conn:
+            conn.execute(
+                """
+                INSERT INTO preset_snapshots (
+                    snapshot_id, session_id, title, step_tag, original_filename,
+                    size_bytes, starred, notes, file_path, created_at
+                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                """,
+                (
+                    snapshot_id,
+                    session_id,
+                    title.strip() or original_filename,
+                    step_tag.strip() or "manual",
+                    original_filename,
+                    len(raw_bytes),
+                    int(bool(starred)),
+                    notes,
+                    str(dest_path),
+                    created_at,
+                ),
+            )
+            # Prune oldest unstarred snapshots above max_unstarred cap; starred snapshots stay untouched
+            unstarred_rows = conn.execute(
+                """
+                SELECT snapshot_id, file_path FROM preset_snapshots
+                WHERE session_id = ? AND starred = 0
+                ORDER BY created_at DESC, rowid DESC
+                """,
+                (session_id,),
+            ).fetchall()
+            if len(unstarred_rows) > max_unstarred:
+                for old_row in unstarred_rows[max_unstarred:]:
+                    conn.execute(
+                        "DELETE FROM preset_snapshots WHERE snapshot_id = ?",
+                        (old_row["snapshot_id"],),
+                    )
+                    try:
+                        Path(old_row["file_path"]).unlink(missing_ok=True)
+                    except OSError:
+                        pass
+
+        return PresetSnapshotRecord(
+            snapshot_id=snapshot_id,
+            session_id=session_id,
+            title=title.strip() or original_filename,
+            step_tag=step_tag.strip() or "manual",
+            original_filename=original_filename,
+            size_bytes=len(raw_bytes),
+            starred=bool(starred),
+            notes=notes,
+            created_at=created_at,
+        )
+
+    def list_preset_snapshots(
+        self,
+        session_id: str,
+        *,
+        starred_only: bool = False,
+    ) -> list[PresetSnapshotRecord]:
+        with self._connect() as conn:
+            if starred_only:
+                rows = conn.execute(
+                    """
+                    SELECT * FROM preset_snapshots
+                    WHERE session_id = ? AND starred = 1
+                    ORDER BY created_at DESC, rowid DESC
+                    """,
+                    (session_id,),
+                ).fetchall()
+            else:
+                rows = conn.execute(
+                    """
+                    SELECT * FROM preset_snapshots
+                    WHERE session_id = ?
+                    ORDER BY created_at DESC, rowid DESC
+                    """,
+                    (session_id,),
+                ).fetchall()
+        return [self._row_to_snapshot(r) for r in rows]
+
+    def get_preset_snapshot_file(
+        self,
+        session_id: str,
+        snapshot_id: str,
+    ) -> Optional[tuple[PresetSnapshotRecord, Path]]:
+        with self._connect() as conn:
+            row = conn.execute(
+                "SELECT * FROM preset_snapshots WHERE session_id = ? AND snapshot_id = ?",
+                (session_id, snapshot_id),
+            ).fetchone()
+        if not row:
+            return None
+        return self._row_to_snapshot(row), Path(row["file_path"])
+
+    def update_preset_snapshot(
+        self,
+        session_id: str,
+        snapshot_id: str,
+        *,
+        starred: Optional[bool] = None,
+        title: Optional[str] = None,
+        notes: Optional[str] = None,
+    ) -> Optional[PresetSnapshotRecord]:
+        with self._connect() as conn:
+            row = conn.execute(
+                "SELECT * FROM preset_snapshots WHERE session_id = ? AND snapshot_id = ?",
+                (session_id, snapshot_id),
+            ).fetchone()
+            if not row:
+                return None
+            next_starred = int(starred) if starred is not None else int(row["starred"])
+            next_title = title.strip() if title is not None and title.strip() else row["title"]
+            next_notes = notes if notes is not None else row["notes"]
+            conn.execute(
+                """
+                UPDATE preset_snapshots
+                SET starred = ?, title = ?, notes = ?
+                WHERE session_id = ? AND snapshot_id = ?
+                """,
+                (next_starred, next_title, next_notes, session_id, snapshot_id),
+            )
+            updated = conn.execute(
+                "SELECT * FROM preset_snapshots WHERE session_id = ? AND snapshot_id = ?",
+                (session_id, snapshot_id),
+            ).fetchone()
+        return self._row_to_snapshot(updated) if updated else None
+
+    def delete_preset_snapshot(self, session_id: str, snapshot_id: str) -> bool:
+        with self._connect() as conn:
+            row = conn.execute(
+                "SELECT file_path FROM preset_snapshots WHERE session_id = ? AND snapshot_id = ?",
+                (session_id, snapshot_id),
+            ).fetchone()
+            if not row:
+                return False
+            conn.execute(
+                "DELETE FROM preset_snapshots WHERE session_id = ? AND snapshot_id = ?",
+                (session_id, snapshot_id),
+            )
+        try:
+            Path(row["file_path"]).unlink(missing_ok=True)
+        except OSError:
+            pass
+        return True

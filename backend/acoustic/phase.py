@@ -68,6 +68,39 @@ class ApfRecommendation:
     guidance: str = ""
 
 
+@dataclass(slots=True)
+class SubAlignTrial:
+    """Single measurement step in the Sub-to-Midbass guided alignment wizard."""
+
+    step_index: int
+    delay_ms: float
+    inverted: bool
+    crossover_band_spl_db: float
+
+
+@dataclass(slots=True)
+class SubAlignAdvice:
+    """Guided adaptive stepping decision for Sub-to-Midbass summation or inverted-null lock."""
+
+    mode: str  # "max_summation" | "inverted_null"
+    crossover_hz: float
+    baseline_delay_ms: float
+    min_delay_ms: float
+    max_delay_ms: float
+    half_cycle_ms: float
+    recommended_delay_ms: float
+    recommended_inverted: bool
+    next_step_delta_ms: float
+    converged: bool
+    must_flip_polarity_back: bool
+    out_of_cycle_guard: bool
+    best_delay_ms: float
+    best_inverted: bool
+    best_spl_db: float
+    instruction: str
+    warnings: list[str] = field(default_factory=list)
+
+
 def _wrap_deg(angle_deg: np.ndarray) -> np.ndarray:
     return (angle_deg + 180.0) % 360.0 - 180.0
 
@@ -374,4 +407,216 @@ def optimize_lr_apf(
             f"{fc_hz:.1f} Hz{q_text} (drops localized L-R phase error from {rms_true_before:.1f}° to {best_rms:.1f}° RMS "
             f"after stripping {stripped_ms:+.2f} ms linear delay)."
         ),
+    )
+
+
+def evaluate_sub_midbass_step(
+    mode: str,
+    crossover_hz: float,
+    baseline_delay_ms: float,
+    history: list[SubAlignTrial],
+) -> SubAlignAdvice:
+    """Guide Sub-to-Midbass alignment via Max Summation or Inverted Null within ±1/2 cycle."""
+    xo_hz = max(30.0, min(200.0, float(crossover_hz or 80.0)))
+    half_cycle_ms = round(500.0 / xo_hz, 2)
+    min_delay = round(max(0.0, baseline_delay_ms - half_cycle_ms), 2)
+    max_delay = round(baseline_delay_ms + half_cycle_ms, 2)
+    want_max = mode != "inverted_null"
+
+    warnings: list[str] = []
+    if not history:
+        init_inv = not want_max
+        msg = (
+            f"Verify Subwoofer polarity is {'Inverted' if init_inv else 'Normal'} and Sub delay is "
+            f"{baseline_delay_ms:.2f} ms (Ruler baseline), then measure Midbasses + Sub playing together."
+        )
+        return SubAlignAdvice(
+            mode=mode,
+            crossover_hz=xo_hz,
+            baseline_delay_ms=round(baseline_delay_ms, 2),
+            min_delay_ms=min_delay,
+            max_delay_ms=max_delay,
+            half_cycle_ms=half_cycle_ms,
+            recommended_delay_ms=round(baseline_delay_ms, 2),
+            recommended_inverted=init_inv,
+            next_step_delta_ms=0.0,
+            converged=False,
+            must_flip_polarity_back=False,
+            out_of_cycle_guard=False,
+            best_delay_ms=round(baseline_delay_ms, 2),
+            best_inverted=init_inv,
+            best_spl_db=0.0,
+            instruction=msg,
+            warnings=warnings,
+        )
+
+    last = history[-1]
+    out_of_cycle = last.delay_ms < (min_delay - 0.05) or last.delay_ms > (max_delay + 0.05)
+    if out_of_cycle:
+        warnings.append(
+            f"Delay {last.delay_ms:.2f} ms strayed outside ±1/2 wavelength Cycle Guard "
+            f"[{min_delay:.2f}..{max_delay:.2f} ms around {baseline_delay_ms:.2f} ms] — stay on the same acoustic cycle!"
+        )
+
+    scorer = (lambda t: t.crossover_band_spl_db) if want_max else (lambda t: -t.crossover_band_spl_db)
+    best = max(history, key=scorer)
+
+    # In Max Summation mode, check Normal vs Inverted polarity at baseline on the first capture
+    if want_max and len(history) == 1:
+        other_inv = not last.inverted
+        return SubAlignAdvice(
+            mode=mode,
+            crossover_hz=xo_hz,
+            baseline_delay_ms=round(baseline_delay_ms, 2),
+            min_delay_ms=min_delay,
+            max_delay_ms=max_delay,
+            half_cycle_ms=half_cycle_ms,
+            recommended_delay_ms=round(last.delay_ms, 2),
+            recommended_inverted=other_inv,
+            next_step_delta_ms=0.0,
+            converged=False,
+            must_flip_polarity_back=False,
+            out_of_cycle_guard=out_of_cycle,
+            best_delay_ms=round(best.delay_ms, 2),
+            best_inverted=best.inverted,
+            best_spl_db=round(best.crossover_band_spl_db, 2),
+            instruction=(
+                f"Polarity check (1/2): Flip Subwoofer polarity to {'INVERTED' if other_inv else 'Normal'} "
+                f"(keep delay at {last.delay_ms:.2f} ms) and press Measure to catch any 180° inversion."
+            ),
+            warnings=warnings,
+        )
+
+    # Filter trials for the winning polarity so adaptive step sizing tracks a monotonic curve
+    target_pol = best.inverted if (want_max and len(history) >= 2) else last.inverted
+    pol_trials = sorted(
+        (t for t in history if t.inverted == target_pol),
+        key=lambda t: t.delay_ms,
+    )
+
+    if len(pol_trials) <= 1:
+        anchor = best.delay_ms
+        cand_plus = round(min(max_delay, anchor + 2.0), 2)
+        cand = cand_plus if cand_plus > anchor + 0.1 else round(max(min_delay, anchor - 2.0), 2)
+        delta = round(cand - anchor, 2)
+        action_verb = "Increase" if delta >= 0 else "Decrease"
+        pol_prefix = (
+            f"Keep {'INVERTED' if target_pol else 'Normal'} polarity (stronger summation). "
+            if want_max
+            else ""
+        )
+        return SubAlignAdvice(
+            mode=mode,
+            crossover_hz=xo_hz,
+            baseline_delay_ms=round(baseline_delay_ms, 2),
+            min_delay_ms=min_delay,
+            max_delay_ms=max_delay,
+            half_cycle_ms=half_cycle_ms,
+            recommended_delay_ms=cand,
+            recommended_inverted=target_pol,
+            next_step_delta_ms=delta,
+            converged=False,
+            must_flip_polarity_back=False,
+            out_of_cycle_guard=out_of_cycle,
+            best_delay_ms=round(best.delay_ms, 2),
+            best_inverted=best.inverted,
+            best_spl_db=round(best.crossover_band_spl_db, 2),
+            instruction=(
+                f"{pol_prefix}{action_verb} Sub delay by {abs(delta):.2f} ms (to {cand:.2f} ms) and press Measure."
+            ),
+            warnings=warnings,
+        )
+
+    # Adaptive bracket / neighbor search across measured delays for target_pol
+    best_pol = max(pol_trials, key=scorer)
+    b_idx = pol_trials.index(best_pol)
+    measured_delays = [t.delay_ms for t in pol_trials]
+
+    # Candidate step sizes shrinking from 2.0 -> 1.0 -> 0.5 -> 0.25 ms
+    next_cand: Optional[float] = None
+    if b_idx == 0:
+        # Best is at left edge — explore further left if inside cycle guard, else probe half-step right
+        if best_pol.delay_ms > min_delay + 0.24:
+            step = min(2.0, round(best_pol.delay_ms - min_delay, 2))
+            next_cand = round(best_pol.delay_ms - step, 2)
+        else:
+            right_gap = pol_trials[1].delay_ms - best_pol.delay_ms
+            if right_gap > 0.35:
+                next_cand = round(best_pol.delay_ms + right_gap * 0.5, 2)
+    elif b_idx == len(pol_trials) - 1:
+        # Best is at right edge — explore further right if inside cycle guard, else probe half-step left
+        if best_pol.delay_ms < max_delay - 0.24:
+            step = min(2.0, round(max_delay - best_pol.delay_ms, 2))
+            next_cand = round(best_pol.delay_ms + step, 2)
+        else:
+            left_gap = best_pol.delay_ms - pol_trials[-2].delay_ms
+            if left_gap > 0.35:
+                next_cand = round(best_pol.delay_ms - left_gap * 0.5, 2)
+    else:
+        left_gap = best_pol.delay_ms - pol_trials[b_idx - 1].delay_ms
+        right_gap = pol_trials[b_idx + 1].delay_ms - best_pol.delay_ms
+        # Subdivide whichever side has the larger spacing down to 0.25 ms resolution
+        if left_gap >= right_gap and left_gap >= 0.45:
+            next_cand = round(best_pol.delay_ms - max(0.25, left_gap * 0.5), 2)
+        elif right_gap >= 0.45:
+            next_cand = round(best_pol.delay_ms + max(0.25, right_gap * 0.5), 2)
+
+    if next_cand is not None and all(abs(next_cand - d) >= 0.15 for d in measured_delays):
+        next_cand = round(max(min_delay, min(max_delay, next_cand)), 2)
+        delta = round(next_cand - last.delay_ms, 2)
+        verb = "Increase" if delta >= 0 else "Decrease"
+        return SubAlignAdvice(
+            mode=mode,
+            crossover_hz=xo_hz,
+            baseline_delay_ms=round(baseline_delay_ms, 2),
+            min_delay_ms=min_delay,
+            max_delay_ms=max_delay,
+            half_cycle_ms=half_cycle_ms,
+            recommended_delay_ms=next_cand,
+            recommended_inverted=target_pol,
+            next_step_delta_ms=delta,
+            converged=False,
+            must_flip_polarity_back=False,
+            out_of_cycle_guard=out_of_cycle,
+            best_delay_ms=round(best_pol.delay_ms, 2),
+            best_inverted=best_pol.inverted,
+            best_spl_db=round(best_pol.crossover_band_spl_db, 2),
+            instruction=(
+                f"{verb} Sub delay by {abs(delta):.2f} ms (to {next_cand:.2f} ms) and press Measure "
+                f"(current best: {best_pol.crossover_band_spl_db:.1f} dB @ {best_pol.delay_ms:.2f} ms)."
+            ),
+            warnings=warnings,
+        )
+
+    # Converged to <= ~0.25 ms optimum!
+    must_flip_back = not want_max
+    final_inv = not best_pol.inverted if must_flip_back else best_pol.inverted
+    instr = (
+        f"CONVERGED on deepest cancellation notch ({best_pol.crossover_band_spl_db:.1f} dB) at {best_pol.delay_ms:.2f} ms! "
+        f"MANDATORY FINAL STEP: Flip Subwoofer polarity BACK to Normal and click Apply & Lock below."
+        if must_flip_back
+        else (
+            f"CONVERGED on maximum summation ({best_pol.crossover_band_spl_db:.1f} dB) at "
+            f"{best_pol.delay_ms:.2f} ms ({'Inverted' if best_pol.inverted else 'Normal'} polarity). "
+            f"Click Apply & Lock below."
+        )
+    )
+    return SubAlignAdvice(
+        mode=mode,
+        crossover_hz=xo_hz,
+        baseline_delay_ms=round(baseline_delay_ms, 2),
+        min_delay_ms=min_delay,
+        max_delay_ms=max_delay,
+        half_cycle_ms=half_cycle_ms,
+        recommended_delay_ms=round(best_pol.delay_ms, 2),
+        recommended_inverted=final_inv,
+        next_step_delta_ms=round(best_pol.delay_ms - last.delay_ms, 2),
+        converged=True,
+        must_flip_polarity_back=must_flip_back,
+        out_of_cycle_guard=out_of_cycle,
+        best_delay_ms=round(best_pol.delay_ms, 2),
+        best_inverted=best_pol.inverted,
+        best_spl_db=round(best_pol.crossover_band_spl_db, 2),
+        instruction=instr,
+        warnings=warnings,
     )

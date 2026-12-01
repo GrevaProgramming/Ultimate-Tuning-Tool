@@ -2,11 +2,13 @@
 
 from __future__ import annotations
 
+import time
 from typing import Any, Optional
 
 import httpx
 import numpy as np
 
+from backend.diagnostics import record_event
 from backend.rew_bridge.codec import (
     build_frequency_axis,
     decode_base64_float32,
@@ -160,12 +162,24 @@ class RewApiClient:
         if resp.status_code == 405:
             resp = await self.client.post(f"/measurements/{measurement_id}", json=body)
         if _is_pro_error(resp):
+            record_event(
+                "rew_bridge",
+                "pro_required",
+                {"endpoint": f"PUT /measurements/{measurement_id}", "status_code": resp.status_code},
+                level="WARN",
+            )
             raise RewProRequiredError("Updating measurement metadata requires REW Pro.", resp.status_code)
         resp.raise_for_status()
 
     async def delete_measurement(self, measurement_id: str) -> None:
         resp = await self.client.delete(f"/measurements/{measurement_id}")
         if _is_pro_error(resp):
+            record_event(
+                "rew_bridge",
+                "pro_required",
+                {"endpoint": f"DELETE /measurements/{measurement_id}", "status_code": resp.status_code},
+                level="WARN",
+            )
             raise RewProRequiredError("Deleting measurements via API requires REW Pro.", resp.status_code)
         resp.raise_for_status()
 
@@ -181,10 +195,19 @@ class RewApiClient:
         resp.raise_for_status()
         data = resp.json()
 
-        mag_b64 = data.get("magnitude") if "magnitude" in data else data.get("magnitudes")
-        phase_b64 = data.get("phase") if "phase" in data else data.get("phases")
-        magnitudes = decode_base64_float32(mag_b64)
-        phases = decode_base64_float32(phase_b64)
+        try:
+            mag_b64 = data.get("magnitude") if "magnitude" in data else data.get("magnitudes")
+            phase_b64 = data.get("phase") if "phase" in data else data.get("phases")
+            magnitudes = decode_base64_float32(mag_b64)
+            phases = decode_base64_float32(phase_b64)
+        except Exception as exc:
+            record_event(
+                "rew_bridge",
+                "fr_decode_error",
+                {"measurement_id": measurement_id, "error": str(exc)},
+                level="ERROR",
+            )
+            raise
         start_freq = float(data.get("startFreq", data.get("startFreqHz", 20.0)))
         ppo_raw = data.get("ppo")
         ppo = int(ppo_raw) if ppo_raw is not None else None
@@ -220,8 +243,17 @@ class RewApiClient:
         resp.raise_for_status()
         data = resp.json()
 
-        samples_b64 = data.get("data") if "data" in data else data.get("samples")
-        samples = decode_base64_float32(samples_b64)
+        try:
+            samples_b64 = data.get("data") if "data" in data else data.get("samples")
+            samples = decode_base64_float32(samples_b64)
+        except Exception as exc:
+            record_event(
+                "rew_bridge",
+                "ir_decode_error",
+                {"measurement_id": measurement_id, "error": str(exc)},
+                level="ERROR",
+            )
+            raise
         sample_interval = float(data.get("sampleInterval", 1.0 / 48000.0))
         start_time = float(data.get("startTime", 0.0))
         sample_rate = data.get("sampleRate")
@@ -257,7 +289,16 @@ class RewApiClient:
         params = {"unit": unit, "ppo": ppo}
         resp = await self.client.get(f"/measurements/{measurement_id}/distortion", params=params)
         resp.raise_for_status()
-        return parse_distortion_payload(resp.json())
+        try:
+            return parse_distortion_payload(resp.json())
+        except Exception as exc:
+            record_event(
+                "rew_bridge",
+                "distortion_parse_error",
+                {"measurement_id": measurement_id, "error": str(exc)},
+                level="ERROR",
+            )
+            raise
 
     async def configure_measure_pre_sweep(self, request: SweepRequest) -> None:
         """Best-effort configuration of level/notes/naming on REW before sweep."""
@@ -283,6 +324,12 @@ class RewApiClient:
         payload = {"command": command, "parameters": parameters or {}}
         resp = await self.client.post(f"/measurements/{measurement_id}/command", json=payload)
         if _is_pro_error(resp):
+            record_event(
+                "rew_bridge",
+                "pro_required",
+                {"endpoint": f"POST /measurements/{measurement_id}/command", "command": command, "status_code": resp.status_code},
+                level="WARN",
+            )
             raise RewProRequiredError(f"Command '{command}' requires REW Pro.", resp.status_code)
         resp.raise_for_status()
         return dict(resp.json()) if resp.content else {}
@@ -292,6 +339,12 @@ class RewApiClient:
         await self.configure_measure_pre_sweep(request)
         resp = await self.client.post("/measure/command", json={"command": "SPL"})
         if _is_pro_error(resp) or resp.status_code == 405:
+            record_event(
+                "rew_bridge",
+                "pro_required",
+                {"endpoint": "POST /measure/command", "status_code": resp.status_code},
+                level="WARN",
+            )
             raise RewProRequiredError(
                 "Automated sweep triggering via REST API requires REW Pro.",
                 resp.status_code,
@@ -306,6 +359,7 @@ class RewApiClient:
         include_distortion: bool = True,
     ) -> MeasurementBundle:
         """Fetch metadata, raw unsmoothed FR ('None'), impulse response, and distortion."""
+        t0 = time.perf_counter()
         summary = await self.get_measurement(measurement_id)
         fr = await self.get_frequency_response(measurement_id, smoothing="None", unit="SPL")
 
@@ -313,16 +367,40 @@ class RewApiClient:
         if include_impulse:
             try:
                 impulse = await self.get_impulse_response(measurement_id)
-            except httpx.HTTPStatusError:
+            except (httpx.HTTPStatusError, ValueError) as exc:
+                record_event(
+                    "rew_bridge",
+                    "impulse_unavailable",
+                    {"measurement_id": measurement_id, "error": str(exc)},
+                    level="WARN",
+                )
                 impulse = None
 
         distortion: Optional[DistortionData] = None
         if include_distortion:
             try:
                 distortion = await self.get_distortion(measurement_id)
-            except httpx.HTTPStatusError:
+            except (httpx.HTTPStatusError, ValueError) as exc:
+                record_event(
+                    "rew_bridge",
+                    "distortion_unavailable",
+                    {"measurement_id": measurement_id, "error": str(exc)},
+                    level="WARN",
+                )
                 distortion = None
 
+        duration_ms = round((time.perf_counter() - t0) * 1000.0, 2)
+        record_event(
+            "rew_bridge",
+            "bundle_pulled",
+            {
+                "measurement_id": measurement_id,
+                "fr_points": len(fr.frequencies_hz),
+                "has_impulse": impulse is not None,
+                "has_distortion": distortion is not None,
+                "duration_ms": duration_ms,
+            },
+        )
         return MeasurementBundle(
             summary=summary,
             frequency_response=fr,
@@ -376,6 +454,12 @@ class RewApiClient:
         }
         resp = await self.client.post("/rta/configuration", json=payload)
         if _is_pro_error(resp):
+            record_event(
+                "rew_bridge",
+                "pro_required",
+                {"endpoint": "POST /rta/configuration", "status_code": resp.status_code},
+                level="WARN",
+            )
             raise RewProRequiredError("Configuring RTA requires REW Pro.", resp.status_code)
         resp.raise_for_status()
         return dict(resp.json()) if resp.content else payload
@@ -384,6 +468,12 @@ class RewApiClient:
         """Issue an RTA command ('Start', 'Stop', 'Reset averaging', 'Save current', etc.)."""
         resp = await self.client.post("/rta/command", json={"command": command})
         if _is_pro_error(resp) or resp.status_code == 405:
+            record_event(
+                "rew_bridge",
+                "pro_required",
+                {"endpoint": "POST /rta/command", "command": command, "status_code": resp.status_code},
+                level="WARN",
+            )
             raise RewProRequiredError(f"RTA command '{command}' requires REW Pro.", resp.status_code)
         resp.raise_for_status()
         return dict(resp.json()) if resp.content else {}
@@ -397,10 +487,15 @@ class RewApiClient:
             return None
         mag_b64 = data.get("magnitude") if "magnitude" in data else data.get("magnitudes")
         if not mag_b64:
+            record_event("rew_bridge", "rta_empty_data", {}, level="WARN")
             return None
         phase_b64 = data.get("phase") if "phase" in data else data.get("phases")
-        magnitudes = decode_base64_float32(mag_b64)
-        phases = decode_base64_float32(phase_b64)
+        try:
+            magnitudes = decode_base64_float32(mag_b64)
+            phases = decode_base64_float32(phase_b64)
+        except Exception as exc:
+            record_event("rew_bridge", "rta_decode_error", {"error": str(exc)}, level="ERROR")
+            raise
         start_freq = float(data.get("startFreq", data.get("startFreqHz", 20.0)))
         ppo_raw = data.get("ppo")
         ppo = int(ppo_raw) if ppo_raw is not None else None

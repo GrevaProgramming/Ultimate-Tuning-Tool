@@ -1,0 +1,25 @@
+{
+  "name": "08_human_chaos_and_headroom",
+  "description": "Human workflow chaos: inches entered in cm field, skipped Step 0 attempt, invalid 422 distance check, DSP 5 Hz / 0.1 ms quantization, and +4 dB overlapping PEQ gain triggering 0 dBFS uniform trim.",
+  "topology_preset": "2way_front_sub",
+  "dsp_mode": "manual",
+  "target_curve_id": "audiofrog_wehmeyer",
+  "dsp_constraints": {
+    "freq_step_hz": 5.0,
+    "delay_step_ms": 0.1,
+    "gain_step_db": 0.5
+  },
+  "human_chaos": {
+    "inches_entered_in_cm_field": true,
+    "skip_step0_gain_staging": true,
+    "contradictory_ear_check": "left",
+    "overlapping_peq_boost_test": true,
+    "double_click_solve_phase": true
+  },
+  "expected": {
+    "expect_inch_warning": true,
+    "expect_step0_rejected": true,
+    "expect_422_guardrail": true,
+    "expect_headroom_trimmed": true
+  }
+}

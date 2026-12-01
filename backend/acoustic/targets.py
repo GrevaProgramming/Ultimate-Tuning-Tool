@@ -186,3 +186,30 @@ def evaluate_target_curve(
     offsets = np.asarray(spec.anchor_offsets_db, dtype=np.float64)
     log_q = np.log10(np.clip(np.asarray(frequencies_hz, dtype=np.float64), 10.0, 24000.0))
     return np.interp(log_q, log_anchors, offsets).tolist()
+
+
+def compute_pair_target_curve(
+    curve_id: str,
+    frequencies_hz: list[float],
+    hpf_hz: Optional[float] = None,
+    lpf_hz: Optional[float] = None,
+    custom_curve: Optional[dict[str, Any]] = None,
+) -> list[float]:
+    """Compute acoustic target offsets (dB) shaped by 24 dB/oct Linkwitz-Riley HPF/LPF roll-offs."""
+    if not frequencies_hz:
+        return []
+    base = np.asarray(
+        evaluate_target_curve(curve_id, frequencies_hz, custom_curve=custom_curve),
+        dtype=np.float64,
+    )
+    freqs = np.maximum(np.asarray(frequencies_hz, dtype=np.float64), 1.0)
+    if hpf_hz is not None and float(hpf_hz) > 10.0:
+        r_hp = freqs / float(hpf_hz)
+        mag_hp = (r_hp**4) / (1.0 + (r_hp**4))
+        base = base + 20.0 * np.log10(np.maximum(mag_hp, 1e-9))
+    if lpf_hz is not None and float(lpf_hz) > 10.0:
+        r_lp = float(lpf_hz) / freqs
+        mag_lp = (r_lp**4) / (1.0 + (r_lp**4))
+        base = base + 20.0 * np.log10(np.maximum(mag_lp, 1e-9))
+    base = np.maximum(-40.0, base)
+    return np.round(base, 2).tolist()

@@ -1,0 +1,36 @@
+{
+  "name": "07_corrupted_rew_payloads_protocol",
+  "description": "Adversarial REW protocol faults: 403 Free-tier fallback, transient HTTP 500, malformed Base64, NaN/mismatched grid, missing distortion columns, double-click solves.",
+  "topology_preset": "2way_front_sub",
+  "dsp_mode": "manual",
+  "target_curve_id": "audiofrog_wehmeyer",
+  "protocol_faults": {
+    "pro_licensed": false,
+    "http_500_endpoints": {
+      "/rta/captured-data": 1
+    },
+    "malformed_base64_endpoints": {
+      "/frequency-response": 1
+    },
+    "missing_distortion_columns": true
+  },
+  "trace_overrides": [
+    {
+      "channel_id": "FL_Tweeter",
+      "stage": "lp_ta_pass1",
+      "pass_number": 1,
+      "inject_nan": true,
+      "mismatch_grid": true
+    }
+  ],
+  "human_chaos": {
+    "double_click_solve_ta": true,
+    "double_click_solve_eq": true,
+    "double_click_solve_phase": true
+  },
+  "expected": {
+    "allow_resilient_rew_502": true,
+    "expect_rew_protocol_errors_handled": true,
+    "expect_pro_fallback": true
+  }
+}

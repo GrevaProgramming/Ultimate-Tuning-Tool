@@ -1,8 +1,10 @@
 import { useEffect, useState } from "react";
 import { api, ChannelConfig, DriverType, SnrCheckResult, TracePlotData, TraceRecord, TuningSession } from "../api/client";
 import { AcousticChart } from "../components/AcousticChart";
-import { InfoTip, StepHeader } from "../components/Disclosure";
-import { MicDisciplineBanner } from "../components/MicDisciplineBanner";
+import { ChannelMutePrompt, isFastModeEnabled, MutePromptTarget } from "../components/ChannelMutePrompt";
+import { InfoTip } from "../components/Disclosure";
+import { StepShell } from "../components/StepShell";
+import { VisualGuide } from "../components/VisualGuide";
 
 interface Props {
   session: TuningSession;
@@ -12,7 +14,7 @@ interface Props {
 }
 
 const DEFAULT_PINK_HPF_HZ: Record<DriverType, number> = {
-  tweeter: 600,
+  tweeter: 1500,
   midrange: 100,
   midbass: 40,
   subwoofer: 18,
@@ -36,6 +38,8 @@ export function Step2RawSweeps({ session, useMock, onSessionUpdate, onNext }: Pr
   const [selectedPlot, setSelectedPlot] = useState<TracePlotData | null>(null);
   const [chartTab, setChartTab] = useState<"snr" | "fr">("snr");
   const [snrByChannel, setSnrByChannel] = useState<Record<string, SnrCheckResult>>({});
+  const [safetyWarnings, setSafetyWarnings] = useState<string[]>([]);
+  const [mutePrompt, setMutePrompt] = useState<MutePromptTarget | null>(null);
   const [err, setErr] = useState<string | null>(null);
 
   const loadTraces = async () => {
@@ -86,7 +90,7 @@ export function Step2RawSweeps({ session, useMock, onSessionUpdate, onNext }: Pr
     }
   };
 
-  const handleMeasureMmm = async (ch: ChannelConfig) => {
+  const executeMeasureMmm = async (ch: ChannelConfig) => {
     setErr(null);
     setMeasuringId(ch.id);
     try {
@@ -103,6 +107,13 @@ export function Step2RawSweeps({ session, useMock, onSessionUpdate, onNext }: Pr
       if (res.snr_check) {
         setSnrByChannel((prev) => ({ ...prev, [ch.id]: res.snr_check! }));
       }
+      if (res.safety_warnings?.length) {
+        setSafetyWarnings(res.safety_warnings);
+      } else if (res.wrong_speaker_suspected) {
+        setSafetyWarnings(["This doesn't look like the selected speaker — check your DSP mutes."]);
+      } else {
+        setSafetyWarnings([]);
+      }
       await loadTraces();
       const plot = await api.getTracePlot(session.session_id, res.trace.trace_id);
       setSelectedPlot(plot);
@@ -113,33 +124,77 @@ export function Step2RawSweeps({ session, useMock, onSessionUpdate, onNext }: Pr
     }
   };
 
+  const handleMeasureWithPrompt = (ch: ChannelConfig) => {
+    if (isFastModeEnabled(session.session_id)) {
+      executeMeasureMmm(ch);
+      return;
+    }
+    setMutePrompt({
+      targetLabel: ch.label,
+      channelId: ch.id,
+      actionLabel: `Capture Raw MMM (${ch.label})`,
+      onReady: () => executeMeasureMmm(ch),
+    });
+  };
+
   const latestSnr = Object.values(snrByChannel).find((s) => s.warning) || Object.values(snrByChannel)[0] || null;
   const hasChartData = Boolean(selectedPlot || ambientPlot);
 
   return (
-    <div style={{ display: "flex", flexDirection: "column", gap: "0.85rem" }}>
-      <MicDisciplineBanner
-        technique="Moving Mic Method (MMM)"
-        muteOthers
-        volumeLockReminder
-        volumeHint="Moderate-to-Loud Comfortable Volume"
-        instruction="First capture a Silent Cabin Baseline with all audio muted. Then slowly swirl the mic in a figure-8 around your head and ears while band-limited pink noise plays (~30 averages). Mute all other speakers before each driver."
+    <>
+      <ChannelMutePrompt
+        sessionId={session.session_id}
+        target={mutePrompt}
+        onClose={() => setMutePrompt(null)}
       />
 
-      <div className="card" style={{ display: "flex", flexDirection: "column", gap: "0.85rem" }}>
-        <StepHeader
-          step={2}
-          title="Ambient Floor & Raw MMM"
-          action="1. Capture the silent cabin noise floor, then 2. sweep each speaker individually."
-          tip="Band-limited pink noise keeps raw drivers safe before crossovers exist (Tweeter ≥ 600 Hz, Midrange ≥ 100 Hz, Midbass ≥ 40 Hz, Sub ≥ 15 Hz)."
-        />
-
+      <StepShell
+        step={2}
+        title="Ambient Floor & Raw MMM"
+        subtitle="Capture the silent cabin noise floor first, then measure each speaker individually with Ear-Swirl MMM."
+        stepTitle="Ambient & Raw MMM"
+        tags={[
+          {
+            label: "Ear-Swirl MMM",
+            tone: "ok",
+            tooltip: "Moving Mic Method: swirl the mic in small circles near each ear, alternating left & right (~30 averages).",
+          },
+          {
+            label: "Mute All Other Speakers",
+            tone: "warn",
+            tooltip: "Before measuring each speaker, mute every other channel in your DSP so only one speaker plays.",
+          },
+          {
+            label: "Comfortably Loud · VOL LOCK",
+            tone: "info",
+            tooltip:
+              "Steps 0 & 3 are the ONLY max-clean-volume steps. Here and through Step 9, lock a comfortably loud listening volume (UTT's automatic 15 dB SNR check alerts you if too quiet).",
+          },
+        ]}
+        guideContent={
+          <div style={{ display: "flex", flexDirection: "column", gap: "0.65rem", fontSize: "0.84rem" }}>
+            <ol style={{ margin: 0, paddingLeft: "1.2rem", display: "grid", gap: "0.25rem" }}>
+              <li>
+                <strong>Silent Cabin Noise Floor:</strong> Turn off HVAC fans, close doors, mute all speakers, and
+                capture the ambient baseline so UTT checks signal-to-noise ratio (SNR) on every subsequent measurement.
+              </li>
+              <li>
+                <strong>Ear-Swirl Raw MMM:</strong> Set your volume to a <strong>comfortably loud</strong> listening
+                level (Steps 0 &amp; 3 are the only max-clean-volume steps) and leave master volume locked through Step
+                9 — UTT&apos;s automatic 15 dB SNR check will alert you if it is too quiet. For each speaker, mute all
+                other channels while software pink-noise HPFs protect raw drivers.
+              </li>
+            </ol>
+            <VisualGuide variant="mmm_swirl" />
+          </div>
+        }
+      >
         <div className="ch-row">
           <div className="row" style={{ gap: "0.5rem" }}>
-            <strong>Silent Cabin Noise Floor</strong>
+            <strong>1. Silent Cabin Noise Floor (Mute All Audio)</strong>
             <InfoTip
-              label="Why capture ambient baseline"
-              text="Close doors/windows, mute all speakers, and capture 4 seconds of cabin noise so UTT can verify clean SNR on every sweep."
+              label="Capture ambient baseline"
+              text="Turn off A/C fans, close doors, mute all speakers, and capture the quiet cabin floor once."
             />
             {ambientTrace && (
               <span className="badge ok">
@@ -158,6 +213,11 @@ export function Step2RawSweeps({ session, useMock, onSessionUpdate, onNext }: Pr
 
         {err && <div className="banner danger">{err}</div>}
         {latestSnr?.warning && <div className="banner warn">{latestSnr.warning}</div>}
+        {safetyWarnings.map((w, i) => (
+          <div key={`raw-sw-${i}`} className="banner warn">
+            <strong>Sweep Safety Check:</strong> {w}
+          </div>
+        ))}
 
         <div style={{ display: "flex", flexDirection: "column", gap: "0.45rem" }}>
           {session.channels.map((ch) => {
@@ -179,7 +239,7 @@ export function Step2RawSweeps({ session, useMock, onSessionUpdate, onNext }: Pr
 
                 <div className="row" style={{ gap: "0.5rem" }}>
                   <label className="row" style={{ gap: "0.3rem", fontSize: "0.78rem", color: "var(--text-muted)" }}>
-                    <span>HPF</span>
+                    <span>Pink HPF</span>
                     <input
                       type="number"
                       min={minHpf}
@@ -190,12 +250,15 @@ export function Step2RawSweeps({ session, useMock, onSessionUpdate, onNext }: Pr
                       style={{ width: "74px" }}
                     />
                     <span className="mono">Hz</span>
-                    <InfoTip label="Safe Pink HPF" text={`Driver protection floor for ${ch.label}: minimum ${minHpf} Hz.`} />
+                    <InfoTip
+                      label="Pink noise protection HPF"
+                      text={`High-pass protection applied to the raw pink noise signal (minimum ${minHpf} Hz for this driver type).`}
+                    />
                   </label>
                   <button
                     className={`btn ${chTraces.length > 0 ? "" : "primary"}`}
                     disabled={measuringId !== null}
-                    onClick={() => handleMeasureMmm(ch)}
+                    onClick={() => handleMeasureWithPrompt(ch)}
                   >
                     {measuringId === ch.id ? "Capturing..." : chTraces.length > 0 ? "Re-capture" : "Capture Raw MMM"}
                   </button>
@@ -232,11 +295,12 @@ export function Step2RawSweeps({ session, useMock, onSessionUpdate, onNext }: Pr
         )}
 
         <div className="step-footer">
+          <span />
           <button className="btn primary" onClick={onNext}>
             Continue to Step 3 →
           </button>
         </div>
-      </div>
-    </div>
+      </StepShell>
+    </>
   );
 }

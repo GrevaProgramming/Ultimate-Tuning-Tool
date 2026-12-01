@@ -23,6 +23,9 @@ if str(ROOT_DIR) not in sys.path:
     sys.path.insert(0, str(ROOT_DIR))
 
 from backend.app import create_app
+from backend.config import load_config
+from backend.diagnostics import export_diagnostic_bundle, install_global_exception_hooks
+from backend.session.store import SessionStore
 
 
 def _find_free_port() -> int:
@@ -32,13 +35,24 @@ def _find_free_port() -> int:
 
 
 def main(argv: list[str] | None = None) -> int:
+    install_global_exception_hooks()
     parser = argparse.ArgumentParser(description="REW Car Tuner Desktop")
     parser.add_argument(
         "--smoke-test",
         action="store_true",
         help="Start backend, verify /api/health and built frontend/, then exit 0.",
     )
+    parser.add_argument(
+        "--diag-bundle",
+        action="store_true",
+        help="Export a forensic diagnostics zip bundle into user logs and exit 0.",
+    )
     args = parser.parse_args(argv)
+
+    if args.diag_bundle:
+        bundle_path = export_diagnostic_bundle(store=SessionStore(), config=load_config())
+        print(json.dumps({"bundle_path": str(bundle_path), "size_bytes": bundle_path.stat().st_size}))
+        return 0
 
     port = _find_free_port()
     app = create_app()

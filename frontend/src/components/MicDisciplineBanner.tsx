@@ -34,8 +34,8 @@ export function MicDisciplineBanner({
             <span className="row" style={{ gap: "0.25rem" }}>
               <span className="badge info">VOL LOCK</span>
               <InfoTip
-                label="Volume Lock Rule"
-                text="Do NOT change head unit volume between steps — altering volume breaks relative level matching across drivers."
+                label="Keep volume locked"
+                text="Leave your head unit volume knob untouched at the same setting across Steps 2–9 so channel levels stay directly comparable."
               />
             </span>
           )}

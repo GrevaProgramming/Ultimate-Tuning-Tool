@@ -1,0 +1,19 @@
+{
+  "name": "02_weak_tweeter_loud_midbass",
+  "description": "Weak left tweeter (-7.5 dB) + hot right midbass (+5.5 dB) verifies weakest-speaker target leveling.",
+  "topology_preset": "3way_front_sub",
+  "dsp_mode": "manual",
+  "target_curve_id": "audiofrog_wehmeyer",
+  "drivers": [
+    { "channel_id": "FL_Tweeter", "driver_type": "tweeter", "side": "left", "distance_cm": 86.0, "sensitivity_db": 74.5, "fs_hz": 1100.0, "natural_lf_hz": 1500.0, "natural_hf_hz": 18500.0, "lf_slope_db_oct": 12.0, "hf_slope_db_oct": 6.0, "thd_fs_knee_hz": 1700.0 },
+    { "channel_id": "FR_Tweeter", "driver_type": "tweeter", "side": "right", "distance_cm": 120.0, "sensitivity_db": 81.5, "fs_hz": 1100.0, "natural_lf_hz": 1500.0, "natural_hf_hz": 18500.0, "lf_slope_db_oct": 12.0, "hf_slope_db_oct": 6.0, "thd_fs_knee_hz": 1700.0 },
+    { "channel_id": "FL_Midrange", "driver_type": "midrange", "side": "left", "distance_cm": 92.0, "sensitivity_db": 82.5, "fs_hz": 160.0, "natural_lf_hz": 190.0, "natural_hf_hz": 6500.0, "thd_fs_knee_hz": 220.0 },
+    { "channel_id": "FR_Midrange", "driver_type": "midrange", "side": "right", "distance_cm": 125.0, "sensitivity_db": 82.8, "fs_hz": 160.0, "natural_lf_hz": 190.0, "natural_hf_hz": 6500.0, "thd_fs_knee_hz": 220.0 },
+    { "channel_id": "FL_Midbass", "driver_type": "midbass", "side": "left", "distance_cm": 104.0, "sensitivity_db": 87.5, "fs_hz": 55.0, "natural_lf_hz": 62.0, "natural_hf_hz": 2800.0, "thd_fs_knee_hz": 68.0 },
+    { "channel_id": "FR_Midbass", "driver_type": "midbass", "side": "right", "distance_cm": 136.0, "sensitivity_db": 88.5, "fs_hz": 55.0, "natural_lf_hz": 62.0, "natural_hf_hz": 2800.0, "thd_fs_knee_hz": 68.0 },
+    { "channel_id": "Subwoofer", "driver_type": "subwoofer", "side": "center", "distance_cm": 176.0, "sensitivity_db": 89.0, "fs_hz": 26.0, "natural_lf_hz": 25.0, "natural_hf_hz": 175.0, "thd_fs_knee_hz": 28.0 }
+  ],
+  "expected": {
+    "expect_weakest_channel": "FL_Tweeter"
+  }
+}

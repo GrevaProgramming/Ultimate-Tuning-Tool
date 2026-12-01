@@ -33,10 +33,30 @@ class DspMode(str, Enum):
     MINIDSP = "minidsp"
 
 
+class TuningMode(str, Enum):
+    FRESH = "fresh"
+    ITERATE = "iterate"
+
+
+class PresetSnapshotRecord(BaseModel):
+    """Metadata record for an uploaded hardware DSP preset file stored in the session vault."""
+
+    snapshot_id: str = Field(default_factory=lambda: str(uuid.uuid4()))
+    session_id: str
+    title: str
+    step_tag: str = "manual"
+    original_filename: str
+    size_bytes: int = 0
+    starred: bool = False
+    notes: str = ""
+    created_at: str = Field(default_factory=lambda: datetime.now(timezone.utc).isoformat())
+
+
 class TraceStage(str, Enum):
     AMBIENT_BASELINE = "ambient_baseline"
     RAW = "raw"
     NEARFIELD_DISTORTION = "nearfield_distortion"
+    LEVEL_MATCH = "level_match"
     LP_TA_PASS1 = "lp_ta_pass1"
     LP_TA_PASS2 = "lp_ta_pass2"
     MMM_EQ = "mmm_eq"
@@ -48,6 +68,7 @@ STAGE_LABELS: dict[TraceStage, str] = {
     TraceStage.AMBIENT_BASELINE: "Ambient",
     TraceStage.RAW: "Raw",
     TraceStage.NEARFIELD_DISTORTION: "NF_Distortion",
+    TraceStage.LEVEL_MATCH: "LevelMatch",
     TraceStage.LP_TA_PASS1: "LP_TA",
     TraceStage.LP_TA_PASS2: "LP_TA",
     TraceStage.MMM_EQ: "MMM",
@@ -217,6 +238,9 @@ class TuningSession(BaseModel):
     vehicle: str = ""
     topology_preset: str = "2way_front_sub"
     dsp_mode: DspMode = DspMode.MANUAL
+    tuning_mode: TuningMode = TuningMode.FRESH
+    iterate_eq_strategy: str = "bypass"  # "bypass" | "subtract_imported"
+    imported_peq_by_channel: dict[str, list[dict[str, Any]]] = Field(default_factory=dict)
     input_device: Optional[str] = None
     output_device: Optional[str] = None
     calibration_file: Optional[CalibrationFileInfo] = None

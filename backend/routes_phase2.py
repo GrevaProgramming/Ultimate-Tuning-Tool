@@ -13,10 +13,16 @@ import httpx
 import numpy as np
 from pydantic import BaseModel, Field
 
-from backend.acoustic.crossovers import build_crossover_plot, solve_lower_crossover
+from backend.acoustic.crossovers import (
+    assess_existing_slope_fit,
+    build_crossover_plot,
+    solve_lower_crossover,
+)
 from backend.acoustic.distortion import analyze_nearfield_distortion
 from backend.acoustic.safety import (
+    STARTER_HPF_HZ,
     SafetyViolationError,
+    detect_sweep_safety_issues,
     validate_pink_noise_hpf,
     validate_sweep_range,
 )
@@ -33,13 +39,20 @@ from backend.audio.devices import (
     parse_calibration_file,
     should_apply_software_cal,
 )
-from backend.audio.generator import SignalType, TestSignalPlayer, get_driver_pink_noise_hpf
+from backend.audio.generator import (
+    SignalType,
+    TestSignalPlayer,
+    get_channel_id_pink_params,
+    get_driver_pink_noise_hpf,
+)
 from backend.audio.monitor import (
     CLIP_THRESHOLD_DBFS,
     MicClipCheckResult,
     MicPeakMonitor,
     evaluate_peak_clipping,
 )
+from backend.config import AppConfig
+from backend.diagnostics import record_event
 from backend.dsp_targets.base import DspInstructionCard
 from backend.dsp_targets.manual_dsp import ManualDspAdapter
 from backend.paths import get_user_data_dir
@@ -69,6 +82,7 @@ from backend.session.models import (
     SpeakerSide,
     TraceRecord,
     TraceStage,
+    TuningMode,
     TuningSession,
     build_topology_channels,
 )
@@ -83,6 +97,7 @@ class CreateSessionRequest(BaseModel):
     vehicle: str = ""
     topology_preset: str = "2way_front_sub"
     dsp_mode: DspMode = DspMode.MANUAL
+    tuning_mode: TuningMode = TuningMode.FRESH
 
 
 class UpdateSessionRequest(BaseModel):
@@ -91,7 +106,27 @@ class UpdateSessionRequest(BaseModel):
     current_step: Optional[int] = None
     completed_steps: Optional[list[int]] = None
     timing_ref_channel_id: Optional[str] = None
+    tuning_mode: Optional[TuningMode] = None
+    iterate_eq_strategy: Optional[str] = None
     notes: Optional[str] = None
+
+
+class BaselineDspChannelItem(BaseModel):
+    channel_id: str
+    hpf_hz: Optional[float] = None
+    hpf_slope_db: Optional[int] = None
+    hpf_type: Optional[str] = None
+    lpf_hz: Optional[float] = None
+    lpf_slope_db: Optional[int] = None
+    lpf_type: Optional[str] = None
+    delay_ms: Optional[float] = None
+    gain_db: Optional[float] = None
+    inverted: Optional[bool] = None
+
+
+class BaselineDspUpdateRequest(BaseModel):
+    channels: list[BaselineDspChannelItem]
+    set_iterate_mode: bool = True
 
 
 class CalibrationUploadRequest(BaseModel):
@@ -134,6 +169,7 @@ class ChannelMeasureRequest(BaseModel):
     use_mock: bool = False
     use_acoustic_timing_ref: bool = False
     simulate_clip: bool = False
+    simulate_missing_hpf: bool = False
 
 
 class AmbientMeasureRequest(BaseModel):
@@ -166,11 +202,15 @@ class MeasureResponse(BaseModel):
     snr_check: Optional[SnrCheckResult] = None
     clip_check: Optional[MicClipCheckResult] = None
     impulse_blurred: bool = False
+    missing_starter_hpf: bool = False
+    wrong_speaker_suspected: bool = False
+    safety_warnings: list[str] = Field(default_factory=list)
 
 
 class SolveLowerCrossoversRequest(BaseModel):
     channel_ids: Optional[list[str]] = None
     mic_clipped_by_pair: dict[str, bool] = Field(default_factory=dict)
+    override_safety_warnings: bool = False
 
 
 class CrossoverPlotDto(BaseModel):
@@ -195,6 +235,8 @@ class PairCrossoverAnalysis(BaseModel):
     electrical_type: str
     rationale: str
     mic_clipped_backoff: bool = False
+    slopes_look_good: bool = False
+    status_message: Optional[str] = None
     plot: Optional[CrossoverPlotDto] = None
 
 
@@ -222,12 +264,60 @@ class SignalStartRequest(BaseModel):
     level_dbfs: float = -20.0
     output_device: Optional[int | str] = None
     highpass_hz: Optional[float] = None
+    allow_full_scale: bool = False
+
+
+class ChannelIdPinkRequest(BaseModel):
+    channel_id: Optional[str] = None
+    pair_key: Optional[str] = None
+    level_dbfs: float = -26.0
+    dry_run: bool = False
 
 
 class LevelCheckRequest(BaseModel):
     target_key: str
     signal_type: str = "uncorrelated_pink"
     perception: str  # "centered" | "left" | "right"
+
+
+class MeasureLevelRequest(BaseModel):
+    channel_id: str
+    duration_s: float = 4.0
+    averages: int = 16
+    level_dbfs: float = -20.0
+    play_pink_noise: bool = True
+    use_mock: bool = False
+
+
+class MeasureLevelResponse(BaseModel):
+    trace: TraceRecord
+    channel_id: str
+    passband_spl_db: float
+    snr_check: Optional[SnrCheckResult] = None
+
+
+class MicLevelPairTrimDto(BaseModel):
+    pair_key: str
+    label: str
+    left_channel_id: Optional[str] = None
+    left_label: Optional[str] = None
+    left_spl_db: Optional[float] = None
+    right_channel_id: Optional[str] = None
+    right_label: Optional[str] = None
+    right_spl_db: Optional[float] = None
+    cut_channel_id: Optional[str] = None
+    cut_channel_label: Optional[str] = None
+    cut_db: float = 0.0
+    already_balanced: bool = False
+    guidance: str
+
+
+class SolveMicLevelsResponse(BaseModel):
+    channel_spl_db: dict[str, float]
+    pairs: list[MicLevelPairTrimDto]
+    dsp_card: DspInstructionCard
+    warnings: list[str] = Field(default_factory=list)
+    session: TuningSession
 
 
 class SolveImpulseTaRequest(BaseModel):
@@ -239,6 +329,7 @@ class SolveImpulseTaRequest(BaseModel):
 class SolveImpulseTaResponse(BaseModel):
     pass_number: int
     delays_ms: dict[str, float]
+    delay_deltas: dict[str, dict[str, float]] = Field(default_factory=dict)
     dsp_card: DspInstructionCard
     session: TuningSession
     warnings: list[str] = Field(default_factory=list)
@@ -263,6 +354,24 @@ def _get_player(request: Request) -> TestSignalPlayer:
         player = TestSignalPlayer()
         request.app.state.signal_player = player
     return player
+
+
+def _has_sim_rew(request: Request) -> bool:
+    """Return True when a dev-simulator REW transport is attached to app.state."""
+    return getattr(request.app.state, "rew_transport", None) is not None
+
+
+def _make_rew_client(request: Request, timeout: float = 10.0) -> RewApiClient:
+    """Build a RewApiClient using the dev-sim ASGI transport if attached, else live HTTP."""
+    transport = getattr(request.app.state, "rew_transport", None)
+    if transport is not None:
+        return RewApiClient(base_url="http://rew.sim", timeout=timeout, transport=transport)
+    return RewApiClient(base_url=request.app.state.config.rew_base_url, timeout=timeout)
+
+
+def _get_uia_trigger(request: Request) -> Optional[SweepTriggerBackend]:
+    """Return any custom SweepTriggerBackend attached to app.state (e.g. dev simulator)."""
+    return getattr(request.app.state, "rew_uia_trigger", None)
 
 
 def _require_session(store: SessionStore, session_id: str) -> TuningSession:
@@ -504,16 +613,38 @@ async def _capture_channel_measurement(
                 )
             )
         bundle = _synthesize_driver_mock_bundle(channel, trace_label, pass_number=pass_num)
+        if (
+            stage == TraceStage.NEARFIELD_DISTORTION
+            and not req.simulate_missing_hpf
+            and bundle.frequency_response is not None
+        ):
+            starter_hz = STARTER_HPF_HZ.get(channel.driver_type, 80.0)
+            f_arr = np.asarray(bundle.frequency_response.frequencies_hz, dtype=np.float64)
+            m_arr = np.asarray(bundle.frequency_response.magnitude_db, dtype=np.float64)
+            ratio = np.maximum(f_arr, 1.0) / starter_hz
+            lr4 = (ratio**4) / (1.0 + (ratio**4))
+            m_arr = m_arr + np.maximum(-36.0, 20.0 * np.log10(np.maximum(lr4, 1e-6)))
+            bundle.frequency_response.magnitude_db = np.round(m_arr, 2).tolist()
         trigger_method = result.trigger_method
         if stage == TraceStage.NEARFIELD_DISTORTION:
             clip_check = evaluate_peak_clipping(-0.1 if req.simulate_clip else -6.5, monitored=True)
     else:
-        monitor = MicPeakMonitor(input_device=session.input_device) if stage == TraceStage.NEARFIELD_DISTORTION else None
+        has_sim = _has_sim_rew(request)
+        monitor = (
+            MicPeakMonitor(input_device=session.input_device)
+            if (stage == TraceStage.NEARFIELD_DISTORTION and not has_sim)
+            else None
+        )
         if monitor is not None:
             monitor.start()
         try:
-            async with RewApiClient(base_url=request.app.state.config.rew_base_url) as client:
-                coord = SweepCoordinator(client=client, config=request.app.state.config)
+            async with _make_rew_client(request) as client:
+                coord = SweepCoordinator(
+                    client=client,
+                    config=request.app.state.config,
+                    uia_trigger=_get_uia_trigger(request),
+                    poll_interval_s=0.02 if has_sim else 0.5,
+                )
                 result, bundle = await coord.capture_sweep(
                     SweepRequest(
                         label=trace_label,
@@ -531,6 +662,9 @@ async def _capture_channel_measurement(
         if monitor is not None:
             monitor.stop()
             clip_check = monitor.result()
+        elif stage == TraceStage.NEARFIELD_DISTORTION:
+            clip_check = evaluate_peak_clipping(-6.5, monitored=True)
+        if stage == TraceStage.NEARFIELD_DISTORTION:
             if req.simulate_clip:
                 clip_check = evaluate_peak_clipping(-0.1, monitored=True)
             # Also honor any REW metadata headroom/clipping flags if local audio input was locked
@@ -545,6 +679,16 @@ async def _capture_channel_measurement(
     if stage == TraceStage.NEARFIELD_DISTORTION and clip_check is not None and clip_check.clipped:
         session.mic_clipped_backoff_pairs[channel.pair_key] = True
         store.save_session(session)
+        record_event(
+            "measure",
+            "nearfield_clipped",
+            {
+                "session_id": session.session_id,
+                "channel_id": channel.id,
+                "peak_dbfs": clip_check.peak_dbfs,
+            },
+            level="WARN",
+        )
         return MeasureResponse(
             trace=None,
             saved=False,
@@ -567,12 +711,41 @@ async def _capture_channel_measurement(
         pass_number=pass_num,
     )
     snr_check = _check_trace_snr(store, session, bundle, channel)
+    safety_rep = (
+        detect_sweep_safety_issues(
+            channel=channel,
+            frequencies_hz=bundle.frequency_response.frequencies_hz,
+            magnitude_db=bundle.frequency_response.magnitude_db,
+            thd_freqs_hz=bundle.distortion.frequencies_hz if bundle.distortion else None,
+            thd_percent=bundle.distortion.thd_percent if bundle.distortion else None,
+            check_starter_hpf=(stage == TraceStage.NEARFIELD_DISTORTION),
+            ambient_noise_floor_db=session.ambient_noise_floor_db,
+        )
+        if bundle.frequency_response is not None
+        else None
+    )
     blurred = False
     if bundle.impulse_response and bundle.impulse_response.samples:
         blurred, _ = assess_impulse_clarity(
             bundle.impulse_response.samples,
             bundle.impulse_response.sample_rate_hz or 48000.0,
         )
+    record_event(
+        "measure",
+        f"capture_{stage.value}",
+        {
+            "session_id": session.session_id,
+            "channel_id": channel.id,
+            "pass_number": pass_num,
+            "trigger_method": trigger_method,
+            "peak_time_ms": trace.peak_time_ms,
+            "impulse_blurred": blurred,
+            "missing_starter_hpf": safety_rep.missing_starter_hpf if safety_rep else False,
+            "wrong_speaker_suspected": safety_rep.wrong_speaker_suspected if safety_rep else False,
+            "snr_passed": snr_check.passed if snr_check else None,
+            "snr_margin_db": snr_check.snr_margin_db if snr_check else None,
+        },
+    )
     return MeasureResponse(
         trace=trace,
         saved=True,
@@ -583,6 +756,9 @@ async def _capture_channel_measurement(
         snr_check=snr_check,
         clip_check=clip_check,
         impulse_blurred=blurred,
+        missing_starter_hpf=safety_rep.missing_starter_hpf if safety_rep else False,
+        wrong_speaker_suspected=safety_rep.wrong_speaker_suspected if safety_rep else False,
+        safety_warnings=list(safety_rep.warnings) if safety_rep else [],
     )
 
 
@@ -600,6 +776,7 @@ async def create_session(request: Request, payload: CreateSessionRequest) -> Tun
         vehicle=payload.vehicle,
         topology_preset=payload.topology_preset,
         dsp_mode=payload.dsp_mode,
+        tuning_mode=payload.tuning_mode,
     )
 
 
@@ -625,9 +802,93 @@ async def update_session(
     if payload.completed_steps is not None:
         session.completed_steps = payload.completed_steps
     if payload.timing_ref_channel_id is not None:
+        if payload.timing_ref_channel_id != "loopback":
+            ref_ch = next(
+                (c for c in session.channels if c.id == payload.timing_ref_channel_id),
+                None,
+            )
+            if ref_ch is None:
+                raise HTTPException(
+                    status_code=422,
+                    detail=f"Timing reference channel '{payload.timing_ref_channel_id}' not found in session.",
+                )
+            if ref_ch.driver_type in (DriverType.SUBWOOFER, DriverType.MIDBASS):
+                raise HTTPException(
+                    status_code=422,
+                    detail="Timing reference must be a tweeter (recommended) or midrange — subwoofers and midbass drivers are not valid acoustic timing references.",
+                )
         session.timing_ref_channel_id = payload.timing_ref_channel_id
+    if payload.tuning_mode is not None:
+        session.tuning_mode = payload.tuning_mode
+    if payload.iterate_eq_strategy is not None:
+        if payload.iterate_eq_strategy not in ("bypass", "subtract_imported"):
+            raise HTTPException(
+                status_code=422,
+                detail="iterate_eq_strategy must be 'bypass' or 'subtract_imported'.",
+            )
+        session.iterate_eq_strategy = payload.iterate_eq_strategy
     if payload.notes is not None:
         session.notes = payload.notes
+    return store.save_session(session)
+
+
+@router.delete("/sessions/{session_id}")
+async def delete_session(request: Request, session_id: str) -> dict[str, Any]:
+    deleted = _get_store(request).delete_session(session_id)
+    if not deleted:
+        raise HTTPException(status_code=404, detail=f"Session '{session_id}' not found.")
+    return {"deleted": True, "session_id": session_id}
+
+
+@router.post("/sessions/{session_id}/baseline-dsp", response_model=TuningSession)
+async def save_baseline_dsp(
+    request: Request,
+    session_id: str,
+    payload: BaselineDspUpdateRequest,
+) -> TuningSession:
+    """Import existing hardware DSP values (HPF, LPF, delay, gain, polarity) for Iterate Mode."""
+    store = _get_store(request)
+    session = _require_session(store, session_id)
+    ch_map = {ch.id: ch for ch in session.channels}
+    for item in payload.channels:
+        ch = ch_map.get(item.channel_id)
+        if ch is None:
+            continue
+        if item.hpf_hz is not None:
+            if item.hpf_hz < ch.min_safe_hz or item.hpf_hz > 18000.0:
+                raise HTTPException(
+                    status_code=422,
+                    detail=f"HPF {item.hpf_hz} Hz is outside safe range [{ch.min_safe_hz}, 18000] Hz for {ch.label}.",
+                )
+            ch.dsp_state.hpf_hz = float(item.hpf_hz)
+            ch.dsp_state.hpf_slope_db = int(item.hpf_slope_db or ch.dsp_state.hpf_slope_db or 24)
+            ch.dsp_state.hpf_type = item.hpf_type or ch.dsp_state.hpf_type or "Linkwitz-Riley"
+        if item.lpf_hz is not None:
+            if item.lpf_hz < 25.0 or item.lpf_hz > 20000.0:
+                raise HTTPException(status_code=422, detail=f"LPF {item.lpf_hz} Hz is out of range for {ch.label}.")
+            ch.dsp_state.lpf_hz = float(item.lpf_hz)
+            ch.dsp_state.lpf_slope_db = int(item.lpf_slope_db or ch.dsp_state.lpf_slope_db or 24)
+            ch.dsp_state.lpf_type = item.lpf_type or ch.dsp_state.lpf_type or "Linkwitz-Riley"
+        if item.delay_ms is not None:
+            if item.delay_ms < 0.0 or item.delay_ms > 50.0:
+                raise HTTPException(status_code=422, detail=f"Delay {item.delay_ms} ms must be 0..50 ms.")
+            ch.dsp_state.delay_ms = round(float(item.delay_ms), 2)
+        if item.gain_db is not None:
+            if item.gain_db < -30.0 or item.gain_db > 12.0:
+                raise HTTPException(status_code=422, detail=f"Gain {item.gain_db} dB must be -30..+12 dB.")
+            ch.dsp_state.gain_db = round(float(item.gain_db), 2)
+        if item.inverted is not None:
+            ch.dsp_state.inverted = bool(item.inverted)
+
+    if payload.set_iterate_mode:
+        session.tuning_mode = TuningMode.ITERATE
+    session.change_log.append(
+        {
+            "timestamp": session.updated_at,
+            "change_key": "baseline_dsp_import",
+            "summary": f"Imported existing DSP baseline across {len(payload.channels)} channel(s).",
+        }
+    )
     return store.save_session(session)
 
 
@@ -686,7 +947,7 @@ async def upload_calibration(
 
     rew_status = "unknown"
     try:
-        async with RewApiClient(base_url=request.app.state.config.rew_base_url, timeout=1.5) as client:
+        async with _make_rew_client(request, timeout=1.5) as client:
             rew_status = await client.push_input_calibration(str(cal_path))
     except Exception:
         rew_status = "unknown"
@@ -868,11 +1129,12 @@ async def measure_ambient_baseline(
         trigger_method = result.trigger_method
     else:
         try:
-            async with RewApiClient(base_url=request.app.state.config.rew_base_url) as client:
+            async with _make_rew_client(request) as client:
                 coord = MmmCoordinator(
                     client=client,
                     config=request.app.state.config,
                     signal_player=None,
+                    uia_trigger=_get_uia_trigger(request),
                 )
                 result, bundle = await coord.capture_mmm(
                     label=label,
@@ -960,12 +1222,14 @@ async def measure_raw_driver(
         bundle.distortion = None
         trigger_method = result.trigger_method
     else:
+        has_sim = _has_sim_rew(request)
         try:
-            async with RewApiClient(base_url=request.app.state.config.rew_base_url) as client:
+            async with _make_rew_client(request) as client:
                 coord = MmmCoordinator(
                     client=client,
                     config=request.app.state.config,
-                    signal_player=player if payload.play_pink_noise else None,
+                    signal_player=None if has_sim else (player if payload.play_pink_noise else None),
+                    uia_trigger=_get_uia_trigger(request),
                 )
                 result, bundle = await coord.capture_mmm(
                     label=label,
@@ -974,7 +1238,7 @@ async def measure_raw_driver(
                     level_dbfs=payload.level_dbfs,
                     signal_type=sig_type,
                     output_device=session.output_device,
-                    play_pink_noise=payload.play_pink_noise,
+                    play_pink_noise=payload.play_pink_noise and not has_sim,
                     highpass_hz=effective_hpf,
                 )
             trigger_method = result.trigger_method
@@ -991,6 +1255,29 @@ async def measure_raw_driver(
         pass_number=pass_num,
     )
     snr_check = _check_trace_snr(store, session, bundle, channel)
+    safety_rep = (
+        detect_sweep_safety_issues(
+            channel=channel,
+            frequencies_hz=bundle.frequency_response.frequencies_hz,
+            magnitude_db=bundle.frequency_response.magnitude_db,
+            check_starter_hpf=False,
+        )
+        if bundle.frequency_response is not None
+        else None
+    )
+    record_event(
+        "measure",
+        "capture_raw_mmm",
+        {
+            "session_id": session.session_id,
+            "channel_id": channel.id,
+            "highpass_hz": effective_hpf,
+            "trigger_method": trigger_method,
+            "wrong_speaker_suspected": safety_rep.wrong_speaker_suspected if safety_rep else False,
+            "snr_passed": snr_check.passed if snr_check else None,
+            "snr_margin_db": snr_check.snr_margin_db if snr_check else None,
+        },
+    )
     return MeasureResponse(
         trace=trace,
         measurement_title=label,
@@ -998,6 +1285,8 @@ async def measure_raw_driver(
         fr_points=len(bundle.frequency_response.frequencies_hz) if bundle.frequency_response else 0,
         peak_time_ms=None,
         snr_check=snr_check,
+        wrong_speaker_suspected=safety_rep.wrong_speaker_suspected if safety_rep else False,
+        safety_warnings=list(safety_rep.warnings) if safety_rep else [],
     )
 
 
@@ -1060,6 +1349,25 @@ async def solve_lower_crossovers(
             arrs = store.load_trace_arrays(nf_by_ch[rep.id].trace_id)
             dist_freqs = arrs.get("dist_freqs", np.array([])).tolist()
             dist_thd = arrs.get("dist_thd_pct", np.array([])).tolist()
+            nf_freqs = arrs.get("fr_freqs", np.array([])).tolist()
+            nf_mags = arrs.get("fr_mag", np.array([])).tolist()
+            if nf_freqs and not payload.override_safety_warnings:
+                nf_safety = detect_sweep_safety_issues(
+                    channel=rep,
+                    frequencies_hz=nf_freqs,
+                    magnitude_db=nf_mags,
+                    thd_freqs_hz=dist_freqs,
+                    thd_percent=dist_thd,
+                    check_starter_hpf=True,
+                    ambient_noise_floor_db=session.ambient_noise_floor_db,
+                )
+                if nf_safety.missing_starter_hpf:
+                    raise HTTPException(
+                        status_code=422,
+                        detail=nf_safety.warnings[0]
+                        if nf_safety.warnings
+                        else f"STOP — Starter HPF looks OFF on {rep.label}! Go set your conservative starter HPF in your DSP before continuing.",
+                    )
 
         mic_clipped = bool(
             session.mic_clipped_backoff_pairs.get(pair_key, False)
@@ -1087,6 +1395,27 @@ async def solve_lower_crossovers(
             raw_magnitude_db=raw_mag,
             target_hpf_hz=floor_res.recommended_hpf_hz,
         )
+        slopes_ok = False
+        status_msg: Optional[str] = None
+        existing_hpf = rep.dsp_state.hpf_hz
+        if (
+            session.tuning_mode == TuningMode.ITERATE
+            and not floor_res.mic_clipped_backoff
+            and existing_hpf is not None
+            and existing_hpf >= max(rep.min_safe_hz, floor_res.recommended_hpf_hz * 0.85)
+            and raw_freqs
+        ):
+            fit_ok, meas_slope = assess_existing_slope_fit(raw_freqs, raw_mag, existing_hpf, kind="hpf")
+            if fit_ok:
+                slopes_ok = True
+                status_msg = "Slopes look good — no change needed"
+                xover.electrical_hpf_hz = float(existing_hpf)
+                xover.electrical_slope_db = int(rep.dsp_state.hpf_slope_db or xover.electrical_slope_db)
+                xover.electrical_type = rep.dsp_state.hpf_type or xover.electrical_type
+                xover.notes = (
+                    f"{status_msg} (measured ~{meas_slope:.1f} dB/oct matches 24 dB/oct LR target at {existing_hpf:.0f} Hz)."
+                )
+
         plot_data = build_crossover_plot(
             raw_frequencies_hz=raw_freqs,
             raw_magnitude_db=raw_mag,
@@ -1097,14 +1426,15 @@ async def solve_lower_crossovers(
             target_corner_hz=floor_res.recommended_hpf_hz,
         )
 
-        # Apply identical lower HPF to all drivers in the pair; keep LPF OFF until Step 6
+        # Apply identical lower HPF to all drivers in the pair; keep LPF OFF until Step 6 (unless Iterate already has LPF)
         for ch in pair_channels:
             ch.dsp_state.hpf_hz = xover.electrical_hpf_hz
             ch.dsp_state.hpf_slope_db = xover.electrical_slope_db
             ch.dsp_state.hpf_type = xover.electrical_type
-            ch.dsp_state.lpf_hz = None
-            ch.dsp_state.lpf_slope_db = None
-            ch.dsp_state.lpf_type = None
+            if session.tuning_mode != TuningMode.ITERATE:
+                ch.dsp_state.lpf_hz = None
+                ch.dsp_state.lpf_slope_db = None
+                ch.dsp_state.lpf_type = None
             notes_by_id[ch.id] = xover.notes
 
         analyses.append(
@@ -1119,6 +1449,8 @@ async def solve_lower_crossovers(
                 electrical_type=xover.electrical_type,
                 rationale=floor_res.rationale,
                 mic_clipped_backoff=floor_res.mic_clipped_backoff,
+                slopes_look_good=slopes_ok,
+                status_message=status_msg,
                 plot=CrossoverPlotDto(**asdict(plot_data)) if plot_data is not None else None,
             )
         )
@@ -1136,6 +1468,29 @@ async def solve_lower_crossovers(
 
     adapter = ManualDspAdapter()
     card = adapter.format_lower_crossovers(session.channels, notes_by_id)
+    hpf_margins = [
+        round(a.electrical_hpf_hz - next((c.min_safe_hz for c in session.channels if c.id == a.measured_channel_id), 0.0), 1)
+        for a in analyses
+    ]
+    any_below_min_safe = any(
+        a.electrical_hpf_hz < c.min_safe_hz
+        for a in analyses
+        for c in session.channels
+        if c.pair_key == a.pair_key
+    )
+    record_event(
+        "solver",
+        "lower_crossovers",
+        {
+            "session_id": session_id,
+            "pairs": [a.pair_key for a in analyses],
+            "pair_hpfs": {a.pair_key: a.electrical_hpf_hz for a in analyses},
+            "min_hpf_margin_hz": min(hpf_margins) if hpf_margins else None,
+            "any_below_min_safe": any_below_min_safe,
+            "warnings_count": len(warnings),
+            "warnings": warnings,
+        },
+    )
     return SolveLowerCrossoversResponse(analyses=analyses, dsp_card=card, session=session, warnings=warnings)
 
 
@@ -1195,6 +1550,11 @@ async def solve_ruler_ta(
         channels=[c for c in session.channels if c.id in delays],
         notes_by_id=notes,
     )
+    record_event(
+        "solver",
+        "ruler_ta",
+        {"session_id": session_id, "delays_ms": delays, "warnings": warnings},
+    )
     return RulerTaResponse(delays_ms=delays, dsp_card=card, session=session, warnings=warnings)
 
 
@@ -1207,14 +1567,356 @@ async def start_test_signal(request: Request, payload: SignalStartRequest) -> di
             level_dbfs=payload.level_dbfs,
             output_device=payload.output_device,
             highpass_hz=payload.highpass_hz,
+            allow_full_scale=payload.allow_full_scale,
         )
     except RuntimeError as exc:
         raise HTTPException(status_code=503, detail=str(exc)) from exc
 
 
+@router.get("/audio/signal/status")
+async def get_test_signal_status(request: Request) -> dict[str, Any]:
+    return _get_player(request).status()
+
+
 @router.post("/audio/signal/stop")
 async def stop_test_signal(request: Request) -> dict[str, Any]:
     return _get_player(request).stop()
+
+
+@router.post("/sessions/{session_id}/audio/channel-id")
+async def start_channel_id_pink_noise(
+    request: Request,
+    session_id: str,
+    payload: ChannelIdPinkRequest,
+) -> dict[str, Any]:
+    """Play quiet band-limited pink noise to help the user confirm the correct speaker is unmuted."""
+    store = _get_store(request)
+    session = _require_session(store, session_id)
+    if not payload.channel_id and not payload.pair_key:
+        raise HTTPException(status_code=422, detail="Provide channel_id or pair_key for channel verification.")
+
+    if payload.channel_id:
+        ch = _require_channel(session, payload.channel_id)
+        sig_type, safe_hpf, default_lvl = get_channel_id_pink_params(
+            ch.driver_type,
+            side=ch.side,
+            active_hpf_hz=ch.dsp_state.hpf_hz,
+        )
+        target_label = ch.label
+    else:
+        pk = payload.pair_key or ""
+        if pk == "full_system":
+            sig_type = SignalType.UNCORRELATED_PINK
+            safe_hpf = 20.0
+            default_lvl = -26.0
+            target_label = "Full System"
+        else:
+            pchs = [c for c in session.channels if c.pair_key == pk]
+            if not pchs:
+                raise HTTPException(status_code=404, detail=f"Pair '{pk}' not found in session.")
+            hpfs = [
+                get_channel_id_pink_params(c.driver_type, side=None, active_hpf_hz=c.dsp_state.hpf_hz)[1]
+                for c in pchs
+            ]
+            safe_hpf = max(hpfs)
+            default_lvl = -26.0
+            sig_type = SignalType.PINK_MONO if len(pchs) == 1 else SignalType.UNCORRELATED_PINK
+            target_label = pk.title()
+
+    quiet_lvl = min(-18.0, float(payload.level_dbfs or default_lvl))
+    if payload.dry_run:
+        return {
+            "playing": False,
+            "target_label": target_label,
+            "signal_type": sig_type.value,
+            "level_dbfs": quiet_lvl,
+            "highpass_hz": safe_hpf,
+        }
+
+    player = _get_player(request)
+    try:
+        res = player.start(
+            signal_type=sig_type,
+            level_dbfs=quiet_lvl,
+            output_device=session.output_device,
+            highpass_hz=safe_hpf,
+        )
+        res["target_label"] = target_label
+        return res
+    except RuntimeError as exc:
+        raise HTTPException(status_code=503, detail=str(exc)) from exc
+
+
+def _compute_passband_spl(freqs_hz: list[float], mag_db: list[float], channel: ChannelConfig) -> float:
+    """Compute energy-average passband SPL (dB) for a driver within its usable acoustic band."""
+    f = np.asarray(freqs_hz, dtype=np.float64)
+    m = np.asarray(mag_db, dtype=np.float64)
+    if channel.driver_type == DriverType.SUBWOOFER:
+        lo = float(channel.dsp_state.hpf_hz or 30.0)
+        hi = float(channel.dsp_state.lpf_hz or 95.0)
+    elif channel.driver_type == DriverType.TWEETER:
+        lo = max(2500.0, float(channel.dsp_state.hpf_hz or channel.min_safe_hz) * 1.15)
+        hi = 14000.0
+    elif channel.driver_type == DriverType.MIDRANGE:
+        lo = max(250.0, float(channel.dsp_state.hpf_hz or channel.min_safe_hz) * 1.15)
+        hi = min(5000.0, float(channel.dsp_state.lpf_hz or 4500.0) * 0.85)
+    else:
+        lo = max(80.0, float(channel.dsp_state.hpf_hz or channel.min_safe_hz) * 1.15)
+        hi = min(3500.0, float(channel.dsp_state.lpf_hz or 2500.0) * 0.85)
+    mask = (f >= lo) & (f <= max(lo * 1.25, hi)) & np.isfinite(m)
+    if not np.any(mask):
+        mask = np.isfinite(m)
+    vals = m[mask]
+    return round(float(np.median(vals)), 2)
+
+
+@router.post("/sessions/{session_id}/measure/level", response_model=MeasureLevelResponse)
+async def measure_channel_level(
+    request: Request,
+    session_id: str,
+    payload: MeasureLevelRequest,
+) -> MeasureLevelResponse:
+    """Capture a band-limited MMM/RTA trace for Step 4 automated microphone level matching."""
+    store = _get_store(request)
+    session = _require_session(store, session_id)
+    channel = _require_channel(session, payload.channel_id)
+    pass_num = store.next_pass_number(session_id, channel.id, TraceStage.LEVEL_MATCH)
+    label = store.format_trace_label(channel.id, TraceStage.LEVEL_MATCH, pass_num)
+    player = _get_player(request)
+    safe_hpf = max(get_driver_pink_noise_hpf(channel.driver_type), float(channel.dsp_state.hpf_hz or 0.0))
+    sig_type = (
+        SignalType.PINK_LEFT
+        if channel.side == SpeakerSide.LEFT
+        else (SignalType.PINK_RIGHT if channel.side == SpeakerSide.RIGHT else SignalType.PINK_MONO)
+    )
+
+    if payload.use_mock:
+        mock_app = create_mock_rew_app(pro_licensed=False)
+        transport = httpx.ASGITransport(app=mock_app)
+        async with RewApiClient(base_url="http://rew.mock", transport=transport) as client:
+            coord = MmmCoordinator(
+                client=client,
+                config=request.app.state.config,
+                signal_player=None,
+                uia_trigger=_MockTrigger(mock_app, title=label),
+            )
+            result, _ = await coord.capture_mmm(
+                label=label,
+                duration_s=0.05,
+                averages=payload.averages,
+                play_pink_noise=False,
+                highpass_hz=safe_hpf,
+            )
+        bundle = _synthesize_driver_mock_bundle(channel, label, pass_number=pass_num)
+        if bundle.frequency_response is not None:
+            # Realistic left-side door proximity gain (+1.6 dB before trim, reflecting saved DSP gain_db)
+            sim_offset = (1.6 if channel.side == SpeakerSide.LEFT else 0.0) + float(channel.dsp_state.gain_db)
+            bundle.frequency_response.magnitude_db = [
+                round(v + sim_offset, 2) for v in bundle.frequency_response.magnitude_db
+            ]
+        bundle.impulse_response = None
+        bundle.distortion = None
+        trigger_method = result.trigger_method
+    else:
+        has_sim = _has_sim_rew(request)
+        try:
+            async with _make_rew_client(request) as client:
+                coord = MmmCoordinator(
+                    client=client,
+                    config=request.app.state.config,
+                    signal_player=None if has_sim else (player if payload.play_pink_noise else None),
+                    uia_trigger=_get_uia_trigger(request),
+                )
+                result, bundle = await coord.capture_mmm(
+                    label=label,
+                    duration_s=payload.duration_s,
+                    averages=payload.averages,
+                    level_dbfs=payload.level_dbfs,
+                    signal_type=sig_type,
+                    output_device=session.output_device,
+                    play_pink_noise=payload.play_pink_noise and not has_sim,
+                    highpass_hz=safe_hpf,
+                )
+            trigger_method = result.trigger_method
+        except Exception as exc:
+            raise HTTPException(status_code=502, detail=f"REW level capture failed: {exc}") from exc
+
+    _maybe_apply_software_cal(session, bundle)
+    trace = store.save_trace(
+        session_id=session_id,
+        channel_id=channel.id,
+        stage=TraceStage.LEVEL_MATCH,
+        bundle=bundle,
+        trigger_method=trigger_method,
+        pass_number=pass_num,
+    )
+    snr_check = _check_trace_snr(store, session, bundle, channel)
+    spl_db = (
+        _compute_passband_spl(
+            bundle.frequency_response.frequencies_hz,
+            bundle.frequency_response.magnitude_db,
+            channel,
+        )
+        if bundle.frequency_response is not None
+        else 0.0
+    )
+    return MeasureLevelResponse(trace=trace, channel_id=channel.id, passband_spl_db=spl_db, snr_check=snr_check)
+
+
+@router.post("/sessions/{session_id}/solve/mic-levels", response_model=SolveMicLevelsResponse)
+async def solve_mic_levels(
+    request: Request,
+    session_id: str,
+) -> SolveMicLevelsResponse:
+    """Compute exact cut-only (-dB) trim on louder channels from Step 4 mic measurements."""
+    store = _get_store(request)
+    session = _require_session(store, session_id)
+    all_traces = store.list_traces(session_id)
+
+    channel_spl_db: dict[str, float] = {}
+    warnings: list[str] = []
+    for ch in session.channels:
+        ch_traces = [t for t in all_traces if t.channel_id == ch.id and t.has_fr]
+        chosen = next((t for t in reversed(ch_traces) if t.stage == TraceStage.LEVEL_MATCH), None)
+        if chosen is None:
+            chosen = next((t for t in reversed(ch_traces) if t.stage == TraceStage.RAW), None)
+        if chosen is None:
+            continue
+        arrs = store.load_trace_arrays(chosen.trace_id)
+        if "fr_freqs" in arrs and "fr_mag" in arrs:
+            channel_spl_db[ch.id] = _compute_passband_spl(
+                arrs["fr_freqs"].tolist(),
+                arrs["fr_mag"].tolist(),
+                ch,
+            )
+
+    if len(channel_spl_db) < 2:
+        raise HTTPException(
+            status_code=400,
+            detail="Measure at least one stereo pair (L & R) with the mic before calculating level trims.",
+        )
+
+    from backend.dsp_targets.base import DspInstructionRow
+
+    pairs: list[MicLevelPairTrimDto] = []
+    rows: list[DspInstructionRow] = []
+    seen_pairs: list[str] = []
+    for ch in session.channels:
+        if ch.pair_key not in seen_pairs:
+            seen_pairs.append(ch.pair_key)
+
+    for pk in seen_pairs:
+        pchs = [c for c in session.channels if c.pair_key == pk]
+        if len(pchs) < 2:
+            mono = pchs[0]
+            mono_spl = channel_spl_db.get(mono.id)
+            if mono_spl is not None:
+                pairs.append(
+                    MicLevelPairTrimDto(
+                        pair_key=pk,
+                        label=mono.label,
+                        left_channel_id=mono.id,
+                        left_label=mono.label,
+                        left_spl_db=mono_spl,
+                        cut_db=0.0,
+                        already_balanced=True,
+                        guidance=f"{mono.label} measured {mono_spl:.1f} dB SPL (mono channel — cut gain only if overpowering in ear check).",
+                    )
+                )
+            continue
+
+        left_ch = next((c for c in pchs if c.side == SpeakerSide.LEFT), pchs[0])
+        right_ch = next((c for c in pchs if c.side == SpeakerSide.RIGHT), pchs[1])
+        l_spl = channel_spl_db.get(left_ch.id)
+        r_spl = channel_spl_db.get(right_ch.id)
+        if l_spl is None or r_spl is None:
+            warnings.append(f"'{pk}' is missing a mic measurement on {'Left' if l_spl is None else 'Right'} — skipped.")
+            continue
+
+        diff = l_spl - r_spl
+        cut_db = round(abs(diff), 1)
+        if cut_db < 0.3:
+            pairs.append(
+                MicLevelPairTrimDto(
+                    pair_key=pk,
+                    label=pk.title(),
+                    left_channel_id=left_ch.id,
+                    left_label=left_ch.label,
+                    left_spl_db=l_spl,
+                    right_channel_id=right_ch.id,
+                    right_label=right_ch.label,
+                    right_spl_db=r_spl,
+                    cut_db=0.0,
+                    already_balanced=True,
+                    guidance=f"Balanced within {cut_db:.1f} dB ({left_ch.label} {l_spl:.1f} dB vs {right_ch.label} {r_spl:.1f} dB). No cut needed.",
+                )
+            )
+            continue
+
+        louder = left_ch if diff > 0 else right_ch
+        quieter = right_ch if diff > 0 else left_ch
+        louder.dsp_state.gain_db = round(float(louder.dsp_state.gain_db) - cut_db, 1)
+        guidance = (
+            f"Cut {louder.label} by -{cut_db:.1f} dB (new DSP gain: {louder.dsp_state.gain_db:+.1f} dB) "
+            f"to match {quieter.label} ({max(l_spl, r_spl):.1f} vs {min(l_spl, r_spl):.1f} dB SPL)."
+        )
+        pairs.append(
+            MicLevelPairTrimDto(
+                pair_key=pk,
+                label=pk.title(),
+                left_channel_id=left_ch.id,
+                left_label=left_ch.label,
+                left_spl_db=l_spl,
+                right_channel_id=right_ch.id,
+                right_label=right_ch.label,
+                right_spl_db=r_spl,
+                cut_channel_id=louder.id,
+                cut_channel_label=louder.label,
+                cut_db=cut_db,
+                already_balanced=False,
+                guidance=guidance,
+            )
+        )
+        rows.append(
+            DspInstructionRow(
+                id=f"lvl_{louder.id}",
+                channel_id=louder.id,
+                channel_label=louder.label,
+                setting="Channel Gain (Cut-Only)",
+                value=f"-{cut_db:.1f} dB trim (Total {louder.dsp_state.gain_db:+.1f} dB)",
+                notes=guidance,
+            )
+        )
+
+    if 4 not in session.completed_steps:
+        session.completed_steps.append(4)
+    session.current_step = max(session.current_step, 5)
+    record_change_and_flag_downstream(session, "levels", detail="Mic-measured cut-only trims")
+    store.save_session(session)
+
+    copy_lines = ["Channel\tSetting\tValue\tNotes"] + [
+        f"{r.channel_label}\t{r.setting}\t{r.value}\t{r.notes}" for r in rows
+    ]
+    card = DspInstructionCard(
+        title="Manual DSP: Enter Mic-Measured Cut-Only Level Trims",
+        subtitle="Attenuate only the louder channel in each stereo pair so L and R match before Impulse TA.",
+        mode="manual",
+        warning_banner="Keep master head-unit volume locked — never change volume or boost gains during level matching.",
+        rows=rows,
+        copy_text="\n".join(copy_lines),
+    )
+    record_event(
+        "solver",
+        "mic_levels",
+        {"session_id": session_id, "channel_spl_db": channel_spl_db, "pairs_count": len(pairs)},
+    )
+    return SolveMicLevelsResponse(
+        channel_spl_db=channel_spl_db,
+        pairs=pairs,
+        dsp_card=card,
+        warnings=warnings,
+        session=session,
+    )
 
 
 @router.post("/sessions/{session_id}/level-check", response_model=TuningSession)
@@ -1277,6 +1979,13 @@ async def solve_impulse_ta(
     store = _get_store(request)
     session = _require_session(store, session_id)
 
+    # Pass 2 Lock: require Pass 1 Impulse TA before Pass 2 trace refinement
+    if payload.pass_number >= 2 and "1" not in session.last_ta_solve_sig and not payload.measured_peaks_ms:
+        raise HTTPException(
+            status_code=422,
+            detail="Complete Pass 1 Impulse TA before running Pass 2 (Refine).",
+        )
+
     # Subwoofer is never time-aligned via Step 5 Impulse TA (stays on Step 4 ruler baseline
     # until Step 8 Crossover Summation); Midbass can also stay on ruler baseline if skipped.
     excluded_ids = {
@@ -1316,6 +2025,9 @@ async def solve_impulse_ta(
     warnings: list[str] = []
     already_applied = session.last_ta_solve_sig.get(str(payload.pass_number)) == solve_sig
 
+    before_delays = {ch.id: float(ch.dsp_state.delay_ms) for ch in session.channels}
+    delay_deltas: dict[str, dict[str, float]] = {}
+
     if already_applied:
         updated_delays = {
             ch.id: ch.dsp_state.delay_ms
@@ -1326,6 +2038,8 @@ async def solve_impulse_ta(
             cid: f"Pass {payload.pass_number} already applied -> {val:.2f} ms (update DSP and re-sweep before solving again)."
             for cid, val in updated_delays.items()
         }
+        for cid, val in updated_delays.items():
+            delay_deltas[cid] = {"before_ms": round(val, 2), "delta_ms": 0.0, "after_ms": round(val, 2)}
         warnings.append(
             f"Pass {payload.pass_number} delays were already applied for these exact sweeps — update your DSP and re-sweep before solving again."
         )
@@ -1339,7 +2053,13 @@ async def solve_impulse_ta(
         updated_delays = {cid: d for cid, d in updated_delays.items() if cid not in excluded_ids}
         for ch in session.channels:
             if ch.id in updated_delays:
-                ch.dsp_state.delay_ms = updated_delays[ch.id]
+                bef = before_delays.get(ch.id, 0.0)
+                aft = float(updated_delays[ch.id])
+                delta = round(aft - bef, 2)
+                ch.dsp_state.delay_ms = aft
+                delay_deltas[ch.id] = {"before_ms": round(bef, 2), "delta_ms": delta, "after_ms": round(aft, 2)}
+                if session.tuning_mode == TuningMode.ITERATE or bef > 0.0:
+                    notes[ch.id] = f"Current {bef:.2f} ms → {delta:+.2f} ms → New Total {aft:.2f} ms. {notes.get(ch.id, '')}"
             elif ch.driver_type == DriverType.SUBWOOFER:
                 notes[ch.id] = "Subwoofer kept on Step 4 ruler baseline delay; fine-tuned via Step 8 crossover summation."
             elif not payload.include_midbass and ch.driver_type == DriverType.MIDBASS:
@@ -1370,9 +2090,21 @@ async def solve_impulse_ta(
             "phase alignment happens in Step 8 after rough EQ."
         ),
     )
+    record_event(
+        "solver",
+        "impulse_ta",
+        {
+            "session_id": session_id,
+            "pass_number": payload.pass_number,
+            "already_applied": already_applied,
+            "delays_ms": updated_delays,
+            "warnings": warnings,
+        },
+    )
     return SolveImpulseTaResponse(
         pass_number=payload.pass_number,
         delays_ms=updated_delays,
+        delay_deltas=delay_deltas,
         dsp_card=card,
         session=session,
         warnings=warnings,

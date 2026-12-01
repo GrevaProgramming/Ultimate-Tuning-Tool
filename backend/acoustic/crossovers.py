@@ -306,3 +306,45 @@ def solve_upper_crossover(
         electrical_type=elec_type,
         notes=note,
     )
+
+
+def assess_existing_slope_fit(
+    frequencies_hz: list[float],
+    magnitude_db: list[float],
+    corner_hz: float,
+    kind: str = "hpf",
+    target_slope_db: float = 24.0,
+    tol_db_per_oct: float = 4.5,
+) -> tuple[bool, float]:
+    """Check whether an already-crossed measurement follows the ~24 dB/oct LR slope near corner_hz."""
+    if not frequencies_hz or not magnitude_db or len(frequencies_hz) != len(magnitude_db):
+        return False, 0.0
+    fc = float(corner_hz)
+    if fc <= 10.0:
+        return False, 0.0
+
+    freqs = np.asarray(frequencies_hz, dtype=np.float64)
+    mags = np.asarray(magnitude_db, dtype=np.float64)
+    valid = np.isfinite(freqs) & np.isfinite(mags) & (freqs > 0)
+    freqs = freqs[valid]
+    mags = mags[valid]
+    if len(freqs) < 6:
+        return False, 0.0
+
+    if kind == "hpf":
+        lo = max(15.0, fc * 0.42)
+        hi = fc * 0.92
+    else:
+        lo = fc * 1.08
+        hi = min(20000.0, fc * 2.35)
+
+    mask = (freqs >= lo) & (freqs <= hi)
+    if np.sum(mask) < 4:
+        return False, 0.0
+
+    x = np.log2(freqs[mask])
+    y = mags[mask]
+    slope, _ = np.polyfit(x, y, 1)
+    measured_slope = float(round(slope if kind == "hpf" else -slope, 1))
+    is_fit = abs(measured_slope - float(target_slope_db)) <= float(tol_db_per_oct)
+    return is_fit, measured_slope

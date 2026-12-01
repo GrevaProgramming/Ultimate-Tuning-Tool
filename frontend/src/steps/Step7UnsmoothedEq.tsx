@@ -1,22 +1,69 @@
-import { useEffect, useState } from "react";
-import { api, SolveEqResponse, SystemHeadroomPlan, TuningSession } from "../api/client";
+import { ChangeEvent, useCallback, useEffect, useMemo, useRef, useState } from "react";
+import {
+  api,
+  PairTargetsResponse,
+  SnrCheckResult,
+  SolveEqResponse,
+  SystemHeadroomPlan,
+  TracePlotData,
+  TuningSession,
+} from "../api/client";
 import { AcousticChart } from "../components/AcousticChart";
-import { DetailFlap, InfoTip, StepHeader } from "../components/Disclosure";
+import { AdvancedSettingsCog } from "../components/AdvancedSettingsCog";
+import { ChannelMutePrompt, isFastModeEnabled, MutePromptTarget } from "../components/ChannelMutePrompt";
+import { DetailFlap } from "../components/Disclosure";
 import { HeadroomBar } from "../components/HeadroomBar";
 import { ManualDspCard } from "../components/ManualDspCard";
-import { MicDisciplineBanner } from "../components/MicDisciplineBanner";
+import { StepShell } from "../components/StepShell";
+import { VisualGuide } from "../components/VisualGuide";
 
 interface Props {
   session: TuningSession;
+  useMock: boolean;
   onSessionUpdate: (s: TuningSession) => void;
   onNext: () => void;
 }
 
-export function Step7UnsmoothedEq({ session, onSessionUpdate, onNext }: Props) {
+function interpLog(freqs: number[], values: number[], fTarget: number): number {
+  if (!freqs.length || !values.length) return 0;
+  if (fTarget <= freqs[0]) return values[0];
+  const last = freqs.length - 1;
+  if (fTarget >= freqs[last]) return values[last];
+  const logT = Math.log10(Math.max(1, fTarget));
+  let lo = 0;
+  let hi = last;
+  while (lo + 1 < hi) {
+    const mid = (lo + hi) >> 1;
+    if (freqs[mid] <= fTarget) lo = mid;
+    else hi = mid;
+  }
+  const f0 = Math.log10(Math.max(1, freqs[lo]));
+  const f1 = Math.log10(Math.max(1, freqs[hi]));
+  const span = f1 - f0;
+  if (span <= 1e-9) return values[lo];
+  return values[lo] + ((logT - f0) / span) * (values[hi] - values[lo]);
+}
+
+function median(vals: number[]): number {
+  if (!vals.length) return 0;
+  const s = [...vals].sort((a, b) => a - b);
+  const mid = s.length >> 1;
+  return s.length % 2 === 0 ? (s[mid - 1] + s[mid]) / 2 : s[mid];
+}
+
+export function Step7UnsmoothedEq({ session, useMock, onSessionUpdate, onNext }: Props) {
   const [channelId, setChannelId] = useState(session.channels[0]?.id || "");
   const [maxBoost, setMaxBoost] = useState(session.max_boost_db || 4.5);
-  const [higherAccuracy, setHigherAccuracy] = useState(false);
+  const [powerAverages, setPowerAverages] = useState<number | "auto">("auto");
+  const [eqPassNum, setEqPassNum] = useState<number>(1);
+  const [showOppositeDelta, setShowOppositeDelta] = useState(true);
+  const [mmmCountsByCh, setMmmCountsByCh] = useState<Record<string, number>>({});
+  const [plotsByCh, setPlotsByCh] = useState<Record<string, TracePlotData>>({});
   const [resultsByCh, setResultsByCh] = useState<Record<string, SolveEqResponse>>({});
+  const [pairTargets, setPairTargets] = useState<PairTargetsResponse | null>(null);
+  const [snrResult, setSnrResult] = useState<SnrCheckResult | null>(null);
+  const [safetyWarnings, setSafetyWarnings] = useState<string[]>([]);
+  const [eqWarnings, setEqWarnings] = useState<string[]>([]);
   const [batchSummary, setBatchSummary] = useState<{
     solved: number;
     skipped: number;
@@ -24,34 +71,169 @@ export function Step7UnsmoothedEq({ session, onSessionUpdate, onNext }: Props) {
     shiftDb: number;
   } | null>(null);
   const [headroom, setHeadroom] = useState<SystemHeadroomPlan | null>(null);
+  const [mutePrompt, setMutePrompt] = useState<MutePromptTarget | null>(null);
+  const [measuringId, setMeasuringId] = useState<string | null>(null);
   const [busy, setBusy] = useState(false);
   const [err, setErr] = useState<string | null>(null);
+  const peqFileRef = useRef<HTMLInputElement | null>(null);
 
-  useEffect(() => {
-    api
-      .getHeadroom(session.session_id)
-      .then(setHeadroom)
-      .catch(() => {});
+  const loadWorkspaceData = useCallback(async () => {
+    try {
+      const [allTraces, pairData, hr] = await Promise.all([
+        api.listTraces(session.session_id),
+        api.getPairTargets(session.session_id).catch(() => null),
+        api.getHeadroom(session.session_id).catch(() => null),
+      ]);
+      if (pairData) setPairTargets(pairData);
+      if (hr) setHeadroom(hr);
+
+      const mmmTraces = allTraces.filter((t) => t.stage === "mmm_eq");
+      const counts: Record<string, number> = {};
+      const latestByCh: Record<string, string> = {};
+      for (const tr of mmmTraces) {
+        if (tr.channel_id) {
+          counts[tr.channel_id] = (counts[tr.channel_id] || 0) + 1;
+          latestByCh[tr.channel_id] = tr.trace_id;
+        }
+      }
+      setMmmCountsByCh(counts);
+      const entries = await Promise.all(
+        Object.entries(latestByCh).map(async ([cid, tid]) => {
+          const p = await api.getTracePlot(session.session_id, tid).catch(() => null);
+          return [cid, p] as const;
+        })
+      );
+      const nextPlots: Record<string, TracePlotData> = {};
+      for (const [cid, p] of entries) {
+        if (p) nextPlots[cid] = p;
+      }
+      setPlotsByCh(nextPlots);
+    } catch {
+      // Initial fetch failure is surfaced only on user action
+    }
   }, [session.session_id]);
 
-  const result = resultsByCh[channelId] || null;
+  useEffect(() => {
+    loadWorkspaceData();
+  }, [loadWorkspaceData, session.selected_target_curve_id]);
 
-  const handleSolveOne = async () => {
-    if (!channelId) return;
+  const handleStrategyChange = async (strategy: "bypass" | "subtract_imported") => {
+    setErr(null);
+    try {
+      const updated = await api.updateSession(session.session_id, { iterate_eq_strategy: strategy });
+      onSessionUpdate(updated);
+    } catch (ex) {
+      setErr(ex instanceof Error ? ex.message : String(ex));
+    }
+  };
+
+  const handleImportChannelPeq = async (e: ChangeEvent<HTMLInputElement>) => {
+    const file = e.target.files?.[0];
+    if (!file || !channelId) return;
+    setErr(null);
+    try {
+      const content = await file.text();
+      const updated = await api.importChannelPeq(session.session_id, channelId, file.name, content);
+      onSessionUpdate(updated);
+    } catch (ex) {
+      setErr(ex instanceof Error ? ex.message : String(ex));
+    } finally {
+      if (peqFileRef.current) peqFileRef.current.value = "";
+    }
+  };
+
+  const executeMmmCapture = async (cid: string) => {
+    setErr(null);
+    setMeasuringId(cid);
+    setChannelId(cid);
+    try {
+      const res = await api.measureMmm(session.session_id, {
+        channel_id: cid,
+        duration_s: 6.0,
+        averages: 30,
+        use_mock: useMock,
+      });
+      setSnrResult(res.snr_check || null);
+      if (res.safety_warnings?.length) {
+        setSafetyWarnings(res.safety_warnings);
+      } else if (res.wrong_speaker_suspected) {
+        setSafetyWarnings(["This doesn't look like the selected speaker — check your DSP mutes."]);
+      } else {
+        setSafetyWarnings([]);
+      }
+      const [plot, updatedPairs] = await Promise.all([
+        api.getTracePlot(session.session_id, res.trace.trace_id),
+        api.getPairTargets(session.session_id).catch(() => null),
+      ]);
+      setPlotsByCh((prev) => ({ ...prev, [cid]: plot }));
+      setMmmCountsByCh((prev) => ({ ...prev, [cid]: (prev[cid] || 0) + 1 }));
+      if (updatedPairs) setPairTargets(updatedPairs);
+    } catch (ex) {
+      setErr(ex instanceof Error ? ex.message : String(ex));
+    } finally {
+      setMeasuringId(null);
+    }
+  };
+
+  const handleResetChannel = async (cid: string) => {
+    setErr(null);
+    try {
+      const res = await api.resetChannelMmmTraces(session.session_id, cid);
+      setMmmCountsByCh((prev) => ({ ...prev, [cid]: 0 }));
+      setPlotsByCh((prev) => {
+        const next = { ...prev };
+        delete next[cid];
+        return next;
+      });
+      setResultsByCh((prev) => {
+        const next = { ...prev };
+        delete next[cid];
+        return next;
+      });
+      onSessionUpdate(res.session);
+      api.getPairTargets(session.session_id).then(setPairTargets).catch(() => {});
+    } catch (ex) {
+      setErr(ex instanceof Error ? ex.message : String(ex));
+    }
+  };
+
+  const handleMmmCapture = (cid: string) => {
+    setChannelId(cid);
+    const ch = session.channels.find((c) => c.id === cid);
+    if (!ch) return;
+    if (isFastModeEnabled(session.session_id)) {
+      executeMmmCapture(cid);
+      return;
+    }
+    setMutePrompt({
+      targetLabel: ch.label,
+      channelId: ch.id,
+      actionLabel: `Capture MMM (${ch.label})`,
+      onReady: () => executeMmmCapture(cid),
+    });
+  };
+
+  const handleSolveOne = async (targetCid?: string) => {
+    const cid = targetCid || channelId;
+    if (!cid) return;
+    setChannelId(cid);
     setBusy(true);
     setErr(null);
     setBatchSummary(null);
     try {
       const res = await api.solveEq(session.session_id, {
-        channel_id: channelId,
+        channel_id: cid,
         target_curve_id: session.selected_target_curve_id,
         max_boost_db: maxBoost,
-        higher_accuracy: higherAccuracy,
+        higher_accuracy: powerAverages === "auto" || powerAverages >= 2,
+        power_averages: powerAverages === "auto" ? undefined : powerAverages,
         use_weakest_speaker_leveling: true,
       });
-      setResultsByCh((prev) => ({ ...prev, [channelId]: res }));
+      setResultsByCh((prev) => ({ ...prev, [cid]: res }));
+      setEqWarnings(res.warnings || []);
       if (res.headroom) setHeadroom(res.headroom);
       onSessionUpdate(res.session);
+      api.getPairTargets(session.session_id).then(setPairTargets).catch(() => {});
     } catch (ex) {
       setErr(ex instanceof Error ? ex.message : String(ex));
     } finally {
@@ -66,7 +248,8 @@ export function Step7UnsmoothedEq({ session, onSessionUpdate, onNext }: Props) {
       const res = await api.solveAllEq(session.session_id, {
         target_curve_id: session.selected_target_curve_id,
         max_boost_db: maxBoost,
-        higher_accuracy: higherAccuracy,
+        higher_accuracy: powerAverages === "auto" || powerAverages >= 2,
+        power_averages: powerAverages === "auto" ? undefined : powerAverages,
         use_weakest_speaker_leveling: true,
       });
       const nextMap: Record<string, SolveEqResponse> = { ...resultsByCh };
@@ -84,7 +267,15 @@ export function Step7UnsmoothedEq({ session, onSessionUpdate, onNext }: Props) {
         shiftDb: res.target_shift_db,
       });
       if (res.headroom) setHeadroom(res.headroom);
+      const combinedWarnings = [...(res.warnings || [])];
+      for (const item of res.results) {
+        for (const w of item.warnings || []) {
+          if (!combinedWarnings.includes(w)) combinedWarnings.push(w);
+        }
+      }
+      setEqWarnings(combinedWarnings);
       onSessionUpdate(res.session);
+      api.getPairTargets(session.session_id).then(setPairTargets).catch(() => {});
     } catch (ex) {
       setErr(ex instanceof Error ? ex.message : String(ex));
     } finally {
@@ -92,78 +283,74 @@ export function Step7UnsmoothedEq({ session, onSessionUpdate, onNext }: Props) {
     }
   };
 
+  const activeCh = session.channels.find((c) => c.id === channelId) || session.channels[0] || null;
+  const result = activeCh ? resultsByCh[activeCh.id] || null : null;
+  const activePlot = activeCh ? plotsByCh[activeCh.id] || null : null;
+  const oppositeCh = activeCh
+    ? session.channels.find((c) => c.id !== activeCh.id && c.pair_key === activeCh.pair_key) || null
+    : null;
+  const oppositePlot = oppositeCh ? plotsByCh[oppositeCh.id] || null : null;
+
+  // Immediate per-speaker target curve & pre-solve response preview (works even before measurement!)
+  const preSolveChart = useMemo(() => {
+    if (result || !activeCh || !pairTargets) return null;
+    const pairSpec = pairTargets.pairs.find((p) => p.pair_key === activeCh.pair_key);
+    if (!pairSpec || !pairTargets.frequencies_hz.length) return null;
+
+    if (!activePlot?.fr?.frequencies_hz?.length) {
+      return {
+        freqs: pairTargets.frequencies_hz,
+        raw: undefined as number[] | undefined,
+        targetDb: pairSpec.offsets_db,
+        unshiftedTargetDb: undefined,
+      };
+    }
+
+    const freqs = activePlot.fr.frequencies_hz;
+    const raw = activePlot.fr.magnitude_db;
+    const basePairOffsets = freqs.map((f) => interpLog(pairTargets.frequencies_hz, pairSpec.offsets_db, f));
+    const align = pairTargets.system_alignment;
+    let offsetDb: number;
+    if (align) {
+      offsetDb = align.system_offset_db;
+    } else {
+      const hpf = pairSpec.hpf_hz ? pairSpec.hpf_hz * 1.25 : 200;
+      const lpf = pairSpec.lpf_hz ? pairSpec.lpf_hz * 0.8 : 4000;
+      const diffs = freqs
+        .map((f, i) => (f >= hpf && f <= lpf ? raw[i] - basePairOffsets[i] : null))
+        .filter((v): v is number => v !== null);
+      offsetDb = diffs.length ? median(diffs) : median(raw);
+    }
+    const shifted = basePairOffsets.map((v) => v + offsetDb);
+    const unshifted =
+      align && align.downward_shift_db > 0.05
+        ? shifted.map((v) => v + align.downward_shift_db)
+        : undefined;
+    return { freqs, raw, targetDb: shifted, unshiftedTargetDb: unshifted };
+  }, [result, activePlot, activeCh, pairTargets]);
+
+  const measuredCount = session.channels.filter((c) => Boolean(plotsByCh[c.id])).length;
+  const align = pairTargets?.system_alignment;
+  const limitingLabel = result?.limiting_channel_label || batchSummary?.limiting || align?.limiting_channel_label || null;
+  const shiftDb = result?.target_shift_db ?? batchSummary?.shiftDb ?? align?.downward_shift_db ?? 0;
+
   return (
-    <div style={{ display: "flex", flexDirection: "column", gap: "0.85rem" }}>
-      <MicDisciplineBanner
-        technique="Moving Mic Method (MMM)"
-        volumeLockReminder
-        volumeHint={`Target: ${session.selected_target_curve_id} · <60 Hz Boost ≤ 1.5 dB`}
-        instruction="The Unsmoothed-Aware EQ Engine masks narrow acoustic cancellation nulls (never boosted), cuts sharp reflection spikes first, and anchors target levels down to your weakest speaker."
+    <>
+      <ChannelMutePrompt
+        sessionId={session.session_id}
+        target={mutePrompt}
+        onClose={() => setMutePrompt(null)}
       />
 
-      <div className="card" style={{ display: "flex", flexDirection: "column", gap: "0.85rem" }}>
-        <StepHeader
-          step={7}
-          title="Unsmoothed-Aware EQ Engine"
-          action="Solve EQ for all measured channels, then inspect results or export presets."
-          tip="Click Solve All Measured Channels first so weakest-speaker leveling calibrates every driver together."
-          right={
-            <button className="btn primary" onClick={handleSolveAll} disabled={busy}>
-              {busy ? "Solving All..." : "Solve All Measured Channels"}
-            </button>
-          }
-        />
-
-        <div className="ch-row">
-          <div className="row" style={{ gap: "0.5rem" }}>
-            <label className="row" style={{ gap: "0.45rem", fontSize: "0.83rem", color: "var(--text-muted)" }}>
-              <span>Inspect Channel</span>
-              <select value={channelId} onChange={(e) => setChannelId(e.target.value)}>
-                {session.channels.map((ch) => (
-                  <option key={ch.id} value={ch.id}>
-                    {ch.label} {resultsByCh[ch.id] ? "✓" : ""}
-                  </option>
-                ))}
-              </select>
-            </label>
-            <button className="btn sm" onClick={handleSolveOne} disabled={busy || !channelId}>
-              Solve Selected
-            </button>
-          </div>
-
-          <div className="row" style={{ gap: "0.4rem" }}>
-            <a className="btn sm" href={api.getAllPeqZipUrl(session.session_id)} download>
-              All Formats (.zip)
-            </a>
-            {result && (
-              <>
-                <a className="btn sm" href={api.getChannelPeqUrl(session.session_id, result.channel_id)} download>
-                  REW .txt
-                </a>
-                <a className="btn sm" href={api.getMiniDspBiquadUrl(session.session_id, result.channel_id)} download>
-                  MiniDSP 96k
-                </a>
-                <a className="btn sm" href={api.getHelixAfpxUrl(session.session_id, result.channel_id)} download>
-                  Helix .afpx
-                </a>
-              </>
-            )}
-          </div>
-        </div>
-
-        <DetailFlap
-          summary="EQ Options"
-          badge={`+${maxBoost.toFixed(1)} dB · ${higherAccuracy ? "2-Trace Avg" : "Single Trace"}`}
-        >
-          <div className="row" style={{ gap: "1.25rem" }}>
-            <label className="field" style={{ minWidth: "220px" }}>
-              <span className="row" style={{ gap: "0.35rem" }}>
-                <span>Max Boost Ceiling (+{maxBoost.toFixed(1)} dB)</span>
-                <InfoTip
-                  label="Boost ceiling rule"
-                  text="Lower values preserve amplifier headroom and keep filters focused on cutting resonant peaks."
-                />
-              </span>
+      <StepShell
+        step={7}
+        title={`Unsmoothed-Aware EQ Engine (Pass ${eqPassNum})`}
+        subtitle="Keep HPF & LPF ON, click any speaker to inspect its target/measured curve, capture MMM, and solve EQ below."
+        stepTitle="Unsmoothed EQ"
+        headerRight={
+          <AdvancedSettingsCog label="Advanced EQ Settings">
+            <label className="field">
+              <span>Max Boost Ceiling (+{maxBoost.toFixed(1)} dB)</span>
               <input
                 type="range"
                 min="0"
@@ -174,18 +361,291 @@ export function Step7UnsmoothedEq({ session, onSessionUpdate, onNext }: Props) {
               />
             </label>
 
-            <label className="row" style={{ fontSize: "0.84rem", cursor: "pointer" }}>
-              <input
-                type="checkbox"
-                checked={higherAccuracy}
-                onChange={(e) => setHigherAccuracy(e.target.checked)}
-              />
-              <span>Higher Accuracy (2-Measurement Power Average)</span>
+            <label className="field">
+              Measurement Power Averages
+              <select
+                aria-label="Number of measurement power averages"
+                value={powerAverages}
+                onChange={(e) =>
+                  setPowerAverages(e.target.value === "auto" ? "auto" : Number(e.target.value))
+                }
+              >
+                <option value="auto">Auto (Average All Captures · 2+ Recommended)</option>
+                <option value={1}>1 Trace (Single Capture)</option>
+                <option value={2}>2 Traces (Cap at 2)</option>
+                <option value={3}>3 Traces (Cap at 3)</option>
+                <option value={4}>4 Traces (Cap at 4)</option>
+              </select>
             </label>
+          </AdvancedSettingsCog>
+        }
+        tags={[
+          {
+            label: "Ear-Swirl MMM",
+            tone: "ok",
+            tooltip: "Moving Mic Method: alternating 6-loop ear-swirls (~30 averages per capture).",
+          },
+          {
+            label: "Crossovers (HPF + LPF) ON",
+            tone: "ok",
+            tooltip: "Keep both HPF and LPF ON during Step 7 so EQ matches the acoustic response over your crossovers.",
+          },
+          {
+            label: `${powerAverages === "auto" ? "All-Trace Avg (2+ Rec.)" : `${powerAverages}-Trace Avg`} · Comfortably Loud`,
+            tone: "info",
+            tooltip:
+              "Measures at comfortably loud locked volume (Steps 0 & 3 are the only max-clean-volume steps; UTT's 15 dB SNR check alerts you if too quiet) and power-averages multiple captures.",
+          },
+        ]}
+        guideContent={
+          <div style={{ display: "flex", flexDirection: "column", gap: "0.65rem", fontSize: "0.84rem" }}>
+            <ol style={{ margin: 0, paddingLeft: "1.2rem", display: "grid", gap: "0.25rem" }}>
+              <li>
+                <strong>Keep HPF &amp; LPF Active (Comfortably Loud Volume):</strong> Leave all High-Pass and Low-Pass
+                crossovers ON — EQ adjusts each speaker on top of its active crossover response to meet its acoustic pair
+                target curve. Measure at comfortably loud locked volume (UTT&apos;s automatic 15 dB SNR check alerts if
+                too quiet).
+              </li>
+              <li>
+                <strong>Inspect &amp; Capture:</strong> Click any speaker row to preview its target curve. Re-capture
+                MMM if needed (2-measurement power averaging is enabled by default for stability).
+              </li>
+              <li>
+                <strong>Solve Below:</strong> Press <strong>Solve All Measured Channels</strong> below the checklist.
+                UTT masks narrow cancellation nulls, cuts reflection spikes first, and anchors the target level down to
+                your weakest speaker.
+              </li>
+            </ol>
+            <VisualGuide variant="mmm_swirl" />
           </div>
-        </DetailFlap>
+        }
+      >
+        {/* System Target Alignment Card */}
+        <div
+          className="banner info"
+          style={{
+            flexDirection: "column",
+            alignItems: "stretch",
+            gap: "0.35rem",
+            background: "#151922",
+            borderColor: "rgba(126, 226, 184, 0.28)",
+          }}
+        >
+          <div className="row" style={{ justifyContent: "space-between", flexWrap: "wrap", gap: "0.4rem" }}>
+            <strong style={{ color: "var(--text-heading)" }}>
+              System Target Alignment · <span className="mono">{session.selected_target_curve_id}</span>
+            </strong>
+            {limitingLabel ? (
+              <span className="badge ok">
+                Anchor: {limitingLabel} ({shiftDb > 0.05 ? `-${shiftDb.toFixed(1)} dB shift` : "reference ceiling"})
+              </span>
+            ) : (
+              <span className="badge muted">Waiting for MMM traces</span>
+            )}
+          </div>
+          <div style={{ fontSize: "0.82rem", color: "#cfd6e2" }}>
+            {align?.explanation ||
+              "Lowering the target curve to match your weakest speaker instead of over-boosting it to keep up with the rest."}
+          </div>
+        </div>
 
         {err && <div className="banner danger">{err}</div>}
+        {snrResult?.warning && <div className="banner warn">{snrResult.warning}</div>}
+        {safetyWarnings.map((w, i) => (
+          <div key={`s7-sw-${i}`} className="banner warn">
+            <strong>Sweep Safety Check:</strong> {w}
+          </div>
+        ))}
+        {eqWarnings.map((w, i) => (
+          <div key={`s7-ew-${i}`} className="banner warn">
+            <strong>Crossover Detector:</strong> {w}
+          </div>
+        ))}
+
+        {session.tuning_mode === "iterate" && (
+          <div className="banner warn" style={{ flexDirection: "column", alignItems: "stretch", gap: "0.5rem" }}>
+            <div>
+              <strong>Iterate Mode EQ Rule (Avoid Double-Filtering):</strong> Pick one path before measuring/solving:
+            </div>
+            <div className="row" style={{ gap: "0.65rem", flexWrap: "wrap" }}>
+              <label className="row" style={{ gap: "0.35rem", cursor: "pointer", fontSize: "0.82rem" }}>
+                <input
+                  type="radio"
+                  name="iterate-eq-strategy"
+                  checked={(session.iterate_eq_strategy || "bypass") === "bypass"}
+                  onChange={() => handleStrategyChange("bypass")}
+                />
+                <span>(a) Temporarily bypass/flatten DSP EQ before measuring (keep HPF/LPF ON)</span>
+              </label>
+              <label className="row" style={{ gap: "0.35rem", cursor: "pointer", fontSize: "0.82rem" }}>
+                <input
+                  type="radio"
+                  name="iterate-eq-strategy"
+                  checked={session.iterate_eq_strategy === "subtract_imported"}
+                  onChange={() => handleStrategyChange("subtract_imported")}
+                />
+                <span>(b) Import existing REW PEQ (.txt) so UTT subtracts them into one unified filter set</span>
+              </label>
+            </div>
+            {session.iterate_eq_strategy === "subtract_imported" && (
+              <div className="row" style={{ gap: "0.45rem", fontSize: "0.8rem" }}>
+                <input
+                  ref={peqFileRef}
+                  type="file"
+                  accept=".txt"
+                  style={{ display: "none" }}
+                  onChange={handleImportChannelPeq}
+                />
+                <button type="button" className="btn sm" onClick={() => peqFileRef.current?.click()}>
+                  Import Existing PEQ (.txt) for {channelId}
+                </button>
+                {(session.imported_peq_by_channel?.[channelId]?.length || 0) > 0 && (
+                  <>
+                    <span className="badge ok">
+                      {session.imported_peq_by_channel![channelId].length} active filters will be subtracted
+                    </span>
+                    <button
+                      type="button"
+                      className="btn sm danger"
+                      onClick={() => api.clearChannelPeq(session.session_id, channelId).then(onSessionUpdate)}
+                    >
+                      Clear
+                    </button>
+                  </>
+                )}
+              </div>
+            )}
+          </div>
+        )}
+
+        {/* Visible Channel Checklist */}
+        <div style={{ display: "flex", flexDirection: "column", gap: "0.4rem" }}>
+          <div className="row" style={{ justifyContent: "space-between", flexWrap: "wrap", gap: "0.4rem" }}>
+            <strong style={{ fontSize: "0.86rem" }}>
+              Channel Checklist ({measuredCount}/{session.channels.length} measured) — click a channel to inspect
+            </strong>
+            <div className="row" style={{ gap: "0.4rem" }}>
+              <a className="btn sm" href={api.getAllPeqZipUrl(session.session_id)} download>
+                All Formats (.zip)
+              </a>
+              {result && (
+                <>
+                  <a className="btn sm" href={api.getChannelPeqUrl(session.session_id, result.channel_id)} download>
+                    REW .txt
+                  </a>
+                  <a className="btn sm" href={api.getMiniDspBiquadUrl(session.session_id, result.channel_id)} download>
+                    MiniDSP 96k
+                  </a>
+                  <a className="btn sm" href={api.getHelixAfpxUrl(session.session_id, result.channel_id)} download>
+                    Helix .afpx
+                  </a>
+                </>
+              )}
+            </div>
+          </div>
+
+          {session.channels.map((ch) => {
+            const isSelected = activeCh?.id === ch.id;
+            const captureCount = mmmCountsByCh[ch.id] ?? (plotsByCh[ch.id] ? 1 : 0);
+            const isMeasured = captureCount > 0;
+            const isSolved = Boolean(resultsByCh[ch.id]);
+            const isLimiting =
+              limitingLabel === ch.label ||
+              align?.limiting_channel_id === ch.id ||
+              result?.limiting_channel_id === ch.id;
+            const avgLabel = captureCount >= 2 ? `${captureCount}/${captureCount}` : `${captureCount}/2`;
+
+            return (
+              <div
+                key={ch.id}
+                className="ch-row"
+                onClick={() => setChannelId(ch.id)}
+                style={{
+                  cursor: "pointer",
+                  borderColor: isSelected ? "var(--border-strong)" : undefined,
+                  background: isSelected ? "#181b21" : undefined,
+                }}
+              >
+                <div className="row" style={{ gap: "0.45rem", flexWrap: "wrap" }}>
+                  <strong style={{ color: isSelected ? "var(--text-heading)" : "var(--text)" }}>
+                    {ch.label}
+                  </strong>
+                  <span className="badge muted">
+                    HPF {ch.dsp_state.hpf_hz ? `${ch.dsp_state.hpf_hz} Hz` : "Active"} ·{" "}
+                    {ch.dsp_state.lpf_hz
+                      ? `LPF ${ch.dsp_state.lpf_hz} Hz`
+                      : ch.driver_type === "tweeter"
+                      ? "Full-band top"
+                      : "LPF Pending"}
+                  </span>
+                  <span
+                    className={`badge ${captureCount >= 2 ? "ok" : captureCount === 1 ? "info" : "muted"}`}
+                    title={
+                      captureCount === 1
+                        ? "1 of 2 recommended captures taken — take another measurement for accuracy (you can also solve with 1)"
+                        : `${captureCount} MMM capture(s) ready for power averaging`
+                    }
+                  >
+                    {avgLabel}
+                  </span>
+                  {captureCount === 1 && (
+                    <span className="muted" style={{ fontSize: "0.75rem" }}>
+                      Take another measurement for accuracy
+                    </span>
+                  )}
+                  {isSolved && <span className="badge ok">EQ Solved ✓</span>}
+                  {isLimiting && <span className="badge warn">Weakest Anchor</span>}
+                </div>
+
+                <div className="row" style={{ gap: "0.35rem" }} onClick={(e) => e.stopPropagation()}>
+                  <button
+                    type="button"
+                    className={`btn sm ${captureCount >= 2 ? "" : "primary"}`}
+                    disabled={measuringId !== null}
+                    onClick={() => handleMmmCapture(ch.id)}
+                  >
+                    {measuringId === ch.id
+                      ? "Capturing..."
+                      : isMeasured
+                      ? `+ Add Avg (${captureCount + 1})`
+                      : "Capture MMM"}
+                  </button>
+                  <button
+                    type="button"
+                    className="btn sm"
+                    disabled={busy || !isMeasured}
+                    onClick={() => handleSolveOne(ch.id)}
+                  >
+                    {isSolved ? "Re-solve" : "Solve EQ"}
+                  </button>
+                  <button
+                    type="button"
+                    className="icon-btn"
+                    style={{ width: "26px", height: "26px", fontSize: "0.82rem" }}
+                    disabled={busy || measuringId !== null || !isMeasured}
+                    title="Reset / discard this speaker's MMM captures and re-measure"
+                    aria-label={`Reset ${ch.label} MMM measurements`}
+                    onClick={() => handleResetChannel(ch.id)}
+                  >
+                    ↺
+                  </button>
+                </div>
+              </div>
+            );
+          })}
+        </div>
+
+        {/* Solve action placed BELOW the measurement checklist */}
+        <div className="row" style={{ justifyContent: "flex-end" }}>
+          <button
+            className="btn primary"
+            onClick={handleSolveAll}
+            disabled={busy}
+            title="Press after taking measurements"
+          >
+            {busy ? "Solving All..." : `Solve All Measured Channels (${measuredCount})`}
+          </button>
+        </div>
 
         {batchSummary && (
           <div className="banner ok">
@@ -204,76 +664,136 @@ export function Step7UnsmoothedEq({ session, onSessionUpdate, onNext }: Props) {
           onSessionUpdate={onSessionUpdate}
         />
 
-        {result && (
+        {/* Interactive Per-Speaker Graph (target before capture, target+measured after capture, +predicted after solve) */}
+        {(result || preSolveChart) && activeCh && (
           <div style={{ display: "flex", flexDirection: "column", gap: "0.75rem" }}>
-            <div className="row" style={{ gap: "0.45rem" }}>
-              <span className="badge ok">
-                {result.traces_averaged >= 2 ? `${result.traces_averaged}-Trace Power Avg` : "Single MMM Trace"}
-              </span>
-              {result.limiting_channel_label && (
-                <span className="badge info">
-                  Weakest Anchor: {result.limiting_channel_label} (-{result.target_shift_db.toFixed(1)} dB)
-                </span>
+            <div className="row" style={{ justifyContent: "space-between", flexWrap: "wrap", gap: "0.45rem" }}>
+              <div className="row" style={{ gap: "0.45rem", flexWrap: "wrap" }}>
+                <strong>{activeCh.label}</strong>
+                {result ? (
+                  <>
+                    <span className="badge ok">
+                      {result.traces_averaged >= 2 ? `${result.traces_averaged}-Trace Power Avg` : "Single MMM Trace"}
+                    </span>
+                    {result.low_end_capped && <span className="badge muted">&lt;60 Hz ≤ 1.5 dB</span>}
+                    {result.used_imported_peq_subtraction && (
+                      <span className="badge ok">Unified (Subtracted Imported PEQ)</span>
+                    )}
+                  </>
+                ) : preSolveChart?.raw ? (
+                  <span className="badge info">Measured FR vs Per-Pair Target (Pre-EQ)</span>
+                ) : (
+                  <span className="badge muted">Target Curve Preview (Measure to Overlay FR)</span>
+                )}
+              </div>
+
+              {oppositePlot?.fr && oppositeCh && activePlot?.fr && (
+                <label className="row" style={{ gap: "0.35rem", fontSize: "0.8rem", cursor: "pointer" }}>
+                  <input
+                    type="checkbox"
+                    checked={showOppositeDelta}
+                    onChange={(e) => setShowOppositeDelta(e.target.checked)}
+                  />
+                  <span>L/R Delta Shading vs {oppositeCh.label}</span>
+                </label>
               )}
-              {result.low_end_capped && <span className="badge muted">&lt;60 Hz ≤ 1.5 dB</span>}
             </div>
 
             <AcousticChart
               plot={null}
               mode="fr"
-              freqsOverrideHz={result.frequencies_hz}
-              rawOverrideDb={result.raw_db}
-              targetDb={result.target_db}
-              predictedDb={result.predicted_db}
-              nullMasks={result.null_masks}
-              reflectionSpikes={result.reflection_spikes}
+              freqsOverrideHz={result ? result.frequencies_hz : preSolveChart!.freqs}
+              rawOverrideDb={result ? result.raw_db : preSolveChart!.raw}
+              targetDb={
+                result
+                  ? result.pair_target_db?.length
+                    ? result.pair_target_db
+                    : result.target_db
+                  : preSolveChart!.targetDb
+              }
+              unshiftedTargetDb={
+                result
+                  ? result.unshifted_target_db?.length
+                    ? result.unshifted_target_db
+                    : undefined
+                  : preSolveChart!.unshiftedTargetDb
+              }
+              predictedDb={result ? result.predicted_db : undefined}
+              oppositeFr={
+                showOppositeDelta && oppositePlot?.fr && oppositeCh && (result || preSolveChart?.raw)
+                  ? {
+                      frequencies_hz: oppositePlot.fr.frequencies_hz,
+                      magnitude_db: oppositePlot.fr.magnitude_db,
+                      label: oppositeCh.label,
+                    }
+                  : null
+              }
+              nullMasks={result ? result.null_masks : []}
+              reflectionSpikes={result ? result.reflection_spikes : []}
             />
 
-            <DetailFlap
-              summary="Detected Nulls & Reflection Spikes"
-              badge={`${result.null_masks.length} nulls · ${result.reflection_spikes.length} spikes`}
-            >
-              <div className="grid-2">
-                <div>
-                  <h3>Masked Cancellation Nulls ({result.null_masks.length})</h3>
-                  {result.null_masks.length === 0 ? (
-                    <p className="muted">None detected.</p>
-                  ) : (
-                    result.null_masks.map((n, i) => (
-                      <div key={i} className="muted" style={{ fontSize: "0.82rem", marginTop: "0.25rem" }}>
-                        <span className="badge warn">
-                          {n.low_hz}–{n.high_hz} Hz
-                        </span>{" "}
-                        {n.reason}
-                      </div>
-                    ))
-                  )}
-                </div>
-                <div>
-                  <h3>Surgical Reflection Spikes ({result.reflection_spikes.length})</h3>
-                  {result.reflection_spikes.length === 0 ? (
-                    <p className="muted">None detected.</p>
-                  ) : (
-                    result.reflection_spikes.map((s, i) => (
-                      <div key={i} className="muted" style={{ fontSize: "0.82rem", marginTop: "0.25rem" }}>
-                        <span className="badge ok">{s.freq_hz} Hz</span> {s.reason}
-                      </div>
-                    ))
-                  )}
-                </div>
-              </div>
-            </DetailFlap>
+            {result && (
+              <>
+                <DetailFlap
+                  summary="Detected Nulls & Reflection Spikes"
+                  badge={`${result.null_masks.length} nulls · ${result.reflection_spikes.length} spikes`}
+                >
+                  <div className="grid-2">
+                    <div>
+                      <h3>Masked Cancellation Nulls ({result.null_masks.length})</h3>
+                      {result.null_masks.length === 0 ? (
+                        <p className="muted">None detected.</p>
+                      ) : (
+                        result.null_masks.map((n, i) => (
+                          <div key={i} className="muted" style={{ fontSize: "0.82rem", marginTop: "0.25rem" }}>
+                            <span className="badge warn">
+                              {n.low_hz}–{n.high_hz} Hz
+                            </span>{" "}
+                            {n.reason}
+                          </div>
+                        ))
+                      )}
+                    </div>
+                    <div>
+                      <h3>Surgical Reflection Spikes ({result.reflection_spikes.length})</h3>
+                      {result.reflection_spikes.length === 0 ? (
+                        <p className="muted">None detected.</p>
+                      ) : (
+                        result.reflection_spikes.map((s, i) => (
+                          <div key={i} className="muted" style={{ fontSize: "0.82rem", marginTop: "0.25rem" }}>
+                            <span className="badge ok">{s.freq_hz} Hz</span> {s.reason}
+                          </div>
+                        ))
+                      )}
+                    </div>
+                  </div>
+                </DetailFlap>
 
-            <ManualDspCard card={result.dsp_card} />
+                <ManualDspCard card={result.dsp_card} />
+              </>
+            )}
           </div>
         )}
 
         <div className="step-footer">
-          <button className="btn primary" onClick={onNext}>
-            Continue to Step 8 →
-          </button>
+          <div className="step-footer-actions">
+            <button
+              type="button"
+              className="btn"
+              onClick={() => {
+                setResultsByCh({});
+                setBatchSummary(null);
+                setEqPassNum((p) => p + 1);
+              }}
+            >
+              Pass 2 / Iterate EQ
+            </button>
+            <button className="btn primary" onClick={onNext}>
+              Continue to Step 8 →
+            </button>
+          </div>
         </div>
-      </div>
-    </div>
+      </StepShell>
+    </>
   );
 }

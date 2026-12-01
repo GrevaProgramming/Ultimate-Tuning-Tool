@@ -4,6 +4,7 @@ from __future__ import annotations
 
 from dataclasses import dataclass, field
 import math
+import re
 from typing import Any, Optional, TYPE_CHECKING
 
 import numpy as np
@@ -334,6 +335,57 @@ def _detect_nulls_and_spikes(
     return nulls, spikes
 
 
+_REW_PEQ_LINE_RE = re.compile(
+    r"Filter\s+\d+\s*:\s*ON\s+(?:PK|PEQ)\s+Fc\s+([0-9]+(?:\.[0-9]+)?)\s*Hz\s+Gain\s+([+-]?[0-9]+(?:\.[0-9]+)?)\s*dB\s+Q\s+([0-9]+(?:\.[0-9]+)?)",
+    re.IGNORECASE,
+)
+
+
+def parse_rew_peq_txt(content: str) -> list[dict[str, Any]]:
+    """Parse a REW Generic Equalizer .txt file into PEQ band dicts for Iterate subtraction."""
+    bands: list[dict[str, Any]] = []
+    for raw_line in content.splitlines():
+        line = raw_line.strip()
+        if not line:
+            continue
+        m = _REW_PEQ_LINE_RE.search(line)
+        if not m:
+            continue
+        freq = float(m.group(1))
+        gain = float(m.group(2))
+        q_val = max(0.2, min(20.0, float(m.group(3))))
+        if 10.0 <= freq <= 22000.0 and -30.0 <= gain <= 20.0:
+            bands.append(
+                {
+                    "freq_hz": round(freq, 2),
+                    "gain_db": round(gain, 2),
+                    "q": round(q_val, 3),
+                    "role": "imported",
+                    "notes": "Imported existing DSP PEQ",
+                }
+            )
+    return bands
+
+
+def _subtract_existing_peq_mag(
+    freqs: np.ndarray,
+    mags: np.ndarray,
+    existing_peq_bands: list[dict[str, Any]],
+) -> np.ndarray:
+    """Subtract combined RBJ peaking EQ response of active DSP filters from measured FR."""
+    out = mags.copy()
+    for b in existing_peq_bands:
+        try:
+            fc = float(b.get("freq_hz", 0.0))
+            gain = float(b.get("gain_db", 0.0))
+            q_val = float(b.get("q", 1.0))
+        except (TypeError, ValueError):
+            continue
+        if fc >= 10.0 and abs(gain) >= 0.05 and q_val > 0.1:
+            out = out - rbj_peaking_eq_mag_db(freqs, fc, gain, q_val)
+    return out
+
+
 def run_unsmoothed_eq_engine(
     frequencies_hz: list[float],
     magnitude_db: list[float],
@@ -345,6 +397,7 @@ def run_unsmoothed_eq_engine(
     max_bands: int = 10,
     forced_target_offset_db: Optional[float] = None,
     custom_target_curve: Optional[dict[str, Any]] = None,
+    existing_peq_bands: Optional[list[dict[str, Any]]] = None,
 ) -> EqEngineResult:
     """Analyze raw unsmoothed FR, mask cancellations, cut reflection spikes, and shape to target."""
     if not frequencies_hz or not magnitude_db or len(frequencies_hz) != len(magnitude_db):
@@ -364,6 +417,9 @@ def run_unsmoothed_eq_engine(
     order = np.argsort(raw_f)
     raw_f = raw_f[order]
     raw_m = raw_m[order]
+
+    if existing_peq_bands:
+        raw_m = _subtract_existing_peq_mag(raw_f, raw_m, existing_peq_bands)
 
     # Resample onto 288 high-resolution log bins (20 Hz - 20 kHz) preserving narrow features
     lo_grid = max(20.0, float(raw_f[0]))

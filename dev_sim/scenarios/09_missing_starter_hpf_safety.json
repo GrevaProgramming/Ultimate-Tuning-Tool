@@ -1,0 +1,14 @@
+{
+  "name": "09_missing_starter_hpf_safety",
+  "description": "User skips setting conservative starter HPFs in Step 0 before running Step 3 near-field sweeps; UTT flags missing_starter_hpf=True, blocks solve/lower-crossovers with 422, then recovers once starter HPFs are set.",
+  "topology_preset": "2way_front_sub",
+  "dsp_mode": "manual",
+  "target_curve_id": "harman_car",
+  "human_chaos": {
+    "skip_starter_hpf": true
+  },
+  "expected": {
+    "expect_missing_starter_hpf": true,
+    "expect_422_guardrail": true
+  }
+}

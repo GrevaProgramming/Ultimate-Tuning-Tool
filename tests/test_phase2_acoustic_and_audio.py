@@ -156,7 +156,7 @@ def test_band_limited_pink_noise_hpf_and_safety() -> None:
     channels = build_topology_channels("3way_front_sub")
     tw = next(c for c in channels if c.id == "FL_Tweeter")
     mr = next(c for c in channels if c.id == "FL_Midrange")
-    assert validate_pink_noise_hpf(tw) == 600.0
+    assert validate_pink_noise_hpf(tw) == 1500.0
     assert validate_pink_noise_hpf(mr) == 100.0
     with pytest.raises(SafetyViolationError):
         validate_pink_noise_hpf(tw, highpass_hz=350.0)

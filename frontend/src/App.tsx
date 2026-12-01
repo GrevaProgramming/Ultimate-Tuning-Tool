@@ -1,8 +1,9 @@
 import { ChangeEvent, useEffect, useRef, useState } from "react";
 import { api, RewDetectionStatus, TuningSession } from "./api/client";
 import { AmbientDitherBackdrop } from "./components/AmbientDitherBackdrop";
-import { FirstRunRewBanner } from "./components/FirstRunRewBanner";
+import { hasSeenLaunchModeModal, LaunchModeModal } from "./components/LaunchModeModal";
 import { PrerequisiteAlert } from "./components/PrerequisiteAlert";
+import { isSavePromptDisabled, PendingStepTransition, StepSaveModal } from "./components/StepSaveModal";
 import { UpdateBanner } from "./components/UpdateBanner";
 import { Step0GainStaging } from "./steps/Step0GainStaging";
 import { Step1HardwareSetup } from "./steps/Step1HardwareSetup";
@@ -13,11 +14,12 @@ import { Step5ImpulseTa } from "./steps/Step5ImpulseTa";
 import { Step6TargetAndMmm } from "./steps/Step6TargetAndMmm";
 import { Step7UnsmoothedEq } from "./steps/Step7UnsmoothedEq";
 import { Step8PhaseAlignment } from "./steps/Step8PhaseAlignment";
-import { Step9IterationHub } from "./steps/Step9IterationHub";
+import { Step9ApfOptional } from "./steps/Step9ApfOptional";
+import { Step10VerificationHub } from "./steps/Step10VerificationHub";
 
 const STEPS = [
   { id: 0, title: "Gain Staging" },
-  { id: 1, title: "Hardware & Mic" },
+  { id: 1, title: "Setup" },
   { id: 2, title: "Ambient & Raw MMM" },
   { id: 3, title: "Near-Field & HPF" },
   { id: 4, title: "Ruler TA & Levels" },
@@ -25,7 +27,8 @@ const STEPS = [
   { id: 6, title: "Target Curve & LPF" },
   { id: 7, title: "Unsmoothed EQ" },
   { id: 8, title: "Phase Alignment" },
-  { id: 9, title: "Verify & Export" },
+  { id: 9, title: "APF Filters (Opt.)" },
+  { id: 10, title: "Verify & Export" },
 ];
 
 export function App() {
@@ -33,23 +36,37 @@ export function App() {
   const [sessions, setSessions] = useState<TuningSession[]>([]);
   const [activeSession, setActiveSession] = useState<TuningSession | null>(null);
   const [activeStep, setActiveStep] = useState<number>(0);
+  const [step9TabReq, setStep9TabReq] = useState<"verify" | "vault" | undefined>(undefined);
   const [newVehicle, setNewVehicle] = useState("");
   const [useMock, setUseMock] = useState<boolean>(false);
   const [importErr, setImportErr] = useState<string | null>(null);
+  const [showLaunchModal, setShowLaunchModal] = useState(false);
+  const [pendingTransition, setPendingTransition] = useState<PendingStepTransition | null>(null);
+  const [pendingStep9Tab, setPendingStep9Tab] = useState<"verify" | "vault" | undefined>(undefined);
+  const [deleteTarget, setDeleteTarget] = useState<TuningSession | null>(null);
+  const [deleteConfirmChecked, setDeleteConfirmChecked] = useState(false);
+  const [deleteBusy, setDeleteBusy] = useState(false);
+  const [deleteErr, setDeleteErr] = useState<string | null>(null);
   const backupInputRef = useRef<HTMLInputElement | null>(null);
+
+  const openSession = (sess: TuningSession, forceLaunchPrompt = false) => {
+    setActiveSession(sess);
+    setActiveStep(Math.min(10, sess.current_step));
+    if (forceLaunchPrompt || !hasSeenLaunchModeModal(sess.session_id)) {
+      setShowLaunchModal(true);
+    }
+  };
 
   const bootstrap = async () => {
     const [status, list] = await Promise.all([api.getRewStatus(), api.listSessions()]);
     setRewStatus(status);
     if (list.length > 0) {
       setSessions(list);
-      setActiveSession(list[0]);
-      setActiveStep(Math.min(9, list[0].current_step));
+      openSession(list[0]);
     } else {
       const created = await api.createSession("Daily Driver Tune", "My Vehicle");
       setSessions([created]);
-      setActiveSession(created);
-      setActiveStep(0);
+      openSession(created, true);
     }
   };
 
@@ -61,8 +78,7 @@ export function App() {
     const label = newVehicle.trim() || `Vehicle Tune ${sessions.length + 1}`;
     const created = await api.createSession(label, label);
     setSessions([created, ...sessions]);
-    setActiveSession(created);
-    setActiveStep(0);
+    openSession(created, true);
     setNewVehicle("");
     const menu = document.getElementById("session-menu") as (HTMLElement & { hidePopover?: () => void }) | null;
     menu?.hidePopover?.();
@@ -71,6 +87,66 @@ export function App() {
   const handleSessionUpdate = (updated: TuningSession) => {
     setActiveSession(updated);
     setSessions((prev) => prev.map((s) => (s.session_id === updated.session_id ? updated : s)));
+  };
+
+  const openDeleteModal = (target: TuningSession) => {
+    const menu = document.getElementById("session-menu") as (HTMLElement & { hidePopover?: () => void }) | null;
+    menu?.hidePopover?.();
+    setDeleteConfirmChecked(false);
+    setDeleteErr(null);
+    setDeleteTarget(target);
+  };
+
+  const handleConfirmDeleteSession = async () => {
+    if (!deleteTarget || !deleteConfirmChecked) return;
+    setDeleteBusy(true);
+    setDeleteErr(null);
+    try {
+      await api.deleteSession(deleteTarget.session_id);
+      const remaining = sessions.filter((s) => s.session_id !== deleteTarget.session_id);
+      const deletedWasActive = activeSession?.session_id === deleteTarget.session_id;
+      setDeleteTarget(null);
+      setDeleteConfirmChecked(false);
+      if (remaining.length > 0) {
+        setSessions(remaining);
+        if (deletedWasActive) openSession(remaining[0]);
+      } else {
+        const created = await api.createSession("Daily Driver Tune", "My Vehicle");
+        setSessions([created]);
+        openSession(created, true);
+      }
+    } catch (ex) {
+      setDeleteErr(ex instanceof Error ? ex.message : String(ex));
+    } finally {
+      setDeleteBusy(false);
+    }
+  };
+
+  const requestStepNavigation = (
+    targetStep: number,
+    reason: "enter" | "complete" = "enter",
+    nextTab?: "verify" | "vault"
+  ) => {
+    if (!activeSession || targetStep === activeStep) {
+      setStep9TabReq(nextTab);
+      setActiveStep(targetStep);
+      return;
+    }
+    if (isSavePromptDisabled(activeSession.session_id)) {
+      setStep9TabReq(nextTab);
+      setActiveStep(targetStep);
+      return;
+    }
+    const fromTitle = STEPS.find((s) => s.id === activeStep)?.title || `Step ${activeStep}`;
+    const toTitle = STEPS.find((s) => s.id === targetStep)?.title || `Step ${targetStep}`;
+    setPendingStep9Tab(nextTab);
+    setPendingTransition({
+      fromStep: activeStep,
+      toStep: targetStep,
+      fromTitle,
+      toTitle,
+      reason,
+    });
   };
 
   const handleImportBackup = async (e: ChangeEvent<HTMLInputElement>) => {
@@ -87,8 +163,7 @@ export function App() {
       const b64 = btoa(bin);
       const imported = await api.importSessionBackup(file.name, b64);
       setSessions((prev) => [imported, ...prev]);
-      setActiveSession(imported);
-      setActiveStep(Math.min(9, imported.current_step));
+      openSession(imported);
       const menu = document.getElementById("session-menu") as (HTMLElement & { hidePopover?: () => void }) | null;
       menu?.hidePopover?.();
     } catch (ex) {
@@ -104,6 +179,87 @@ export function App() {
   return (
     <>
       <AmbientDitherBackdrop />
+      <LaunchModeModal
+        session={activeSession}
+        open={showLaunchModal}
+        onSessionUpdate={handleSessionUpdate}
+        onClose={() => setShowLaunchModal(false)}
+      />
+      {activeSession && (
+        <StepSaveModal
+          sessionId={activeSession.session_id}
+          pending={pendingTransition}
+          onCancel={() => setPendingTransition(null)}
+          onProceed={() => {
+            if (pendingTransition) {
+              setStep9TabReq(pendingStep9Tab);
+              setActiveStep(pendingTransition.toStep);
+              setPendingTransition(null);
+              setPendingStep9Tab(undefined);
+            }
+          }}
+        />
+      )}
+      {deleteTarget && (
+        <div role="dialog" aria-modal="true" aria-label="Confirm Permanent Tune Deletion" className="utt-modal-backdrop">
+          <div className="utt-modal-card">
+            <div className="row" style={{ justifyContent: "space-between" }}>
+              <span className="badge danger">Permanent Deletion</span>
+              <button
+                type="button"
+                className="btn sm"
+                disabled={deleteBusy}
+                onClick={() => setDeleteTarget(null)}
+              >
+                Cancel
+              </button>
+            </div>
+
+            <h3 style={{ margin: 0, fontSize: "1.12rem", color: "#ff8ca0" }}>
+              ARE YOU REALLY, REALLY SURE?
+            </h3>
+
+            <div className="banner danger" style={{ flexDirection: "column", alignItems: "stretch", gap: "0.3rem" }}>
+              <strong>Tune: &ldquo;{deleteTarget.name}&rdquo;</strong>
+              <span style={{ fontSize: "0.82rem" }}>
+                All measurements, solved crossovers/EQ/TA, and saved DSP Preset Vault files for this tune will be{" "}
+                <strong>permanently deleted</strong> and cannot be undone.
+              </span>
+            </div>
+
+            {deleteErr && <div className="banner danger">{deleteErr}</div>}
+
+            <label className="row" style={{ cursor: "pointer", fontSize: "0.84rem", color: "var(--text-heading)" }}>
+              <input
+                type="checkbox"
+                checked={deleteConfirmChecked}
+                onChange={(e) => setDeleteConfirmChecked(e.target.checked)}
+              />
+              <strong>Yes, permanently delete this tune</strong>
+            </label>
+
+            <div className="row" style={{ justifyContent: "flex-end", gap: "0.5rem" }}>
+              <button
+                type="button"
+                className="btn"
+                disabled={deleteBusy}
+                onClick={() => setDeleteTarget(null)}
+              >
+                Cancel
+              </button>
+              <button
+                type="button"
+                className="btn danger"
+                disabled={!deleteConfirmChecked || deleteBusy}
+                onClick={handleConfirmDeleteSession}
+              >
+                {deleteBusy ? "Deleting..." : "Delete Forever"}
+              </button>
+            </div>
+          </div>
+        </div>
+      )}
+
       <div className="app-shell">
         <aside className="sidebar">
           <div className="brand">
@@ -111,7 +267,20 @@ export function App() {
               <h1>UTT</h1>
               <p>Ultimate Tuning Tool</p>
             </div>
-            {useMock && <span className="badge warn">MOCK</span>}
+            <div className="row" style={{ gap: "0.25rem" }}>
+              {useMock && <span className="badge warn">MOCK</span>}
+              {activeSession && (
+                <button
+                  type="button"
+                  className="badge info"
+                  style={{ cursor: "pointer" }}
+                  title="Change Fresh vs Iterate tuning mode"
+                  onClick={() => setShowLaunchModal(true)}
+                >
+                  {activeSession.tuning_mode === "iterate" ? "ITERATE" : "FRESH"}
+                </button>
+              )}
+            </div>
           </div>
 
           <div className="session-box">
@@ -121,10 +290,7 @@ export function App() {
                 value={activeSession?.session_id || ""}
                 onChange={(e) => {
                   const found = sessions.find((s) => s.session_id === e.target.value);
-                  if (found) {
-                    setActiveSession(found);
-                    setActiveStep(Math.min(9, found.current_step));
-                  }
+                  if (found) openSession(found);
                 }}
               >
                 {sessions.map((s) => (
@@ -200,6 +366,18 @@ export function App() {
                 <span>Demo / Offline Mock REW</span>
               </label>
 
+              {activeSession && (
+                <button
+                  type="button"
+                  className="btn sm danger"
+                  style={{ width: "100%", justifyContent: "center" }}
+                  title={`Permanently delete tune "${activeSession.name}"`}
+                  onClick={() => openDeleteModal(activeSession)}
+                >
+                  🗑 Delete Current Tune
+                </button>
+              )}
+
               {importErr && <div style={{ color: "var(--danger)", fontSize: "0.78rem" }}>{importErr}</div>}
             </div>
           </div>
@@ -213,7 +391,7 @@ export function App() {
                   key={st.id}
                   type="button"
                   className={`step-btn ${activeStep === st.id ? "active" : ""}`}
-                  onClick={() => setActiveStep(st.id)}
+                  onClick={() => requestStepNavigation(st.id, "enter")}
                 >
                   <span>
                     <span className="step-num">{String(st.id).padStart(2, "0")}</span>
@@ -228,25 +406,56 @@ export function App() {
               );
             })}
           </nav>
+
+          <div className="sidebar-footer">
+            <button
+              type="button"
+              className="btn sm"
+              style={{ justifyContent: "flex-start" }}
+              title="Manage REW connection & hardware setup"
+              onClick={() => requestStepNavigation(1, "enter")}
+            >
+              <span
+                className={`step-dot ${rewStatus?.api_reachable ? "ok" : "warn"}`}
+                style={{ display: "inline-block" }}
+              />
+              <span>{rewStatus?.api_reachable ? "REW Ready" : "REW Setup"}</span>
+            </button>
+
+            <button
+              type="button"
+              className="btn sm"
+              style={{ justifyContent: "center" }}
+              title="Open Measurement & Preset Vault"
+              onClick={() => requestStepNavigation(10, "enter", "vault")}
+            >
+              ★ Vault
+            </button>
+          </div>
         </aside>
 
         <main className="main-scroll">
           <UpdateBanner />
-          <FirstRunRewBanner status={rewStatus} onStatusChange={setRewStatus} />
-          <PrerequisiteAlert session={activeSession} activeStep={activeStep} onJumpToStep={setActiveStep} />
+          <PrerequisiteAlert
+            session={activeSession}
+            activeStep={activeStep}
+            onJumpToStep={(s) => requestStepNavigation(s, "enter")}
+          />
 
           {activeSession && activeStep === 0 && (
             <Step0GainStaging
               session={activeSession}
               onSessionUpdate={handleSessionUpdate}
-              onNext={() => setActiveStep(1)}
+              onNext={() => requestStepNavigation(1, "complete")}
             />
           )}
           {activeSession && activeStep === 1 && (
             <Step1HardwareSetup
               session={activeSession}
+              rewStatus={rewStatus}
+              onRewStatusChange={setRewStatus}
               onSessionUpdate={handleSessionUpdate}
-              onNext={() => setActiveStep(2)}
+              onNext={() => requestStepNavigation(2, "complete")}
             />
           )}
           {activeSession && activeStep === 2 && (
@@ -254,7 +463,7 @@ export function App() {
               session={activeSession}
               useMock={useMock}
               onSessionUpdate={handleSessionUpdate}
-              onNext={() => setActiveStep(3)}
+              onNext={() => requestStepNavigation(3, "complete")}
             />
           )}
           {activeSession && activeStep === 3 && (
@@ -262,14 +471,15 @@ export function App() {
               session={activeSession}
               useMock={useMock}
               onSessionUpdate={handleSessionUpdate}
-              onNext={() => setActiveStep(4)}
+              onNext={() => requestStepNavigation(4, "complete")}
             />
           )}
           {activeSession && activeStep === 4 && (
             <Step4RulerAndLevels
               session={activeSession}
+              useMock={useMock}
               onSessionUpdate={handleSessionUpdate}
-              onNext={() => setActiveStep(5)}
+              onNext={() => requestStepNavigation(5, "complete")}
             />
           )}
           {activeSession && activeStep === 5 && (
@@ -277,7 +487,7 @@ export function App() {
               session={activeSession}
               useMock={useMock}
               onSessionUpdate={handleSessionUpdate}
-              onJumpToStep={(s) => setActiveStep(s)}
+              onJumpToStep={(s) => requestStepNavigation(s, s === 6 ? "complete" : "enter")}
             />
           )}
           {activeSession && activeStep === 6 && (
@@ -285,14 +495,15 @@ export function App() {
               session={activeSession}
               useMock={useMock}
               onSessionUpdate={handleSessionUpdate}
-              onNext={() => setActiveStep(7)}
+              onNext={() => requestStepNavigation(7, "complete")}
             />
           )}
           {activeSession && activeStep === 7 && (
             <Step7UnsmoothedEq
               session={activeSession}
+              useMock={useMock}
               onSessionUpdate={handleSessionUpdate}
-              onNext={() => setActiveStep(8)}
+              onNext={() => requestStepNavigation(8, "complete")}
             />
           )}
           {activeSession && activeStep === 8 && (
@@ -300,15 +511,23 @@ export function App() {
               session={activeSession}
               useMock={useMock}
               onSessionUpdate={handleSessionUpdate}
-              onNext={() => setActiveStep(9)}
+              onNext={() => requestStepNavigation(9, "complete")}
             />
           )}
           {activeSession && activeStep === 9 && (
-            <Step9IterationHub
+            <Step9ApfOptional
+              session={activeSession}
+              onSessionUpdate={handleSessionUpdate}
+              onNext={() => requestStepNavigation(10, "complete")}
+            />
+          )}
+          {activeSession && activeStep === 10 && (
+            <Step10VerificationHub
               session={activeSession}
               useMock={useMock}
+              initialTab={step9TabReq}
               onSessionUpdate={handleSessionUpdate}
-              onJumpToStep={(s) => setActiveStep(s)}
+              onJumpToStep={(s) => requestStepNavigation(s, "enter")}
             />
           )}
         </main>

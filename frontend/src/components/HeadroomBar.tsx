@@ -48,8 +48,8 @@ export function HeadroomBar({ sessionId, headroom, onHeadroomUpdate, onSessionUp
               </code>
             </span>
             <InfoTip
-              label="Why 0 dBFS headroom matters"
-              text="Even with weakest-speaker leveling, overlapping EQ boosts or channel trim above 0 dB can push the DSP output past 0 dBFS on hot basslines or sine-like tracks."
+              label="Check 0 dBFS safety"
+              text="Keep this peak at or below 0.0 dBFS before exporting. If positive, click Uniform Trim below to bring all speakers down equally."
             />
           </span>
           {headroom.limiting_channel_label && (
@@ -66,8 +66,8 @@ export function HeadroomBar({ sessionId, headroom, onHeadroomUpdate, onSessionUp
               {headroom.limiting_channel_label || "channel"})
             </span>
             <InfoTip
-              label="Zero-clip headroom fix"
-              text="A 0 dBFS bassline or sine wave at max clean volume can clip here. Applying a uniform trim pulls every channel down equally so L/R & tonal balance stay identical."
+              label="Fix clipping risk"
+              text="Click Apply Uniform Trim on the right to pull all channel gains down equally, keeping L/R imaging unchanged."
             />
           </div>
           <button type="button" className="btn sm primary" onClick={handleApplyTrim} disabled={busy}>

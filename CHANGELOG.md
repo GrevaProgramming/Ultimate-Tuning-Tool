@@ -1,0 +1,38 @@
+# Changelog
+
+All notable changes to **Ultimate Tuning Tool (UTT)** are documented in this file.
+
+The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
+and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
+
+## [1.3.0] - 2026-12-01
+
+### Added
+- **Unified Two-Accordion Step Architecture & Navigation:** Standardized all workflow steps on `StepShell` with a non-scrolling sidebar, Launch Fresh vs. Iterate modal (with optional Existing DSP Baseline delays, levels, and crossovers), Before/After DSP Preset Snapshot Vault checkpoints, and session deletion guarded by an `"ARE YOU REALLY, REALLY SURE?"` confirmation modal.
+- **Step 0 Conservative Starter HPF Gate & Amplifier Golden Rule:** Added a mandatory topology-aware Conservative Starter HPF confirmation gate before running gain-staging tones, and baked the Golden Rule directly into the amplifier gain step across all 4 methods (O-Scope, Clip Lights, Multimeter, By Ear).
+- **Step 1 Cabin & Power Prep Callout:** Added cabin noise floor preparation guidance (HVAC fans completely off, windows up, ACC mode ~20-minute battery warning).
+- **Automatic Sweep Safety Detectors:** Added automatic acoustic checks in `backend/acoustic/safety.py` to detect missing starter HPFs, wrong-speaker mutes, and bypassed crossovers during sweeps, surfacing actionable warnings in the UI.
+- **Step 4 Automated Cut-Only Mic Leveling:** Added an automated mic-based cut-only leveling workflow driven by uncorrelated stereo pink noise alongside tape-measure TA.
+- **Step 7 Multi-Average Captures & Per-Channel Reset:** Added multi-average (`1/2`, `2/2`, `3/3+`) capture accumulation with per-channel reset and an unsmoothed-aware batch EQ engine.
+- **Step 8 Sub-to-Midbass Guided Phase Wizard:** Added a dedicated Guided Summation & Inverted-Null Wizard that automatically pulls the session's active sub-to-midbass crossover frequency (e.g., 50 Hz, 80 Hz, 120 Hz) and enforces a dynamic Cycle Guard window ($\pm 500 / f_{\text{xo}}\text{ ms}$).
+- **Standalone Step 09 (APF Filters) & Step 10 Verification/Iteration Hub:** Separated L/R All-Pass Filter tuning into Optional Step 09 and upgraded Step 10 into a Verification, Iteration & Export Hub featuring an interactive `"Something doesn't sound right?"` troubleshooting workflow.
+- **Adversarial `dev_sim/` Fuzz Harness:** Expanded the isolated virtual car acoustic simulator and fuzzer to cover dynamic sub/midbass crossovers, automated leveling, multi-average captures, safety detectors, and tough adversarial edge cases with concise JSON failure reports.
+
+### Changed
+- **Fixed Gain-Staging `-dBFS` Tone Defaults:** Set Step 0 mids/highs (head unit, DSP, 1 kHz) tones to default to `0 dBFS` (zero overlap) and reserved `-5 dBFS` for subwoofers, preventing accidental 10 dB gain overlap.
+- **Scoped Golden Rule Strictly to Final Amp Stage:** Clarified across Step 0 guides and walkthroughs that maximizing clean electrical signal (just below clipping) is the goal for upstream gear (head unit, LOC/KEYLOC, line driver, DSP), while the two-factor Golden Rule (electrical clipping vs. mechanical/acoustic speaker breakup) applies strictly to the final amplifier gain stage.
+- **Volume Lock & "Comfortably Loud" Guidance:** Clarified across Step Guides and Volume Lock banners that Steps 0 and 3 are the only max-clean-volume steps, while all other measurement steps run at a comfortably loud level.
+
+### Fixed
+- **Step 1 Dropdown & Baseline Table Sizing:** Fixed Mic Input dropdown width/overflow for long Windows device names and widened `ms`/`dB` inputs in the Existing DSP Baseline table (hiding native spin arrows so 2-decimal values never clip).
+- **SVG Diagram Clipping (`VisualGuide.tsx`):** Fixed bottom caption sizing/padding on `mmm_swirl`, adjusted `(1–2 in on-axis)` text placement in `nearfield` to avoid overlapping the mic icon, and fixed `+2–3 cm to cone` text positioning inside `ruler_distance`.
+- **Double-Numbered Step Guides:** Removed hardcoded leading numbers inside `<ol>` list items in Steps 4, 6, and 10.
+- **Target Curve Roll-Off Display Clamp:** Applied the `-40 dB` display floor *after* summing the house curve and LR24 crossover roll-off in Steps 6 and 7 so tweeter and midrange roll-offs descend smoothly off the bottom of the chart.
+- **Step 8 Wizard UI Polish:** Widened the `Target XO Override (Hz)` input so `Auto (80 Hz)` renders cleanly, and replaced the Subwoofer row's `Measure Phase` button with a status badge pointing to the Sub-to-Midbass Wizard.
+- **Noise-Masked Safety Detector & Test Isolation:** Prevented noise-masked dead channels from false-triggering `missing_starter_hpf`, and isolated `tests/test_safety_and_sub_align.py` from modifying the user's `%LOCALAPPDATA%\RewCarTuner\sessions.db`.
+
+### Testing / Verification
+- `pytest -v`: **75/75** unit and integration tests passing.
+- `dev_sim.runner --all`: **9/9** built-in virtual car scenarios passing.
+- `dev_sim.runner --fuzz 50 --seed 42`: **50/50** adversarial fuzz seeds passing (0 failures).
+- `scripts/build_release.ps1`: Frontend Vite build + PyInstaller `RewCarTuner.exe` smoke test passing, with `dev_sim` verified excluded from the release bundle.

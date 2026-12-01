@@ -10,17 +10,69 @@ from pydantic import BaseModel
 
 from backend.session.models import CalibrationFileInfo
 
-_CALIBRATED_MIC_KEYWORDS = (
-    "umik-1",
-    "umik-2",
-    "umik",
-    "umm-6",
-    "emm-6",
-    "ecm8000",
-    "dayton",
-    "minidsp",
-    "cross-spectrum",
+_CALIBRATED_MIC_KEYWORDS: tuple[tuple[str, str], ...] = (
+    ("umik-2", "miniDSP UMIK-2"),
+    ("umik-1", "miniDSP UMIK-1"),
+    ("umik", "miniDSP UMIK"),
+    ("umm-6", "Dayton Audio UMM-6"),
+    ("emm-6", "Dayton Audio EMM-6"),
+    ("imm-6", "Dayton Audio iMM-6"),
+    ("cross-spectrum", "Cross-Spectrum Calibrated Mic"),
+    ("earthworks", "Earthworks Measurement Mic"),
+    ("m23", "Earthworks M23"),
+    ("m30", "Earthworks M30"),
+    ("ecm8000", "Behringer ECM8000"),
+    ("xref20", "Sonarworks XREF20"),
+    ("sonarworks", "Sonarworks Reference Mic"),
+    ("audix tm1", "Audix TM1"),
+    ("tm1", "Audix TM1"),
+    ("dayton", "Dayton Audio Measurement Mic"),
+    ("minidsp", "miniDSP Measurement Mic"),
 )
+
+_INTERFACE_KEYWORDS: tuple[tuple[str, str], ...] = (
+    ("scarlett", "Focusrite Scarlett"),
+    ("focusrite", "Focusrite Interface"),
+    ("motu", "MOTU M-Series Interface"),
+    ("audient", "Audient iD Interface"),
+    ("id4", "Audient iD4"),
+    ("id14", "Audient iD14"),
+    ("audiobox", "PreSonus AudioBox"),
+    ("presonus", "PreSonus Interface"),
+    ("ur22", "Steinberg UR22"),
+    ("steinberg", "Steinberg Interface"),
+    ("umc202", "Behringer UMC202HD"),
+    ("umc204", "Behringer UMC204HD"),
+    ("behringer", "Behringer UMC Interface"),
+    ("solid state logic", "SSL 2 / SSL Interface"),
+    ("ssl 2", "SSL 2 Interface"),
+    ("ssl2", "SSL 2 Interface"),
+    ("volt", "Universal Audio Volt"),
+)
+
+
+def classify_driver_tier(name: str, hostapi: str = "") -> int:
+    """Rank Windows driver backends: 0=WASAPI/Exclusive, 1=WDM-KS/ASIO, 2=DirectSound, 3=MME/other."""
+    combined = f"{hostapi} {name}".lower()
+    if "wasapi" in combined or "excl:" in combined:
+        return 0
+    if "wdm-ks" in combined or "wdm" in combined or "asio" in combined:
+        return 1
+    if "directsound" in combined or "primary sound capture" in combined:
+        return 2
+    return 3
+
+
+def recognize_audio_input(name: str) -> tuple[int, Optional[str]]:
+    """Return (priority_tier, label): 0=calibrated mic, 1=XLR interface, 2=other."""
+    low = name.lower()
+    for kw, label in _CALIBRATED_MIC_KEYWORDS:
+        if kw in low:
+            return 0, label
+    for kw, label in _INTERFACE_KEYWORDS:
+        if kw in low:
+            return 1, label
+    return 2, None
 
 
 class AudioDeviceInfo(BaseModel):
@@ -31,9 +83,70 @@ class AudioDeviceInfo(BaseModel):
     max_input_channels: int
     max_output_channels: int
     default_samplerate: float
+    hostapi: str = ""
+    driver_tier: int = 3
+    recognized_device_type: Optional[str] = None
     is_default_input: bool = False
     is_default_output: bool = False
     is_recommended_mic: bool = False
+    is_top_recommendation: bool = False
+    recommendation_reason: Optional[str] = None
+
+
+def rank_audio_inputs(inputs: list[AudioDeviceInfo]) -> list[AudioDeviceInfo]:
+    """Rank enumerated input devices so WASAPI Exclusive recognized measurement mics appear first."""
+    ranked: list[AudioDeviceInfo] = []
+    for dev in inputs:
+        tier = classify_driver_tier(dev.name, dev.hostapi)
+        prio, rec_label = recognize_audio_input(dev.name)
+        is_rec = prio <= 1
+        reason: Optional[str] = None
+        if rec_label:
+            backend_note = (
+                "WASAPI (bypasses Windows mixer/processing for bit-accurate sweeps)"
+                if tier == 0
+                else (
+                    "WDM-KS/ASIO direct path"
+                    if tier == 1
+                    else "Standard Windows driver (prefer WASAPI if listed)"
+                )
+            )
+            reason = f"Recognized {rec_label} via {backend_note}"
+        ranked.append(
+            dev.model_copy(
+                update={
+                    "driver_tier": tier,
+                    "recognized_device_type": rec_label,
+                    "is_recommended_mic": is_rec,
+                    "is_top_recommendation": False,
+                    "recommendation_reason": reason,
+                }
+            )
+        )
+
+    ranked.sort(
+        key=lambda d: (
+            recognize_audio_input(d.name)[0],
+            d.driver_tier,
+            not d.is_default_input,
+            d.index,
+        )
+    )
+    if ranked:
+        top = ranked[0]
+        if top.is_recommended_mic or top.driver_tier == 0:
+            ranked[0] = top.model_copy(
+                update={
+                    "is_top_recommendation": True,
+                    "recommendation_reason": top.recommendation_reason
+                    or (
+                        "WASAPI driver bypasses Windows mixer/audio enhancements."
+                        if top.driver_tier == 0
+                        else "System default capture device."
+                    ),
+                }
+            )
+    return ranked
 
 
 def list_audio_devices() -> dict[str, list[AudioDeviceInfo]]:
@@ -45,6 +158,10 @@ def list_audio_devices() -> dict[str, list[AudioDeviceInfo]]:
 
         devices = sd.query_devices()
         default_in, default_out = sd.default.device
+        try:
+            hostapis = sd.query_hostapis()
+        except Exception:
+            hostapis = []
     except Exception:
         return {"inputs": inputs, "outputs": outputs}
 
@@ -53,8 +170,10 @@ def list_audio_devices() -> dict[str, list[AudioDeviceInfo]]:
         max_in = int(dev.get("max_input_channels", 0))
         max_out = int(dev.get("max_output_channels", 0))
         sr = float(dev.get("default_samplerate", 48000.0))
-        low_name = name.lower()
-        is_cal_mic = max_in > 0 and any(k in low_name for k in _CALIBRATED_MIC_KEYWORDS)
+        host_idx = dev.get("hostapi")
+        host_name = ""
+        if isinstance(host_idx, int) and 0 <= host_idx < len(hostapis):
+            host_name = str(hostapis[host_idx].get("name", ""))
 
         info = AudioDeviceInfo(
             index=idx,
@@ -62,17 +181,17 @@ def list_audio_devices() -> dict[str, list[AudioDeviceInfo]]:
             max_input_channels=max_in,
             max_output_channels=max_out,
             default_samplerate=sr,
+            hostapi=host_name,
             is_default_input=(idx == default_in),
             is_default_output=(idx == default_out),
-            is_recommended_mic=is_cal_mic,
         )
         if max_in > 0:
             inputs.append(info)
         if max_out > 0:
             outputs.append(info)
 
-    inputs.sort(key=lambda d: (not d.is_recommended_mic, not d.is_default_input, d.index))
-    outputs.sort(key=lambda d: (not d.is_default_output, d.index))
+    inputs = rank_audio_inputs(inputs)
+    outputs.sort(key=lambda d: (classify_driver_tier(d.name, d.hostapi), not d.is_default_output, d.index))
     return {"inputs": inputs, "outputs": outputs}
 
 

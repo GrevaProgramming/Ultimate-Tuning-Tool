@@ -6,10 +6,12 @@ React frontend from frontend/dist using frozen-executable-safe resource paths.
 
 from __future__ import annotations
 
+import os
 from pathlib import Path
+import time
 from typing import Optional
 
-from fastapi import FastAPI, HTTPException
+from fastapi import FastAPI, HTTPException, Request
 from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import FileResponse
 from fastapi.staticfiles import StaticFiles
@@ -17,6 +19,16 @@ from pydantic import BaseModel
 
 from backend.audio.generator import TestSignalPlayer
 from backend.config import AppConfig, load_config, save_config
+from backend.diagnostics import (
+    collect_environment_snapshot,
+    diagnostic_context,
+    export_diagnostic_bundle,
+    extract_session_id_from_path,
+    get_diagnostics_summary,
+    query_events,
+    record_crash,
+    record_event,
+)
 from backend.paths import get_frontend_dist_dir, get_user_data_dir, is_frozen
 from backend.rew_bridge.automation import SweepCoordinator
 from backend.rew_bridge.client import RewApiClient
@@ -52,6 +64,16 @@ class AppUpdateInstallRequest(BaseModel):
     asset_name: str = "UTT-Setup-update.exe"
 
 
+class ClientErrorReport(BaseModel):
+    kind: str = "error"
+    message: str = ""
+    source: Optional[str] = None
+    lineno: Optional[int] = None
+    colno: Optional[int] = None
+    stack: Optional[str] = None
+    url: Optional[str] = None
+
+
 def create_app(config: Optional[AppConfig] = None) -> FastAPI:
     """Create and configure the FastAPI application instance."""
     app = FastAPI(title="Ultimate Tuning Tool (UTT)", version=APP_VERSION)
@@ -59,6 +81,8 @@ def create_app(config: Optional[AppConfig] = None) -> FastAPI:
     app.state.store = SessionStore()
     app.state.signal_player = TestSignalPlayer()
     app.state.rew_installer = RewAutoInstaller()
+
+    record_event("startup", "app_initialized", collect_environment_snapshot(app.state.config))
 
     app.add_middleware(
         CORSMiddleware,
@@ -68,6 +92,49 @@ def create_app(config: Optional[AppConfig] = None) -> FastAPI:
         allow_headers=["*"],
     )
 
+    @app.middleware("http")
+    async def silent_request_logger(request: Request, call_next):  # type: ignore[no-untyped-def]
+        path = request.url.path
+        if not path.startswith("/api/"):
+            return await call_next(request)
+        scenario_id = request.headers.get("X-UTT-Scenario-Id")
+        session_id = extract_session_id_from_path(path)
+        t0 = time.perf_counter()
+        with diagnostic_context(scenario_id=scenario_id, session_id=session_id):
+            try:
+                response = await call_next(request)
+            except Exception as exc:
+                duration_ms = round((time.perf_counter() - t0) * 1000.0, 2)
+                record_crash(
+                    "fastapi_http",
+                    exc,
+                    {
+                        "method": request.method,
+                        "path": path,
+                        "duration_ms": duration_ms,
+                        "session_id": session_id,
+                    },
+                )
+                raise
+            status_code = response.status_code
+            skip_routine = status_code < 400 and (path == "/api/health" or path.startswith("/api/internal/diag/"))
+            if not skip_routine:
+                duration_ms = round((time.perf_counter() - t0) * 1000.0, 2)
+                level = "ERROR" if status_code >= 500 else ("WARN" if status_code >= 400 else "INFO")
+                record_event(
+                    "http",
+                    f"{request.method} {path}",
+                    {
+                        "method": request.method,
+                        "path": path,
+                        "status_code": status_code,
+                        "duration_ms": duration_ms,
+                        "session_id": session_id,
+                    },
+                    level=level,
+                )
+            return response
+
     @app.get("/api/health")
     async def health() -> dict[str, object]:
         return {
@@ -76,6 +143,37 @@ def create_app(config: Optional[AppConfig] = None) -> FastAPI:
             "frozen": is_frozen(),
             "user_data_dir": str(get_user_data_dir()),
         }
+
+    @app.post("/api/internal/diag/client-error")
+    async def post_internal_client_error(payload: ClientErrorReport) -> dict[str, bool]:
+        record_event("client", payload.kind, payload.model_dump(), level="ERROR")
+        return {"recorded": True}
+
+    @app.get("/api/internal/diag/summary")
+    async def get_internal_diag_summary() -> dict[str, object]:
+        return get_diagnostics_summary(app.state.config)
+
+    @app.get("/api/internal/diag/events")
+    async def get_internal_diag_events(
+        session_id: Optional[str] = None,
+        scenario_id: Optional[str] = None,
+        category: Optional[str] = None,
+        level: Optional[str] = None,
+        limit: int = 500,
+    ) -> dict[str, object]:
+        events = query_events(
+            session_id=session_id,
+            scenario_id=scenario_id,
+            category=category,
+            level=level,
+            limit=limit,
+        )
+        return {"count": len(events), "events": events}
+
+    @app.post("/api/internal/diag/bundle")
+    async def post_internal_diag_bundle() -> dict[str, object]:
+        bundle_path = export_diagnostic_bundle(store=app.state.store, config=app.state.config)
+        return {"bundle_path": str(bundle_path), "size_bytes": bundle_path.stat().st_size}
 
     @app.get("/api/app/update-check", response_model=UpdateCheckResult)
     async def get_app_update_check() -> UpdateCheckResult:
@@ -129,19 +227,34 @@ def create_app(config: Optional[AppConfig] = None) -> FastAPI:
 
     @app.get("/api/rew/measurements", response_model=list[MeasurementSummary])
     async def list_rew_measurements() -> list[MeasurementSummary]:
-        async with RewApiClient(base_url=app.state.config.rew_base_url) as client:
+        transport = getattr(app.state, "rew_transport", None)
+        base_url = "http://rew.sim" if transport is not None else app.state.config.rew_base_url
+        async with RewApiClient(base_url=base_url, transport=transport) as client:
             return await client.list_measurements()
 
     @app.post("/api/rew/sweep", response_model=SweepResult)
     async def trigger_sweep(request: SweepRequest) -> SweepResult:
-        async with RewApiClient(base_url=app.state.config.rew_base_url) as client:
-            coordinator = SweepCoordinator(client=client, config=app.state.config)
+        transport = getattr(app.state, "rew_transport", None)
+        base_url = "http://rew.sim" if transport is not None else app.state.config.rew_base_url
+        uia_trigger = getattr(app.state, "rew_uia_trigger", None)
+        async with RewApiClient(base_url=base_url, transport=transport) as client:
+            coordinator = SweepCoordinator(
+                client=client,
+                config=app.state.config,
+                uia_trigger=uia_trigger,
+                poll_interval_s=0.02 if transport is not None else 0.5,
+            )
             result, _ = await coordinator.capture_sweep(request)
             return result
 
     app.include_router(phase2_router)
     app.include_router(phase3_router)
     app.include_router(phase4_router)
+
+    if os.environ.get("UTT_DEV_SIM") == "1":
+        from dev_sim.sim_bridge import attach_dev_sim
+
+        attach_dev_sim(app)
 
     dist_dir = get_frontend_dist_dir()
     if dist_dir.is_dir():

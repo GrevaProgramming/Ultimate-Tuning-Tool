@@ -10,9 +10,11 @@ import {
   TuningSession,
 } from "../api/client";
 import { AcousticChart } from "../components/AcousticChart";
-import { DetailFlap, StepHeader } from "../components/Disclosure";
+import { ChannelMutePrompt, isFastModeEnabled, MutePromptTarget } from "../components/ChannelMutePrompt";
+import { DetailFlap } from "../components/Disclosure";
 import { ManualDspCard } from "../components/ManualDspCard";
-import { MicDisciplineBanner } from "../components/MicDisciplineBanner";
+import { StepShell } from "../components/StepShell";
+import { VisualGuide } from "../components/VisualGuide";
 
 interface Props {
   session: TuningSession;
@@ -28,7 +30,10 @@ export function Step3NearfieldCrossover({ session, useMock, onSessionUpdate, onN
   const [dspCard, setDspCard] = useState<DspInstructionCard | null>(null);
   const [clipWarning, setClipWarning] = useState<string | null>(null);
   const [snrResult, setSnrResult] = useState<SnrCheckResult | null>(null);
+  const [safetyAlert, setSafetyAlert] = useState<{ missingHpf: boolean; warnings: string[] } | null>(null);
+  const [safetyBlockMsg, setSafetyBlockMsg] = useState<string | null>(null);
   const [solveWarnings, setSolveWarnings] = useState<string[]>([]);
+  const [mutePrompt, setMutePrompt] = useState<MutePromptTarget | null>(null);
   const [analyses, setAnalyses] = useState<
     Array<{
       pair_key: string;
@@ -41,6 +46,8 @@ export function Step3NearfieldCrossover({ session, useMock, onSessionUpdate, onN
       electrical_type: string;
       rationale: string;
       mic_clipped_backoff: boolean;
+      slopes_look_good?: boolean;
+      status_message?: string | null;
       plot?: CrossoverPlotData | null;
     }>
   >([]);
@@ -64,9 +71,11 @@ export function Step3NearfieldCrossover({ session, useMock, onSessionUpdate, onN
     loadTraces();
   }, [session.session_id]);
 
-  const handleMeasureNf = async (ch: ChannelConfig) => {
+  const executeMeasureNf = async (ch: ChannelConfig) => {
     setErr(null);
     setClipWarning(null);
+    setSafetyAlert(null);
+    setSafetyBlockMsg(null);
     setMeasuringId(ch.id);
     try {
       const res = await api.measureNearfield(session.session_id, {
@@ -77,10 +86,20 @@ export function Step3NearfieldCrossover({ session, useMock, onSessionUpdate, onN
         use_mock: useMock,
       });
 
+      const wList = [...(res.safety_warnings || [])];
+      if (res.missing_starter_hpf && !wList.some((w) => w.includes("Starter HPF"))) {
+        wList.unshift("STOP — Starter HPF looks OFF! Go set your conservative starter HPF in your DSP before continuing.");
+      }
+      if (res.wrong_speaker_suspected && !wList.some((w) => w.includes("selected speaker"))) {
+        wList.push("This doesn't look like the selected speaker — check your DSP mutes.");
+      }
+      if (res.missing_starter_hpf || res.wrong_speaker_suspected || wList.length > 0) {
+        setSafetyAlert({ missingHpf: Boolean(res.missing_starter_hpf), warnings: wList });
+      }
+
       if (res.clip_check?.clipped || !res.saved || !res.trace) {
         setClipWarning(
-          res.clip_check?.warning ||
-            "Mic clipped — back your head unit down 1–2 clicks and re-measure."
+          res.clip_check?.warning || "Mic clipped — back your head unit down 1–2 clicks and re-measure."
         );
         const sessions = await api.listSessions();
         const refreshed = sessions.find((s) => s.session_id === session.session_id);
@@ -99,46 +118,120 @@ export function Step3NearfieldCrossover({ session, useMock, onSessionUpdate, onN
     }
   };
 
-  const handleSolve = async () => {
+  const handleMeasureWithPrompt = (ch: ChannelConfig) => {
+    if (isFastModeEnabled(session.session_id)) {
+      executeMeasureNf(ch);
+      return;
+    }
+    setMutePrompt({
+      targetLabel: ch.label,
+      channelId: ch.id,
+      actionLabel: `Measure Near-Field (${ch.label})`,
+      onReady: () => executeMeasureNf(ch),
+    });
+  };
+
+  const handleSolve = async (overrideSafety = false) => {
     setErr(null);
+    setSafetyBlockMsg(null);
     try {
-      const res = await api.solveLowerCrossovers(session.session_id);
+      const res = await api.solveLowerCrossovers(session.session_id, {}, overrideSafety);
       setAnalyses(res.analyses);
       setDspCard(res.dsp_card);
       setSolveWarnings(res.warnings || []);
       onSessionUpdate(res.session);
     } catch (ex) {
-      setErr(ex instanceof Error ? ex.message : String(ex));
+      const msg = ex instanceof Error ? ex.message : String(ex);
+      if (!overrideSafety && (msg.includes("Starter HPF") || msg.includes("422"))) {
+        setSafetyBlockMsg(msg);
+      } else {
+        setErr(msg);
+      }
     }
   };
 
+  const maxVolHint = session.gain_staging.head_unit_max_clean_volume
+    ? ` (${session.gain_staging.head_unit_max_clean_volume})`
+    : "";
+
   return (
-    <div style={{ display: "flex", flexDirection: "column", gap: "0.85rem" }}>
-      <MicDisciplineBanner
-        technique="Near-Field Mic"
-        muteOthers
-        volumeHint="Max Clean Volume (ONLY step run at max)"
-        instruction={`Hold the mic a few inches in front of one driver per stereo pair at Max Clean Volume${
-          session.gain_staging.head_unit_max_clean_volume
-            ? ` (${session.gain_staging.head_unit_max_clean_volume})`
-            : ""
-        }. If mic peak exceeds -0.5 dBFS, capture rejects cleanly so you can back volume down 1–2 clicks.`}
+    <>
+      <ChannelMutePrompt
+        sessionId={session.session_id}
+        target={mutePrompt}
+        onClose={() => setMutePrompt(null)}
       />
 
-      <div className="card" style={{ display: "flex", flexDirection: "column", gap: "0.85rem" }}>
-        <StepHeader
-          step={3}
-          title="Near-Field THD & Lower Crossovers"
-          action="Measure one driver per pair up close, then solve 24 dB/oct Linkwitz-Riley HPFs."
-          tip="Finds where low-end distortion spikes, then adds electrical filtering to natural driver roll-off so total acoustic slope hits 24 dB/oct Linkwitz-Riley."
-          right={
-            <button className="btn primary" onClick={handleSolve}>
-              Solve Lower Crossovers
-            </button>
-          }
-        />
-
+      <StepShell
+        step={3}
+        title="Near-Field THD & Lower Crossovers"
+        subtitle="Start with a safe HPF, step downward until distortion rises, back up cleanly, then solve LR24 HPFs below."
+        stepTitle="Near-Field & Lower Crossovers"
+        tags={[
+          {
+            label: "Near-Field (2–5 cm)",
+            tone: "ok",
+            tooltip: "Hold the mic capsule 2–5 cm (1–2 inches) straight on-axis in front of the speaker dust cap.",
+          },
+          {
+            label: "Mute All Other Speakers",
+            tone: "warn",
+            tooltip: "Mute every other channel in your DSP before each near-field measurement.",
+          },
+          {
+            label: `Safe Downward Stepping · Max Clean Vol${maxVolHint}`,
+            tone: "info",
+            tooltip:
+              "Steps 0 & 3 are the ONLY max-clean-volume steps (Steps 2 and 4–10 use comfortably loud volume). Start with a conservative HPF, lower in small steps until THD rises, then step back up cleanly.",
+          },
+        ]}
+        guideContent={
+          <div style={{ display: "flex", flexDirection: "column", gap: "0.65rem", fontSize: "0.84rem" }}>
+            <ol style={{ margin: 0, paddingLeft: "1.2rem", display: "grid", gap: "0.25rem" }}>
+              <li>
+                <strong>Never Sweep Without a Safe Starting HPF:</strong> Keep your Step 0 conservative starter HPF active
+                at first and position the mic 2–5 cm (1–2 inches) on-axis from one speaker per pair.
+              </li>
+              <li>
+                <strong>Safe Downward-Stepping Method (Max Clean Volume):</strong> Steps 0 &amp; 3 are the{" "}
+                <em>only</em> max-clean-volume steps. Take a near-field sweep at Max Clean Volume; if distortion reads
+                clean, <strong>lower the HPF in small steps and repeat</strong> until distortion begins to rise sharply
+                — then <strong>step back up to the last clean frequency</strong>. (Back volume down 1–2 clicks if UTT
+                warns of mic clipping.)
+              </li>
+              <li>
+                <strong>Solve Lower Crossovers (HPF ONLY):</strong> Press <strong>Solve Lower Crossovers</strong> below
+                the rows and enter the final 24 dB/oct Linkwitz-Riley HPFs. Keep LPFs pending until Step 6 so Step 5
+                impulse timing remains sharp.
+              </li>
+            </ol>
+            <VisualGuide variant="nearfield" />
+          </div>
+        }
+      >
         {err && <div className="banner danger">{err}</div>}
+        {safetyAlert && (
+          <div
+            className={`banner ${safetyAlert.missingHpf ? "danger" : "warn"}`}
+            style={{ flexDirection: "column", alignItems: "stretch", gap: "0.3rem" }}
+          >
+            {safetyAlert.warnings.map((w, i) => (
+              <div key={`nf-sa-${i}`}>
+                <strong>{safetyAlert.missingHpf ? "DRIVER SAFETY STOP:" : "Sweep Safety Check:"}</strong> {w}
+              </div>
+            ))}
+          </div>
+        )}
+        {safetyBlockMsg && (
+          <div className="banner danger" style={{ justifyContent: "space-between", flexWrap: "wrap", gap: "0.5rem" }}>
+            <span>
+              <strong>Safety Block:</strong> {safetyBlockMsg}
+            </span>
+            <button type="button" className="btn sm" onClick={() => handleSolve(true)}>
+              Override Safety Block &amp; Solve Anyway
+            </button>
+          </div>
+        )}
         {clipWarning && (
           <div className="banner danger">
             <strong>Mic Clipping:</strong> {clipWarning}
@@ -164,6 +257,9 @@ export function Step3NearfieldCrossover({ session, useMock, onSessionUpdate, onN
                     <span className="badge muted">{ch.pair_key}</span>
                     {nfTrace && <span className="badge ok">Measured</span>}
                     {autoClippedEarlier && <span className="badge info">Conservative Margin</span>}
+                    {analysis?.slopes_look_good && (
+                      <span className="badge ok">{analysis.status_message || "Slopes look good — no change needed"}</span>
+                    )}
                   </div>
                   {analysis && (
                     <div className="muted mono" style={{ marginTop: "0.25rem", fontSize: "0.78rem" }}>
@@ -178,13 +274,24 @@ export function Step3NearfieldCrossover({ session, useMock, onSessionUpdate, onN
                 <button
                   className={`btn ${nfTrace ? "" : "primary"}`}
                   disabled={measuringId !== null}
-                  onClick={() => handleMeasureNf(ch)}
+                  onClick={() => handleMeasureWithPrompt(ch)}
                 >
                   {measuringId === ch.id ? "Measuring..." : nfTrace ? "Re-measure" : "Measure Near-Field"}
                 </button>
               </div>
             );
           })}
+        </div>
+
+        {/* Solve placed BELOW measurements to match top-to-bottom workflow */}
+        <div className="row" style={{ justifyContent: "flex-end" }}>
+          <button
+            className="btn primary"
+            onClick={() => handleSolve(false)}
+            title="Press after taking measurements"
+          >
+            Solve Lower Crossovers
+          </button>
         </div>
 
         {selectedPlot && (
@@ -215,11 +322,12 @@ export function Step3NearfieldCrossover({ session, useMock, onSessionUpdate, onN
         {dspCard && <ManualDspCard card={dspCard} />}
 
         <div className="step-footer">
+          <span />
           <button className="btn primary" onClick={onNext}>
             Continue to Step 4 →
           </button>
         </div>
-      </div>
-    </div>
+      </StepShell>
+    </>
   );
 }

@@ -34,9 +34,10 @@ def get_frontend_dist_dir() -> Path:
 def get_user_data_dir() -> Path:
     """Return the writable per-user app data directory (%LOCALAPPDATA%\\RewCarTuner).
 
-    Never writes inside the installation directory so Program Files installs work cleanly.
+    Respects UTT_DATA_DIR (or legacy REW_CAR_TUNER_DATA_DIR) so simulator/test runs
+    stay completely sandboxed away from real user sessions and logs.
     """
-    override = os.environ.get("REW_CAR_TUNER_DATA_DIR")
+    override = os.environ.get("UTT_DATA_DIR") or os.environ.get("REW_CAR_TUNER_DATA_DIR")
     if override:
         base = Path(override).expanduser().resolve()
     else:

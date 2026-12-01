@@ -1,0 +1,21 @@
+{
+  "name": "01_clean_3way_baseline",
+  "description": "Clean 3-way active + sub golden happy path with asymmetric LHD distances.",
+  "topology_preset": "3way_front_sub",
+  "dsp_mode": "manual",
+  "target_curve_id": "audiofrog_wehmeyer",
+  "cabin": {
+    "ambient_noise_floor_db": 40.0,
+    "nulls": [
+      { "freq_hz": 185.0, "depth_db": 12.0, "bandwidth_hz": 9.0 }
+    ],
+    "reflection_spikes": [
+      { "freq_hz": 620.0, "gain_db": 7.5, "bandwidth_hz": 18.0 }
+    ]
+  },
+  "human_chaos": {
+    "double_click_solve_ta": true,
+    "double_click_solve_phase": true
+  },
+  "expected": {}
+}

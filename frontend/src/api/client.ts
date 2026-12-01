@@ -1,6 +1,19 @@
 export type DriverType = "tweeter" | "midrange" | "midbass" | "subwoofer" | "full_range";
 export type SpeakerSide = "left" | "right" | "center" | "mono";
 export type DspMode = "manual" | "helix" | "minidsp";
+export type TuningMode = "fresh" | "iterate";
+
+export interface PresetSnapshotRecord {
+  snapshot_id: string;
+  session_id: string;
+  title: string;
+  step_tag: string;
+  original_filename: string;
+  size_bytes: number;
+  starred: boolean;
+  notes: string;
+  created_at: string;
+}
 
 export interface DspChannelState {
   hpf_hz: number | null;
@@ -71,6 +84,9 @@ export interface TuningSession {
   vehicle: string;
   topology_preset: string;
   dsp_mode: DspMode;
+  tuning_mode?: TuningMode;
+  iterate_eq_strategy?: "bypass" | "subtract_imported" | string;
+  imported_peq_by_channel?: Record<string, Array<{ freq_hz: number; gain_db: number; q: number; role?: string }>>;
   input_device: string | null;
   output_device: string | null;
   calibration_file: CalibrationFileInfo | null;
@@ -88,6 +104,7 @@ export interface TuningSession {
   ear_checks: EarCheckResult[];
   selected_target_curve_id: string;
   max_boost_db: number;
+  last_ta_solve_sig?: Record<string, string>;
   notes: string;
 }
 
@@ -161,9 +178,14 @@ export interface AudioDeviceInfo {
   max_input_channels: number;
   max_output_channels: number;
   default_samplerate: number;
+  hostapi?: string;
+  driver_tier?: number;
+  recognized_device_type?: string | null;
   is_default_input: boolean;
   is_default_output: boolean;
   is_recommended_mic: boolean;
+  is_top_recommendation?: boolean;
+  recommendation_reason?: string | null;
 }
 
 export interface TraceRecord {
@@ -282,7 +304,67 @@ export interface SolveEqResponse {
   low_end_capped: boolean;
   electrical_peak_db?: number;
   electrical_peak_freq_hz?: number;
+  used_imported_peq_subtraction?: boolean;
+  pair_target_db?: number[];
+  unshifted_target_db?: number[];
   headroom?: SystemHeadroomPlan | null;
+  warnings?: string[];
+}
+
+export interface PairTargetCurveDto {
+  pair_key: string;
+  label: string;
+  hpf_hz: number | null;
+  lpf_hz: number | null;
+  offsets_db: number[];
+}
+
+export interface WeakestSpeakerAlignmentDto {
+  limiting_channel_id: string;
+  limiting_channel_label: string;
+  system_offset_db: number;
+  median_offset_db: number;
+  downward_shift_db: number;
+  explanation: string;
+}
+
+export interface PairTargetsResponse {
+  target_curve_id: string;
+  frequencies_hz: number[];
+  house_curve_db: number[];
+  pairs: PairTargetCurveDto[];
+  system_alignment?: WeakestSpeakerAlignmentDto | null;
+}
+
+export interface MeasureLevelResponse {
+  trace: TraceRecord;
+  channel_id: string;
+  passband_spl_db: number;
+  snr_check?: SnrCheckResult | null;
+}
+
+export interface MicLevelPairTrimDto {
+  pair_key: string;
+  label: string;
+  left_channel_id?: string | null;
+  left_label?: string | null;
+  left_spl_db?: number | null;
+  right_channel_id?: string | null;
+  right_label?: string | null;
+  right_spl_db?: number | null;
+  cut_channel_id?: string | null;
+  cut_channel_label?: string | null;
+  cut_db: number;
+  already_balanced: boolean;
+  guidance: string;
+}
+
+export interface SolveMicLevelsResponse {
+  channel_spl_db: Record<string, number>;
+  pairs: MicLevelPairTrimDto[];
+  dsp_card: DspInstructionCard;
+  warnings: string[];
+  session: TuningSession;
 }
 
 export interface SolveAllEqResponse {
@@ -293,6 +375,45 @@ export interface SolveAllEqResponse {
   limiting_channel_label?: string | null;
   target_shift_db: number;
   headroom?: SystemHeadroomPlan | null;
+  session: TuningSession;
+  warnings?: string[];
+}
+
+export interface SubAlignTrialDto {
+  step_index: number;
+  delay_ms: number;
+  inverted: boolean;
+  crossover_band_spl_db: number;
+}
+
+export interface SubAlignAdviceDto {
+  mode: "max_summation" | "inverted_null";
+  crossover_hz: number;
+  baseline_delay_ms: number;
+  min_delay_ms: number;
+  max_delay_ms: number;
+  half_cycle_ms: number;
+  recommended_delay_ms: number;
+  recommended_inverted: boolean;
+  next_step_delta_ms: number;
+  converged: boolean;
+  must_flip_polarity_back: boolean;
+  out_of_cycle_guard: boolean;
+  best_delay_ms: number;
+  best_inverted: boolean;
+  best_spl_db: number;
+  instruction: string;
+  warnings: string[];
+}
+
+export interface SubAlignMeasureResponse {
+  trial: SubAlignTrialDto;
+  advice: SubAlignAdviceDto;
+  snr_check?: SnrCheckResult | null;
+}
+
+export interface SubAlignApplyResponse {
+  dsp_card: DspInstructionCard;
   session: TuningSession;
 }
 
@@ -485,15 +606,39 @@ export const api = {
     }),
 
   listSessions: () => apiFetch<TuningSession[]>("/api/sessions"),
-  createSession: (name: string, vehicle: string, topology_preset = "2way_front_sub") =>
+  createSession: (name: string, vehicle: string, topology_preset = "2way_front_sub", tuning_mode: TuningMode = "fresh") =>
     apiFetch<TuningSession>("/api/sessions", {
       method: "POST",
-      body: JSON.stringify({ name, vehicle, topology_preset }),
+      body: JSON.stringify({ name, vehicle, topology_preset, tuning_mode }),
     }),
   updateSession: (sessionId: string, patch: Partial<TuningSession>) =>
     apiFetch<TuningSession>(`/api/sessions/${sessionId}`, {
       method: "PATCH",
       body: JSON.stringify(patch),
+    }),
+  deleteSession: (sessionId: string) =>
+    apiFetch<{ deleted: boolean; session_id: string }>(`/api/sessions/${sessionId}`, {
+      method: "DELETE",
+    }),
+  saveBaselineDsp: (
+    sessionId: string,
+    channels: Array<{
+      channel_id: string;
+      hpf_hz?: number | null;
+      hpf_slope_db?: number | null;
+      hpf_type?: string | null;
+      lpf_hz?: number | null;
+      lpf_slope_db?: number | null;
+      lpf_type?: string | null;
+      delay_ms?: number | null;
+      gain_db?: number | null;
+      inverted?: boolean | null;
+    }>,
+    set_iterate_mode = true
+  ) =>
+    apiFetch<TuningSession>(`/api/sessions/${sessionId}/baseline-dsp`, {
+      method: "POST",
+      body: JSON.stringify({ channels, set_iterate_mode }),
     }),
 
   updateGainStaging: (sessionId: string, state: GainStagingState) =>
@@ -578,6 +723,8 @@ export const api = {
       trigger_method: string;
       fr_points: number;
       snr_check?: SnrCheckResult | null;
+      wrong_speaker_suspected?: boolean;
+      safety_warnings?: string[];
     }>(`/api/sessions/${sessionId}/measure/raw`, {
       method: "POST",
       body: JSON.stringify({ ...payload, crossovers_active: false }),
@@ -592,6 +739,7 @@ export const api = {
       level_dbfs: number;
       use_mock: boolean;
       simulate_clip?: boolean;
+      simulate_missing_hpf?: boolean;
     }
   ) =>
     apiFetch<{
@@ -601,12 +749,19 @@ export const api = {
       trigger_method: string;
       snr_check?: SnrCheckResult | null;
       clip_check?: MicClipCheckResult | null;
+      missing_starter_hpf?: boolean;
+      wrong_speaker_suspected?: boolean;
+      safety_warnings?: string[];
     }>(`/api/sessions/${sessionId}/measure/nearfield`, {
       method: "POST",
       body: JSON.stringify({ ...payload, crossovers_active: false }),
     }),
 
-  solveLowerCrossovers: (sessionId: string, mic_clipped_by_pair: Record<string, boolean> = {}) =>
+  solveLowerCrossovers: (
+    sessionId: string,
+    mic_clipped_by_pair: Record<string, boolean> = {},
+    override_safety_warnings = false
+  ) =>
     apiFetch<{
       analyses: Array<{
         pair_key: string;
@@ -619,6 +774,8 @@ export const api = {
         electrical_type: string;
         rationale: string;
         mic_clipped_backoff: boolean;
+        slopes_look_good?: boolean;
+        status_message?: string | null;
         plot?: CrossoverPlotData | null;
       }>;
       dsp_card: DspInstructionCard;
@@ -626,7 +783,7 @@ export const api = {
       warnings?: string[];
     }>(`/api/sessions/${sessionId}/solve/lower-crossovers`, {
       method: "POST",
-      body: JSON.stringify({ mic_clipped_by_pair }),
+      body: JSON.stringify({ mic_clipped_by_pair, override_safety_warnings }),
     }),
 
   solveRulerTa: (sessionId: string, distances_cm: Record<string, number>) =>
@@ -635,12 +792,53 @@ export const api = {
       { method: "POST", body: JSON.stringify({ distances_cm }) }
     ),
 
-  startSignal: (signal_type: string, level_dbfs = -20) =>
-    apiFetch<{ playing: boolean }>("/api/audio/signal/start", {
+  startSignal: (
+    signal_type: string,
+    level_dbfs = -20,
+    allow_full_scale = false,
+    highpass_hz?: number
+  ) =>
+    apiFetch<{ playing: boolean; signal_type?: string; level_dbfs?: number }>("/api/audio/signal/start", {
       method: "POST",
-      body: JSON.stringify({ signal_type, level_dbfs }),
+      body: JSON.stringify({ signal_type, level_dbfs, allow_full_scale, highpass_hz }),
     }),
+  getSignalStatus: () =>
+    apiFetch<{ playing: boolean; signal_type: string | null; level_dbfs: number | null }>("/api/audio/signal/status"),
   stopSignal: () => apiFetch<{ playing: boolean }>("/api/audio/signal/stop", { method: "POST" }),
+  startChannelIdPink: (
+    sessionId: string,
+    payload: { channel_id?: string; pair_key?: string; level_dbfs?: number; dry_run?: boolean }
+  ) =>
+    apiFetch<{
+      playing: boolean;
+      target_label: string;
+      signal_type: string;
+      level_dbfs: number;
+      highpass_hz: number;
+    }>(`/api/sessions/${sessionId}/audio/channel-id`, {
+      method: "POST",
+      body: JSON.stringify(payload),
+    }),
+
+  measureLevel: (
+    sessionId: string,
+    payload: {
+      channel_id: string;
+      duration_s?: number;
+      averages?: number;
+      level_dbfs?: number;
+      use_mock: boolean;
+    }
+  ) =>
+    apiFetch<MeasureLevelResponse>(`/api/sessions/${sessionId}/measure/level`, {
+      method: "POST",
+      body: JSON.stringify(payload),
+    }),
+
+  solveMicLevels: (sessionId: string) =>
+    apiFetch<SolveMicLevelsResponse>(`/api/sessions/${sessionId}/solve/mic-levels`, {
+      method: "POST",
+    }),
 
   submitLevelCheck: (sessionId: string, target_key: string, signal_type: string, perception: string) =>
     apiFetch<TuningSession>(`/api/sessions/${sessionId}/level-check`, {
@@ -680,6 +878,7 @@ export const api = {
     apiFetch<{
       pass_number: number;
       delays_ms: Record<string, number>;
+      delay_deltas?: Record<string, { before_ms: number; delta_ms: number; after_ms: number }>;
       dsp_card: DspInstructionCard;
       session: TuningSession;
       warnings?: string[];
@@ -699,6 +898,7 @@ export const api = {
     apiFetch<TracePlotData>(`/api/sessions/${sessionId}/traces/${traceId}/plot`),
 
   getTargets: () => apiFetch<TargetCurveSpec[]>("/api/targets"),
+  getPairTargets: (sessionId: string) => apiFetch<PairTargetsResponse>(`/api/sessions/${sessionId}/pair-targets`),
   importTargetCurve: (sessionId: string, filename: string, content: string, name?: string) =>
     apiFetch<{ curve: TargetCurveSpec; session: TuningSession }>(
       `/api/sessions/${sessionId}/target-curve/import`,
@@ -718,7 +918,14 @@ export const api = {
       measurement_title: string;
       trigger_method: string;
       snr_check?: SnrCheckResult | null;
+      wrong_speaker_suspected?: boolean;
+      safety_warnings?: string[];
     }>(`/api/sessions/${sessionId}/measure/mmm`, { method: "POST", body: JSON.stringify(payload) }),
+  resetChannelMmmTraces: (sessionId: string, channelId: string) =>
+    apiFetch<{ deleted_count: number; channel_id: string; session: TuningSession }>(
+      `/api/sessions/${sessionId}/channels/${encodeURIComponent(channelId)}/mmm-traces`,
+      { method: "DELETE" }
+    ),
   solveEq: (
     sessionId: string,
     payload: {
@@ -726,6 +933,7 @@ export const api = {
       target_curve_id?: string;
       max_boost_db?: number;
       higher_accuracy?: boolean;
+      power_averages?: number;
       use_weakest_speaker_leveling?: boolean;
     }
   ) =>
@@ -739,12 +947,22 @@ export const api = {
       target_curve_id?: string;
       max_boost_db?: number;
       higher_accuracy?: boolean;
+      power_averages?: number;
       use_weakest_speaker_leveling?: boolean;
     }
   ) =>
     apiFetch<SolveAllEqResponse>(`/api/sessions/${sessionId}/solve/eq-all`, {
       method: "POST",
       body: JSON.stringify(payload),
+    }),
+  importChannelPeq: (sessionId: string, channelId: string, filename: string, content: string) =>
+    apiFetch<TuningSession>(`/api/sessions/${sessionId}/channels/${encodeURIComponent(channelId)}/import-peq`, {
+      method: "POST",
+      body: JSON.stringify({ filename, content }),
+    }),
+  clearChannelPeq: (sessionId: string, channelId: string) =>
+    apiFetch<TuningSession>(`/api/sessions/${sessionId}/channels/${encodeURIComponent(channelId)}/import-peq`, {
+      method: "DELETE",
     }),
   solveUpperCrossovers: (sessionId: string) =>
     apiFetch<{
@@ -756,6 +974,8 @@ export const api = {
         electrical_slope_db: number | null;
         electrical_type: string | null;
         notes: string;
+        slopes_look_good?: boolean;
+        status_message?: string | null;
         plot?: CrossoverPlotData | null;
       }>;
       dsp_card: DspInstructionCard;
@@ -772,12 +992,37 @@ export const api = {
       use_mock: boolean;
     }
   ) =>
-    apiFetch<{ trace: TraceRecord; snr_check?: SnrCheckResult | null }>(`/api/sessions/${sessionId}/measure/phase`, {
+    apiFetch<{
+      trace: TraceRecord;
+      snr_check?: SnrCheckResult | null;
+      wrong_speaker_suspected?: boolean;
+      safety_warnings?: string[];
+    }>(`/api/sessions/${sessionId}/measure/phase`, {
       method: "POST",
       body: JSON.stringify({ ...payload, crossovers_active: true }),
     }),
   solvePhase: (sessionId: string) =>
     apiFetch<SolvePhaseResponse>(`/api/sessions/${sessionId}/solve/phase`, { method: "POST" }),
+  measureSubAlign: (
+    sessionId: string,
+    payload: {
+      mode: "max_summation" | "inverted_null";
+      trial_delay_ms: number;
+      trial_inverted: boolean;
+      history: SubAlignTrialDto[];
+      crossover_hz_override?: number | null;
+      use_mock: boolean;
+    }
+  ) =>
+    apiFetch<SubAlignMeasureResponse>(`/api/sessions/${sessionId}/phase/sub-align/measure`, {
+      method: "POST",
+      body: JSON.stringify(payload),
+    }),
+  applySubAlign: (sessionId: string, payload: { delay_ms: number; inverted: boolean }) =>
+    apiFetch<SubAlignApplyResponse>(`/api/sessions/${sessionId}/phase/sub-align/apply`, {
+      method: "POST",
+      body: JSON.stringify(payload),
+    }),
 
   getIterationSummary: (sessionId: string) =>
     apiFetch<IterationSummaryResponse>(`/api/sessions/${sessionId}/iteration-summary`),
@@ -822,4 +1067,36 @@ export const api = {
       method: "POST",
       body: JSON.stringify({ filename, content_base64 }),
     }),
+  listPresets: (sessionId: string, starredOnly = false) =>
+    apiFetch<PresetSnapshotRecord[]>(`/api/sessions/${sessionId}/presets?starred_only=${starredOnly}`),
+  uploadPreset: (
+    sessionId: string,
+    payload: {
+      title?: string;
+      step_tag: string;
+      filename: string;
+      content_base64: string;
+      starred?: boolean;
+      notes?: string;
+    }
+  ) =>
+    apiFetch<PresetSnapshotRecord>(`/api/sessions/${sessionId}/presets`, {
+      method: "POST",
+      body: JSON.stringify(payload),
+    }),
+  updatePreset: (
+    sessionId: string,
+    snapshotId: string,
+    patch: { starred?: boolean; title?: string; notes?: string }
+  ) =>
+    apiFetch<PresetSnapshotRecord>(`/api/sessions/${sessionId}/presets/${snapshotId}`, {
+      method: "PATCH",
+      body: JSON.stringify(patch),
+    }),
+  deletePreset: (sessionId: string, snapshotId: string) =>
+    apiFetch<{ deleted: boolean }>(`/api/sessions/${sessionId}/presets/${snapshotId}`, {
+      method: "DELETE",
+    }),
+  getPresetDownloadUrl: (sessionId: string, snapshotId: string) =>
+    `/api/sessions/${sessionId}/presets/${snapshotId}/download`,
 };

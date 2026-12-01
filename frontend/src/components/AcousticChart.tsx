@@ -1,13 +1,32 @@
-import { CrossoverPlotData, NullMaskZone, ReflectionSpikeMarker, TargetCurveSpec, TracePlotData } from "../api/client";
+import {
+  CrossoverPlotData,
+  NullMaskZone,
+  PairTargetsResponse,
+  ReflectionSpikeMarker,
+  TargetCurveSpec,
+  TracePlotData,
+} from "../api/client";
 
 interface Props {
   plot: TracePlotData | null;
-  mode: "fr" | "distortion" | "impulse" | "phase" | "delta" | "snr" | "crossover" | "target_compare" | "phase_sum";
+  mode:
+    | "fr"
+    | "distortion"
+    | "impulse"
+    | "phase"
+    | "delta"
+    | "snr"
+    | "crossover"
+    | "target_compare"
+    | "phase_sum"
+    | "pair_targets";
   markerHz?: number;
   targetDb?: number[];
+  unshiftedTargetDb?: number[];
   predictedDb?: number[];
   rawOverrideDb?: number[];
   freqsOverrideHz?: number[];
+  oppositeFr?: { frequencies_hz: number[]; magnitude_db: number[]; label: string } | null;
   nullMasks?: NullMaskZone[];
   reflectionSpikes?: ReflectionSpikeMarker[];
   phaseDeltaBefore?: number[];
@@ -16,6 +35,7 @@ interface Props {
   crossoverPlot?: CrossoverPlotData | null;
   targetCurves?: TargetCurveSpec[];
   selectedCurveId?: string;
+  pairTargets?: PairTargetsResponse | null;
   sumSeries?: {
     freqsHz: number[];
     beforeDb: number[];
@@ -24,6 +44,70 @@ interface Props {
     gainDb: number;
     label: string;
   } | null;
+}
+
+const PAIR_COLORS = ["#f5f7fa", "#e5a93b", "#7ee2b8", "#7aa2f7", "#ff8ca0"];
+
+function interpLogFreq(freqs: number[], values: number[], targetHz: number): number {
+  if (!freqs.length || !values.length) return 0;
+  if (targetHz <= freqs[0]) return values[0];
+  const last = freqs.length - 1;
+  if (targetHz >= freqs[last]) return values[last];
+  const logT = Math.log10(Math.max(1, targetHz));
+  let lo = 0;
+  let hi = last;
+  while (lo + 1 < hi) {
+    const mid = (lo + hi) >> 1;
+    if (freqs[mid] <= targetHz) lo = mid;
+    else hi = mid;
+  }
+  const f0 = Math.log10(Math.max(1, freqs[lo]));
+  const f1 = Math.log10(Math.max(1, freqs[hi]));
+  const span = f1 - f0;
+  if (span <= 1e-9) return values[lo];
+  const t = (logT - f0) / span;
+  return values[lo] + t * (values[hi] - values[lo]);
+}
+
+function buildSplitDeltaPolygons(
+  freqs: number[],
+  activeDb: number[],
+  oppDb: number[],
+  xOf: (f: number) => number,
+  yOf: (db: number) => number
+): { negPolys: string[]; posPolys: string[] } {
+  const negPolys: string[] = [];
+  const posPolys: string[] = [];
+  for (let i = 0; i < freqs.length - 1; i++) {
+    const x0 = xOf(freqs[i]);
+    const x1 = xOf(freqs[i + 1]);
+    const y0a = yOf(activeDb[i]);
+    const y1a = yOf(activeDb[i + 1]);
+    const y0o = yOf(oppDb[i]);
+    const y1o = yOf(oppDb[i + 1]);
+    const d0 = activeDb[i] - oppDb[i];
+    const d1 = activeDb[i + 1] - oppDb[i + 1];
+
+    if (d0 * d1 < 0) {
+      const t = Math.abs(d0) / (Math.abs(d0) + Math.abs(d1));
+      const xm = x0 + t * (x1 - x0);
+      const ym = y0a + t * (y1a - y0a);
+      const polyA = `${x0.toFixed(1)},${y0a.toFixed(1)} ${xm.toFixed(1)},${ym.toFixed(1)} ${x0.toFixed(1)},${y0o.toFixed(1)}`;
+      const polyB = `${xm.toFixed(1)},${ym.toFixed(1)} ${x1.toFixed(1)},${y1a.toFixed(1)} ${x1.toFixed(1)},${y1o.toFixed(1)}`;
+      if (d0 < 0) {
+        negPolys.push(polyA);
+        posPolys.push(polyB);
+      } else {
+        posPolys.push(polyA);
+        negPolys.push(polyB);
+      }
+    } else if (Math.abs(d0) > 0.05 || Math.abs(d1) > 0.05) {
+      const poly = `${x0.toFixed(1)},${y0a.toFixed(1)} ${x1.toFixed(1)},${y1a.toFixed(1)} ${x1.toFixed(1)},${y1o.toFixed(1)} ${x0.toFixed(1)},${y0o.toFixed(1)}`;
+      if (d0 < 0 || d1 < 0) negPolys.push(poly);
+      else posPolys.push(poly);
+    }
+  }
+  return { negPolys, posPolys };
 }
 
 export function TargetCurveSparkline({ curve, active }: { curve: TargetCurveSpec; active: boolean }) {
@@ -55,9 +139,11 @@ export function AcousticChart({
   mode,
   markerHz,
   targetDb,
+  unshiftedTargetDb,
   predictedDb,
   rawOverrideDb,
   freqsOverrideHz,
+  oppositeFr,
   nullMasks = [],
   reflectionSpikes = [],
   phaseDeltaBefore,
@@ -66,17 +152,20 @@ export function AcousticChart({
   crossoverPlot,
   targetCurves = [],
   selectedCurveId,
+  pairTargets,
   sumSeries,
 }: Props) {
   const hasEqOverlay = Boolean(freqsOverrideHz?.length && rawOverrideDb?.length);
+  const hasTargetOnly = mode === "fr" && Boolean(freqsOverrideHz?.length && targetDb?.length);
   const hasPhaseDelta = Boolean(freqsOverrideHz?.length && phaseDeltaBefore?.length);
   const hasSpecial =
     (mode === "crossover" && Boolean(crossoverPlot)) ||
     (mode === "target_compare" && targetCurves.length > 0) ||
+    (mode === "pair_targets" && Boolean(pairTargets?.pairs?.length)) ||
     (mode === "phase_sum" && Boolean(sumSeries?.freqsHz?.length)) ||
     (mode === "snr" && Boolean(plot?.fr || ambientPlot?.fr));
 
-  if (!plot && !hasEqOverlay && !hasPhaseDelta && !hasSpecial) {
+  if (!plot && !hasEqOverlay && !hasTargetOnly && !hasPhaseDelta && !hasSpecial) {
     return (
       <div className="chart-box muted" style={{ minHeight: "160px", display: "grid", placeItems: "center" }}>
         Capture or select a trace to inspect its graph.
@@ -106,22 +195,55 @@ export function AcousticChart({
     </g>
   ));
 
-  if ((mode === "fr" || mode === "delta") && (hasEqOverlay || plot?.fr)) {
+  if ((mode === "fr" || mode === "delta") && (hasEqOverlay || hasTargetOnly || plot?.fr)) {
     const frequencies_hz = freqsOverrideHz ?? plot!.fr!.frequencies_hz;
-    const magnitude_db = rawOverrideDb ?? plot!.fr!.magnitude_db;
-    const allY = [...magnitude_db, ...(targetDb || []), ...(predictedDb || [])];
+    const magnitude_db = rawOverrideDb ?? plot?.fr?.magnitude_db ?? null;
+    const oppResampled =
+      oppositeFr?.frequencies_hz?.length && oppositeFr?.magnitude_db?.length
+        ? frequencies_hz.map((f) => interpLogFreq(oppositeFr.frequencies_hz, oppositeFr.magnitude_db, f))
+        : null;
+    const allY = [
+      ...(magnitude_db || []),
+      ...(targetDb || []),
+      ...(unshiftedTargetDb || []),
+      ...(predictedDb || []),
+      ...(oppResampled || []),
+    ];
     const minDb = Math.floor(Math.min(...allY) / 5) * 5;
     const maxDb = Math.ceil(Math.max(...allY) / 5) * 5 + 2;
     const spanDb = Math.max(10, maxDb - minDb);
     const yOf = (db: number) => H - PAD - ((db - minDb) / spanDb) * (H - 2 * PAD);
 
-    const rawPts = frequencies_hz.map((f, i) => `${xOf(f).toFixed(1)},${yOf(magnitude_db[i]).toFixed(1)}`).join(" ");
-    const tgtPts = targetDb
-      ? frequencies_hz.map((f, i) => `${xOf(f).toFixed(1)},${yOf(targetDb[i]).toFixed(1)}`).join(" ")
+    const rawPts = magnitude_db
+      ? frequencies_hz.map((f, i) => `${xOf(f).toFixed(1)},${yOf(magnitude_db[i]).toFixed(1)}`).join(" ")
       : null;
-    const predPts = predictedDb
-      ? frequencies_hz.map((f, i) => `${xOf(f).toFixed(1)},${yOf(predictedDb[i]).toFixed(1)}`).join(" ")
+    const tgtPts =
+      targetDb && targetDb.length === frequencies_hz.length
+        ? frequencies_hz.map((f, i) => `${xOf(f).toFixed(1)},${yOf(targetDb[i]).toFixed(1)}`).join(" ")
+        : null;
+    const unshiftedPts =
+      unshiftedTargetDb && unshiftedTargetDb.length === frequencies_hz.length
+        ? frequencies_hz.map((f, i) => `${xOf(f).toFixed(1)},${yOf(unshiftedTargetDb[i]).toFixed(1)}`).join(" ")
+        : null;
+    const predPts =
+      predictedDb && predictedDb.length === frequencies_hz.length
+        ? frequencies_hz.map((f, i) => `${xOf(f).toFixed(1)},${yOf(predictedDb[i]).toFixed(1)}`).join(" ")
+        : null;
+    const oppPts = oppResampled
+      ? frequencies_hz.map((f, i) => `${xOf(f).toFixed(1)},${yOf(oppResampled[i]).toFixed(1)}`).join(" ")
       : null;
+
+    const deltaTargetRef =
+      !oppResampled && !predPts && magnitude_db && targetDb && targetDb.length === frequencies_hz.length
+        ? targetDb
+        : null;
+
+    const deltaShading =
+      magnitude_db && oppResampled
+        ? buildSplitDeltaPolygons(frequencies_hz, magnitude_db, oppResampled, xOf, yOf)
+        : deltaTargetRef && magnitude_db
+        ? buildSplitDeltaPolygons(frequencies_hz, magnitude_db, deltaTargetRef, xOf, yOf)
+        : null;
 
     return (
       <div className="chart-box">
@@ -147,6 +269,12 @@ export function AcousticChart({
             );
           })}
           {freqGrid}
+          {deltaShading?.negPolys.map((pts, idx) => (
+            <polygon key={`dneg-${idx}`} points={pts} fill="rgba(255, 77, 109, 0.28)" />
+          ))}
+          {deltaShading?.posPolys.map((pts, idx) => (
+            <polygon key={`dpos-${idx}`} points={pts} fill="rgba(229, 169, 59, 0.28)" />
+          ))}
           {reflectionSpikes.map((sp, idx) => (
             <g key={`spike-${idx}`}>
               <line x1={xOf(sp.freq_hz)} y1={PAD} x2={xOf(sp.freq_hz)} y2={H - PAD} stroke="#e5a93b" strokeWidth="1.3" strokeDasharray="4 2" />
@@ -155,22 +283,119 @@ export function AcousticChart({
               </text>
             </g>
           ))}
-          <polyline
-            fill="none"
-            stroke={predPts ? "#6b7585" : "#f5f7fa"}
-            strokeWidth={predPts ? "1.5" : "2.1"}
-            points={rawPts}
-          />
+          {oppPts && (
+            <polyline fill="none" stroke="#8b94a3" strokeWidth="1.25" strokeDasharray="2 2" opacity={0.8} points={oppPts} />
+          )}
+          {unshiftedPts && (
+            <polyline fill="none" stroke="#6c7480" strokeWidth="1.15" strokeDasharray="3 3" opacity={0.65} points={unshiftedPts} />
+          )}
+          {rawPts && (
+            <polyline
+              fill="none"
+              stroke={predPts ? "#6b7585" : "#f5f7fa"}
+              strokeWidth={predPts ? "1.5" : "2.1"}
+              points={rawPts}
+            />
+          )}
           {tgtPts && <polyline fill="none" stroke="#94a3b8" strokeWidth="1.5" strokeDasharray="5 4" points={tgtPts} />}
           {predPts && <polyline fill="none" stroke="#f5f7fa" strokeWidth="2.3" points={predPts} />}
           <text x={PAD} y={18} fill="#e4e8ee" fontSize="11" fontFamily="Cascadia Mono, Consolas, monospace">
             {mode === "delta"
               ? `Before (Gray) vs Target (Dashed) vs After (White) | ${minDb}..${maxDb} dB`
               : predPts
-              ? `Raw (Gray) vs Target (Dashed) vs After-EQ (White) | ${minDb}..${maxDb} dB`
+              ? `Raw (Gray) vs Pair Target (Dashed) vs After-EQ (White) | ${minDb}..${maxDb} dB`
+              : rawPts && tgtPts
+              ? `Measured MMM (White) vs Pair Target (Dashed) | ${minDb}..${maxDb} dB`
+              : tgtPts
+              ? `Per-Pair Target Curve Preview | ${minDb}..${maxDb} dB`
               : `Raw Unsmoothed FR (${minDb}..${maxDb} dB SPL)`}
           </text>
         </svg>
+        {(oppResampled || deltaTargetRef || unshiftedPts) && (
+          <div
+            className="row"
+            style={{
+              gap: "0.75rem",
+              flexWrap: "wrap",
+              fontSize: "0.73rem",
+              color: "var(--text-muted)",
+              padding: "0.25rem 0.5rem 0.1rem",
+              borderTop: "1px solid rgba(255,255,255,0.06)",
+              marginTop: "0.2rem",
+            }}
+          >
+            {unshiftedPts && (
+              <span className="row" style={{ gap: "0.3rem" }}>
+                <span style={{ display: "inline-block", width: 14, borderTop: "1px dashed #6c7480" }} />
+                Faint dashed: unshifted baseline target
+              </span>
+            )}
+            {deltaTargetRef && !oppResampled && (
+              <>
+                <span className="row" style={{ gap: "0.3rem" }}>
+                  <span
+                    style={{
+                      display: "inline-block",
+                      width: 10,
+                      height: 10,
+                      borderRadius: 2,
+                      background: "rgba(255, 77, 109, 0.45)",
+                      border: "1px solid rgba(255, 77, 109, 0.7)",
+                    }}
+                  />
+                  Red: below target
+                </span>
+                <span className="row" style={{ gap: "0.3rem" }}>
+                  <span
+                    style={{
+                      display: "inline-block",
+                      width: 10,
+                      height: 10,
+                      borderRadius: 2,
+                      background: "rgba(229, 169, 59, 0.45)",
+                      border: "1px solid rgba(229, 169, 59, 0.7)",
+                    }}
+                  />
+                  Amber: above target
+                </span>
+              </>
+            )}
+            {oppResampled && oppositeFr && (
+              <>
+                <span className="row" style={{ gap: "0.3rem" }}>
+                  <span style={{ display: "inline-block", width: 14, borderTop: "1px dotted #8b94a3" }} />
+                  Opposite ({oppositeFr.label})
+                </span>
+                <span className="row" style={{ gap: "0.3rem" }}>
+                  <span
+                    style={{
+                      display: "inline-block",
+                      width: 10,
+                      height: 10,
+                      borderRadius: 2,
+                      background: "rgba(255, 77, 109, 0.45)",
+                      border: "1px solid rgba(255, 77, 109, 0.7)",
+                    }}
+                  />
+                  Red: active side &lt; opposite
+                </span>
+                <span className="row" style={{ gap: "0.3rem" }}>
+                  <span
+                    style={{
+                      display: "inline-block",
+                      width: 10,
+                      height: 10,
+                      borderRadius: 2,
+                      background: "rgba(229, 169, 59, 0.45)",
+                      border: "1px solid rgba(229, 169, 59, 0.7)",
+                    }}
+                  />
+                  Amber: active side &gt; opposite
+                </span>
+              </>
+            )}
+          </div>
+        )}
       </div>
     );
   }
@@ -370,6 +595,60 @@ export function AcousticChart({
             {gainDb.toFixed(1)} dB)
           </text>
         </svg>
+      </div>
+    );
+  }
+
+  if (mode === "pair_targets" && pairTargets?.pairs?.length) {
+    const freqs = pairTargets.frequencies_hz;
+    const allY = [...pairTargets.house_curve_db, ...pairTargets.pairs.flatMap((p) => p.offsets_db)];
+    const minDb = Math.max(-40, Math.floor(Math.min(...allY) / 5) * 5);
+    const maxDb = Math.ceil(Math.max(...allY) / 5) * 5 + 2;
+    const spanDb = Math.max(12, maxDb - minDb);
+    const yOf = (db: number) => H - PAD - ((Math.max(minDb, db) - minDb) / spanDb) * (H - 2 * PAD);
+    const housePts = freqs.map((f, i) => `${xOf(f).toFixed(1)},${yOf(pairTargets.house_curve_db[i]).toFixed(1)}`).join(" ");
+
+    return (
+      <div className="chart-box">
+        <svg viewBox={`0 0 ${W} ${H}`} style={{ width: "100%", height: "auto" }}>
+          {freqGrid}
+          <polyline fill="none" stroke="#6c7480" strokeWidth="1.35" strokeDasharray="4 3" points={housePts} />
+          {pairTargets.pairs.map((p, idx) => {
+            const color = PAIR_COLORS[idx % PAIR_COLORS.length];
+            const pts = freqs.map((f, i) => `${xOf(f).toFixed(1)},${yOf(p.offsets_db[i]).toFixed(1)}`).join(" ");
+            return <polyline key={p.pair_key} fill="none" stroke={color} strokeWidth="2.0" points={pts} />;
+          })}
+          <text x={PAD} y={18} fill="#e4e8ee" fontSize="11" fontFamily="Cascadia Mono, Consolas, monospace">
+            Per-Pair Acoustic Target Curves (House Curve + LR24 Slopes)
+          </text>
+        </svg>
+        <div
+          className="row"
+          style={{
+            gap: "0.7rem",
+            flexWrap: "wrap",
+            fontSize: "0.73rem",
+            color: "var(--text-muted)",
+            padding: "0.25rem 0.5rem 0.1rem",
+            borderTop: "1px solid rgba(255,255,255,0.06)",
+            marginTop: "0.2rem",
+          }}
+        >
+          <span className="row" style={{ gap: "0.3rem" }}>
+            <span style={{ display: "inline-block", width: 14, borderTop: "1px dashed #6c7480" }} />
+            House ({pairTargets.target_curve_id})
+          </span>
+          {pairTargets.pairs.map((p, idx) => {
+            const color = PAIR_COLORS[idx % PAIR_COLORS.length];
+            const xoText = `${p.hpf_hz ? `${Math.round(p.hpf_hz)}` : "—"} / ${p.lpf_hz ? `${Math.round(p.lpf_hz)}` : "—"} Hz`;
+            return (
+              <span key={p.pair_key} className="row" style={{ gap: "0.3rem", color: "#d7dce4" }}>
+                <span style={{ display: "inline-block", width: 12, borderTop: `2.5px solid ${color}` }} />
+                {p.label} ({xoText})
+              </span>
+            );
+          })}
+        </div>
       </div>
     );
   }

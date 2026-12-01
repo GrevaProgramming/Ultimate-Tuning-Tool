@@ -1,0 +1,20 @@
+{
+  "name": "06_loud_cabin_noise_dead_channel",
+  "description": "Loud cabin noise floor (76 dB) + dead-silent muted right midbass verifies SNR warning and dead-channel protection.",
+  "topology_preset": "2way_front_sub",
+  "dsp_mode": "manual",
+  "target_curve_id": "audiofrog_wehmeyer",
+  "cabin": {
+    "ambient_noise_floor_db": 76.0
+  },
+  "trace_overrides": [
+    {
+      "channel_id": "FR_Midbass",
+      "stage": "raw",
+      "dead_silent": true
+    }
+  ],
+  "expected": {
+    "expect_snr_warning": true
+  }
+}

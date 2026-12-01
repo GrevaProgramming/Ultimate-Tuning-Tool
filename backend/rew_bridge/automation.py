@@ -11,6 +11,7 @@ from typing import Callable, Optional, Protocol
 
 from backend.audio.generator import SignalType, TestSignalPlayer
 from backend.config import AppConfig, TriggerMode
+from backend.diagnostics import record_event
 from backend.rew_bridge.client import RewApiClient, RewProRequiredError
 from backend.rew_bridge.models import MeasurementBundle, MeasurementSummary, SweepRequest, SweepResult
 
@@ -317,10 +318,16 @@ class SweepCoordinator:
                 if on_status:
                     on_status("Attempting REW Pro API sweep trigger...")
                 await self.client.trigger_pro_sweep(request)
-            except RewProRequiredError:
+            except RewProRequiredError as exc:
                 if self.config.trigger_mode == TriggerMode.PRO_API:
                     raise
                 trigger_method = "free_uia_hotkey"
+                record_event(
+                    "rew_bridge",
+                    "sweep_pro_fallback",
+                    {"label": request.label, "status_code": exc.status_code},
+                    level="WARN",
+                )
                 if on_status:
                     on_status("REW Pro unavailable — falling back to Free-tier hotkey trigger...")
                 await asyncio.to_thread(self.uia_trigger.trigger_rew_measure)
@@ -345,6 +352,12 @@ class SweepCoordinator:
             await asyncio.sleep(self.poll_interval_s)
 
         if not new_id:
+            record_event(
+                "rew_bridge",
+                "sweep_timeout",
+                {"label": request.label, "timeout_s": timeout},
+                level="ERROR",
+            )
             raise TimeoutError(
                 f"Timed out after {timeout:.1f}s waiting for a new REW measurement to appear."
             )
@@ -363,6 +376,19 @@ class SweepCoordinator:
             has_frequency_response=bundle.frequency_response is not None,
             has_impulse_response=bundle.impulse_response is not None,
             has_distortion=bundle.distortion is not None,
+        )
+        record_event(
+            "rew_bridge",
+            "sweep_complete",
+            {
+                "measurement_id": new_id,
+                "label": new_title,
+                "trigger_method": trigger_method,
+                "elapsed_seconds": elapsed,
+                "has_fr": result.has_frequency_response,
+                "has_impulse": result.has_impulse_response,
+                "has_distortion": result.has_distortion,
+            },
         )
         return result, bundle
 
@@ -410,7 +436,13 @@ class MmmCoordinator:
                     output_device=output_device,
                     highpass_hz=highpass_hz,
                 )
-            except RuntimeError:
+            except RuntimeError as exc:
+                record_event(
+                    "rew_bridge",
+                    "mmm_audio_unavailable",
+                    {"label": label, "error": str(exc)},
+                    level="WARN",
+                )
                 # Allow RTA capture even if local audio output device is unavailable
                 pass
 
@@ -426,10 +458,16 @@ class MmmCoordinator:
                     pass
                 try:
                     await self.client.run_rta_command("Start")
-                except RewProRequiredError:
+                except RewProRequiredError as exc:
                     if self.config.trigger_mode == TriggerMode.PRO_API:
                         raise
                     trigger_method = "free_uia_hotkey"
+                    record_event(
+                        "rew_bridge",
+                        "mmm_pro_fallback",
+                        {"label": label, "status_code": exc.status_code},
+                        level="WARN",
+                    )
                     await asyncio.to_thread(self.uia_trigger.trigger_rew_rta, "start")
 
             # Wait up to duration_s or until RTA stops after reaching target averages
@@ -457,6 +495,7 @@ class MmmCoordinator:
 
         fr = await self.client.get_rta_captured_data()
         if fr is None:
+            record_event("rew_bridge", "mmm_empty_spectrum", {"label": label}, level="ERROR")
             raise RuntimeError("REW RTA returned no captured spectrum data.")
 
         elapsed = round(time.monotonic() - start_time, 3)
@@ -472,5 +511,15 @@ class MmmCoordinator:
             has_frequency_response=True,
             has_impulse_response=False,
             has_distortion=False,
+        )
+        record_event(
+            "rew_bridge",
+            "mmm_complete",
+            {
+                "label": label,
+                "trigger_method": trigger_method,
+                "elapsed_seconds": elapsed,
+                "fr_points": len(fr.frequencies_hz),
+            },
         )
         return result, bundle

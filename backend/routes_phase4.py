@@ -19,6 +19,7 @@ from backend.acoustic.phase import ApfRecommendation, optimize_lr_apf
 from backend.acoustic.snr import SnrCheckResult
 from backend.acoustic.targets import evaluate_target_curve
 from backend.audio.generator import SignalType
+from backend.diagnostics import record_event
 from backend.dsp_targets.base import DspInstructionCard, DspInstructionRow
 from backend.dsp_targets.exporter import (
     build_peq_export_zip,
@@ -36,12 +37,23 @@ from backend.routes_phase2 import (
     _check_trace_snr,
     _get_player,
     _get_store,
+    _get_uia_trigger,
+    _has_sim_rew,
+    _make_rew_client,
     _maybe_apply_software_cal,
     _require_channel,
     _require_session,
 )
 from backend.routes_phase3 import ChannelHeadroomDto, SystemHeadroomDto
-from backend.session.models import ChannelConfig, DriverType, SpeakerSide, TraceRecord, TraceStage, TuningSession
+from backend.session.models import (
+    ChannelConfig,
+    DriverType,
+    PresetSnapshotRecord,
+    SpeakerSide,
+    TraceRecord,
+    TraceStage,
+    TuningSession,
+)
 
 router = APIRouter(prefix="/api", tags=["phase4"])
 
@@ -338,6 +350,18 @@ async def solve_optional_apf(
     store.save_session(session)
 
     card = ManualDspAdapter().format_apf_recommendations(dsp_rows)
+    any_apf_worsened = any(r.rms_phase_error_after_deg > r.rms_phase_error_before_deg + 0.5 for r in recs)
+    record_event(
+        "solver",
+        "solve_apf",
+        {
+            "session_id": session_id,
+            "rec_count": len(recs),
+            "rms_phase_err_before_deg": {r.pair_key: r.rms_phase_error_before_deg for r in recs},
+            "rms_phase_err_after_deg": {r.pair_key: r.rms_phase_error_after_deg for r in recs},
+            "any_apf_worsened": any_apf_worsened,
+        },
+    )
     return SolveApfResponse(
         recommendations=[
             ApfRecommendationDto(
@@ -560,12 +584,14 @@ async def verify_full_system_mmm(
         bundle = _synthesize_full_system_bundle(session, label)
         trigger_method = result.trigger_method
     else:
+        has_sim = _has_sim_rew(request)
         try:
-            async with RewApiClient(base_url=request.app.state.config.rew_base_url) as client:
+            async with _make_rew_client(request) as client:
                 coord = MmmCoordinator(
                     client=client,
                     config=request.app.state.config,
-                    signal_player=player if payload.play_pink_noise else None,
+                    signal_player=None if has_sim else (player if payload.play_pink_noise else None),
+                    uia_trigger=_get_uia_trigger(request),
                 )
                 result, bundle = await coord.capture_mmm(
                     label=label,
@@ -574,7 +600,7 @@ async def verify_full_system_mmm(
                     level_dbfs=payload.level_dbfs,
                     signal_type=SignalType.UNCORRELATED_PINK,
                     output_device=session.output_device,
-                    play_pink_noise=payload.play_pink_noise,
+                    play_pink_noise=payload.play_pink_noise and not has_sim,
                     highpass_hz=20.0,
                 )
             trigger_method = result.trigger_method
@@ -658,6 +684,17 @@ async def verify_full_system_mmm(
                     )
 
     passed = rms_err <= 3.0 and len(xover_warnings) == 0
+    record_event(
+        "solver",
+        "verify_full_system",
+        {
+            "session_id": session_id,
+            "passed": passed,
+            "target_rms_db": round(rms_err, 2),
+            "xover_warnings": len(xover_warnings),
+            "lr_warnings": len(lr_warnings),
+        },
+    )
     return FullSystemVerifyResponse(
         trace=trace,
         frequencies_hz=np.round(grid, 2).tolist(),
@@ -746,9 +783,147 @@ async def apply_system_headroom_trim(request: Request, session_id: str) -> Apply
         rows=rows,
         copy_text="\n".join(copy_lines),
     )
+    record_event(
+        "solver",
+        "headroom_trim",
+        {
+            "session_id": session_id,
+            "applied_trim_db": trim if trim < 0.0 else 0.0,
+            "peak_dbfs_before": plan.max_net_peak_db,
+            "peak_dbfs_after": post_dto.max_net_peak_db,
+            "headroom_safe": post_dto.safe,
+        },
+    )
     return ApplyHeadroomTrimResponse(
         applied_trim_db=trim if trim < 0.0 else 0.0,
         headroom=post_dto,
         dsp_card=card,
         session=session,
     )
+
+
+# ---- Built-In DSP Preset Snapshot Vault (Rolling 20 + Star Protection) ----
+
+_STEP_TAG_TITLES: dict[str, str] = {
+    "before_xover": "DSP Preset — Before Crossovers",
+    "after_xover": "DSP Preset — After Crossovers",
+    "before_levels": "DSP Preset — Before Level Match",
+    "after_levels": "DSP Preset — After Level Match",
+    "before_ta": "DSP Preset — Before TA Adjustment",
+    "after_ta": "DSP Preset — After TA Adjustment",
+    "before_eq": "DSP Preset — Before EQ",
+    "after_eq": "DSP Preset — After EQ",
+    "before_phase": "DSP Preset — Before Phase Alignment",
+    "after_phase": "DSP Preset — After Phase Alignment",
+}
+
+
+class PresetUploadRequest(BaseModel):
+    title: Optional[str] = None
+    step_tag: str = "manual"
+    filename: str
+    content_base64: str
+    starred: bool = False
+    notes: str = ""
+
+
+class PresetUpdateRequest(BaseModel):
+    starred: Optional[bool] = None
+    title: Optional[str] = None
+    notes: Optional[str] = None
+
+
+@router.get("/sessions/{session_id}/presets", response_model=list[PresetSnapshotRecord])
+async def list_preset_snapshots(
+    request: Request,
+    session_id: str,
+    starred_only: bool = False,
+) -> list[PresetSnapshotRecord]:
+    store = _get_store(request)
+    _require_session(store, session_id)
+    return store.list_preset_snapshots(session_id, starred_only=starred_only)
+
+
+@router.post("/sessions/{session_id}/presets", response_model=PresetSnapshotRecord)
+async def upload_preset_snapshot(
+    request: Request,
+    session_id: str,
+    payload: PresetUploadRequest,
+) -> PresetSnapshotRecord:
+    store = _get_store(request)
+    _require_session(store, session_id)
+    try:
+        raw_bytes = base64.b64decode(payload.content_base64)
+    except Exception as exc:
+        raise HTTPException(status_code=422, detail=f"Invalid base64 preset payload: {exc}") from exc
+    if not raw_bytes:
+        raise HTTPException(status_code=422, detail="Preset file cannot be empty.")
+
+    auto_title = _STEP_TAG_TITLES.get(payload.step_tag, f"DSP Preset — {payload.filename}")
+    title = payload.title.strip() if payload.title and payload.title.strip() else auto_title
+    return store.save_preset_snapshot(
+        session_id=session_id,
+        title=title,
+        step_tag=payload.step_tag,
+        original_filename=payload.filename,
+        raw_bytes=raw_bytes,
+        starred=payload.starred,
+        notes=payload.notes,
+        max_unstarred=20,
+    )
+
+
+@router.get("/sessions/{session_id}/presets/{snapshot_id}/download")
+async def download_preset_snapshot(
+    request: Request,
+    session_id: str,
+    snapshot_id: str,
+) -> Response:
+    store = _get_store(request)
+    _require_session(store, session_id)
+    found = store.get_preset_snapshot_file(session_id, snapshot_id)
+    if not found:
+        raise HTTPException(status_code=404, detail="Preset snapshot not found.")
+    rec, path = found
+    if not path.is_file():
+        raise HTTPException(status_code=404, detail="Preset snapshot file missing from disk.")
+    return Response(
+        content=path.read_bytes(),
+        media_type="application/octet-stream",
+        headers={"Content-Disposition": f'attachment; filename="{rec.original_filename}"'},
+    )
+
+
+@router.patch("/sessions/{session_id}/presets/{snapshot_id}", response_model=PresetSnapshotRecord)
+async def update_preset_snapshot(
+    request: Request,
+    session_id: str,
+    snapshot_id: str,
+    payload: PresetUpdateRequest,
+) -> PresetSnapshotRecord:
+    store = _get_store(request)
+    _require_session(store, session_id)
+    updated = store.update_preset_snapshot(
+        session_id=session_id,
+        snapshot_id=snapshot_id,
+        starred=payload.starred,
+        title=payload.title,
+        notes=payload.notes,
+    )
+    if updated is None:
+        raise HTTPException(status_code=404, detail="Preset snapshot not found.")
+    return updated
+
+
+@router.delete("/sessions/{session_id}/presets/{snapshot_id}")
+async def delete_preset_snapshot(
+    request: Request,
+    session_id: str,
+    snapshot_id: str,
+) -> dict[str, bool]:
+    store = _get_store(request)
+    _require_session(store, session_id)
+    deleted = store.delete_preset_snapshot(session_id, snapshot_id)
+    if not deleted:
+        raise HTTPException(status_code=404, detail="Preset snapshot not found.")
+    return {"deleted": True}

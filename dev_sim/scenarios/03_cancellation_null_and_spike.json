@@ -1,0 +1,22 @@
+{
+  "name": "03_cancellation_null_and_spike",
+  "description": "Deep narrow non-min-phase cancellation null (-18 dB at 185 Hz) + sharp reflection spike (+10.5 dB at 620 Hz).",
+  "topology_preset": "3way_front_sub",
+  "dsp_mode": "manual",
+  "target_curve_id": "audiofrog_wehmeyer",
+  "cabin": {
+    "ambient_noise_floor_db": 41.0,
+    "nulls": [
+      { "freq_hz": 185.0, "depth_db": 18.0, "bandwidth_hz": 8.0 },
+      { "freq_hz": 1150.0, "depth_db": 15.0, "bandwidth_hz": 45.0 }
+    ],
+    "reflection_spikes": [
+      { "freq_hz": 620.0, "gain_db": 10.5, "bandwidth_hz": 18.0 },
+      { "freq_hz": 2400.0, "gain_db": 9.0, "bandwidth_hz": 65.0 }
+    ]
+  },
+  "expected": {
+    "expect_null_masked": true,
+    "expect_spike_cut": true
+  }
+}

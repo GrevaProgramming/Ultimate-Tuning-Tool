@@ -1,0 +1,15 @@
+{
+  "name": "05_blurred_midbass_sub_exclusion",
+  "description": "Blurred / double-peaked midbass impulse triggers non-blocking skip in Step 5 and clean Sub<->Midbass summation in Step 8.",
+  "topology_preset": "2way_front_sub",
+  "dsp_mode": "manual",
+  "target_curve_id": "audiofrog_wehmeyer",
+  "cabin": {
+    "ambient_noise_floor_db": 42.0,
+    "blurred_impulse_channels": ["FL_Midbass"],
+    "double_peak_impulse_channels": ["FR_Midbass"]
+  },
+  "expected": {
+    "expect_blurred_impulse_skip": true
+  }
+}

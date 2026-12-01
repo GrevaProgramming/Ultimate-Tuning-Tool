@@ -1,0 +1,18 @@
+{
+  "name": "04_nearfield_clip_and_backoff",
+  "description": "Near-field mic clipping on midbass Pass 1 forces automatic rejection, level backoff retry, and conservative crossover shift.",
+  "topology_preset": "2way_front_sub",
+  "dsp_mode": "manual",
+  "target_curve_id": "audiofrog_wehmeyer",
+  "trace_overrides": [
+    {
+      "channel_id": "FL_Midbass",
+      "stage": "nearfield_distortion",
+      "pass_number": 1,
+      "clip_nearfield": true
+    }
+  ],
+  "expected": {
+    "expect_nearfield_clip": true
+  }
+}
