@@ -64,6 +64,52 @@ def classify_driver_tier(name: str, hostapi: str = "") -> int:
     return 3
 
 
+def is_wasapi_exclusive_device(name: Optional[str], hostapi: str = "") -> bool:
+    """Return True when a device string represents a WASAPI or exclusive-mode Windows endpoint."""
+    if not name and not hostapi:
+        return False
+    combined = f"{hostapi} {name or ''}".lower()
+    return "excl:" in combined or "exclusive" in combined or "wasapi" in combined
+
+
+def audio_device_names_match(selected_name: Optional[str], rew_name: Optional[str]) -> bool:
+    """Fuzzy device name comparison across Windows PortAudio vs REW labels."""
+    if not selected_name or not rew_name:
+        return True
+    if re.match(r"^\s*default\s+(input|output)\s*$", rew_name, re.IGNORECASE):
+        return True
+
+    def _norm(val: str) -> str:
+        s = val.lower()
+        for tok in (
+            "excl:",
+            "wasapi:",
+            "asio:",
+            "(windows wasapi)",
+            "(wasapi)",
+            "(windows directsound)",
+            "(directsound)",
+            "(wdm-ks)",
+            "(mme)",
+        ):
+            s = s.replace(tok, " ")
+        s = re.sub(r"[^a-z0-9]+", " ", s)
+        words = [w for w in s.split() if w not in ("microphone", "speakers", "audio")]
+        return " ".join(words)
+
+    a = _norm(selected_name)
+    b = _norm(rew_name)
+    if not a or not b:
+        return True
+    if a == b or a in b or b in a:
+        return True
+    _, rec_a = recognize_audio_input(selected_name)
+    _, rec_b = recognize_audio_input(rew_name)
+    if rec_a and rec_b:
+        return rec_a == rec_b
+    return False
+
+
 def recognize_audio_input(name: str) -> tuple[int, Optional[str]]:
     """Return (priority_tier, label): 0=calibrated mic, 1=XLR interface, 2=other."""
     low = name.lower()

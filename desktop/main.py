@@ -88,12 +88,46 @@ def main(argv: list[str] | None = None) -> int:
                     file=sys.stderr,
                 )
                 return 2
+
+            # Verify Win32/UIA automation + pywinauto/comtypes import cleanly in frozen mode without writing to _internal/
+            is_frozen = bool(getattr(sys, "frozen", False))
+            meipass = getattr(sys, "_MEIPASS", None)
+            gen_dir_path = (Path(meipass) / "comtypes" / "gen") if (is_frozen and meipass) else None
+            before_gen_files = (
+                {p.name for p in gen_dir_path.iterdir()}
+                if (gen_dir_path is not None and gen_dir_path.exists())
+                else set()
+            )
+            import backend.rew_bridge.automation  # noqa: F401
+            import comtypes.client as _comtypes_client  # type: ignore[import-untyped]
+
+            if is_frozen:
+                _comtypes_client.gen_dir = None
+            from pywinauto import Application as _PywinautoApp  # type: ignore[import-untyped]  # noqa: F401
+
+            if is_frozen and _comtypes_client.gen_dir is not None:
+                print(
+                    f"ERROR: Expected comtypes.client.gen_dir to be None when frozen, got {_comtypes_client.gen_dir}",
+                    file=sys.stderr,
+                )
+                return 3
+            if gen_dir_path is not None and gen_dir_path.exists():
+                after_gen_files = {p.name for p in gen_dir_path.iterdir()}
+                if after_gen_files != before_gen_files:
+                    print(
+                        f"ERROR: Frozen import wrote into _internal/comtypes/gen: {sorted(after_gen_files - before_gen_files)}",
+                        file=sys.stderr,
+                    )
+                    return 4
+
             print(
                 json.dumps(
                     {
                         "smoke_test": "passed",
                         "health": health_data,
                         "spa_bytes": len(root_resp.content),
+                        "uia_import_ok": True,
+                        "comtypes_gen_dir": None if _comtypes_client.gen_dir is None else str(_comtypes_client.gen_dir),
                     }
                 )
             )

@@ -89,7 +89,22 @@ def create_mock_rew_app(pro_licensed: bool = False) -> FastAPI:
     """Create a FastAPI app mimicking REW 5.40 Beta 152 REST endpoints."""
     app = FastAPI(title="Mock REW API", version="5.40.0")
     measurements: dict[str, MockMeasurementRecord] = {}
-    state = {"title": "", "notes": ""}
+    state: dict[str, Any] = {
+        "title": "",
+        "notes": "",
+        "sweep_config": {
+            "startFreq": 20.0,
+            "endFreq": 20000.0,
+            "length": "256k",
+            "timingReference": "None",
+        },
+        "audio": {
+            "driver": "Java",
+            "inputDevice": "Default Input",
+            "outputDevice": "Default Output",
+            "sampleRate": 48000,
+        },
+    }
 
     def add_synthetic_measurement(title: str = "Mock_Midbass_Raw", notes: str = "") -> MockMeasurementRecord:
         next_idx = len(measurements) + 1
@@ -205,6 +220,73 @@ def create_mock_rew_app(pro_licensed: bool = False) -> FastAPI:
     def set_naming(payload: dict[str, Any]) -> dict[str, Any]:
         state["title"] = str(payload.get("title", ""))
         return {"message": f"Options processed, next name: {state['title']}"}
+
+    @app.get("/measure/sweep/configuration")
+    def get_sweep_config() -> dict[str, Any]:
+        return dict(state["sweep_config"])
+
+    @app.post("/measure/sweep/configuration")
+    def set_sweep_config(payload: dict[str, Any]) -> dict[str, Any]:
+        state["sweep_config"].update(payload)
+        return dict(state["sweep_config"])
+
+    @app.post("/measure/timing")
+    def set_timing_ref(payload: dict[str, Any]) -> dict[str, Any]:
+        if "timingReference" in payload:
+            state["sweep_config"]["timingReference"] = payload["timingReference"]
+        return {"timingReference": state["sweep_config"].get("timingReference", "None")}
+
+    @app.get("/audio")
+    def get_audio_info() -> dict[str, Any]:
+        return dict(state["audio"])
+
+    @app.get("/audio/driver")
+    def get_audio_driver() -> dict[str, Any]:
+        return {"driver": state["audio"]["driver"]}
+
+    @app.get("/audio/sample-rate")
+    def get_audio_sample_rate() -> dict[str, Any]:
+        return {"sampleRate": state["audio"]["sampleRate"]}
+
+    @app.get("/audio/asio/device")
+    def get_asio_device() -> dict[str, Any]:
+        return {"device": state["audio"].get("asioDevice") or state["audio"]["outputDevice"]}
+
+    @app.post("/audio/asio/device")
+    def set_asio_device(payload: dict[str, Any]) -> dict[str, Any]:
+        dev = str(payload.get("device") or payload.get("name") or "")
+        if dev:
+            state["audio"]["asioDevice"] = dev
+            state["audio"]["inputDevice"] = dev
+            state["audio"]["outputDevice"] = dev
+        return {"device": state["audio"].get("asioDevice", "")}
+
+    @app.get("/audio/java/input-device")
+    def get_java_input() -> dict[str, Any]:
+        return {"device": state["audio"]["inputDevice"]}
+
+    @app.post("/audio/java/input-device")
+    def set_java_input(payload: dict[str, Any]) -> dict[str, Any]:
+        dev = str(payload.get("device") or payload.get("name") or "")
+        if dev:
+            state["audio"]["inputDevice"] = dev
+        return {"device": state["audio"]["inputDevice"]}
+
+    @app.get("/audio/java/output-device")
+    def get_java_output() -> dict[str, Any]:
+        return {"device": state["audio"]["outputDevice"]}
+
+    @app.post("/audio/java/output-device")
+    def set_java_output(payload: dict[str, Any]) -> dict[str, Any]:
+        dev = str(payload.get("device") or payload.get("name") or "")
+        if dev:
+            state["audio"]["outputDevice"] = dev
+        return {"device": state["audio"]["outputDevice"]}
+
+    @app.get("/input-levels/last-levels")
+    @app.get("/input-levels")
+    def get_input_levels() -> dict[str, Any]:
+        return {"inputPeakDbfs": -8.5, "clipped": False, "headroomDb": 8.5}
 
     @app.post("/measure/command", status_code=202)
     def trigger_measure_cmd(payload: dict[str, Any]) -> dict[str, Any]:

@@ -379,6 +379,9 @@ export function Step10VerificationHub({ session, useMock, initialTab, onSessionU
                 )}
               </div>
               {verifyRes.snr_check?.warning && <div className="banner warn">{verifyRes.snr_check.warning}</div>}
+              {verifyRes.rew_free_manual_rta_required && verifyRes.rew_free_rta_checklist && (
+                <div className="banner warn">{verifyRes.rew_free_rta_checklist}</div>
+              )}
               {verifyRes.crossover_warnings.map((w, i) => (
                 <div key={`xo-${i}`} className="banner warn">
                   {w}
@@ -412,7 +415,7 @@ export function Step10VerificationHub({ session, useMock, initialTab, onSessionU
             <div>
               <strong>Export DSP Presets &amp; Backup</strong>
               <div className="muted" style={{ fontSize: "0.82rem" }}>
-                REW PEQ (.txt), MiniDSP (48k/96k), Helix (.afpx), &amp; full-car tuning sheet
+                REW PEQ (.txt), MiniDSP biquads (48k/96k PEQ + XO/APF), Helix DSP PC-Tool Pack (.txt + setup sheet), Equalizer APO (.txt), &amp; full-car tuning sheet
               </div>
             </div>
             <div className="row" style={{ gap: "0.45rem" }}>

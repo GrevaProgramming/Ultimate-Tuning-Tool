@@ -101,6 +101,17 @@ class SweepRequest(BaseModel):
     timeout_seconds: float = 60.0
 
 
+class RewAudioDevicesStatus(BaseModel):
+    """Active audio driver and device names reported by REW's local REST API."""
+
+    reachable: bool = False
+    driver: Optional[str] = None
+    input_device: Optional[str] = None
+    output_device: Optional[str] = None
+    sample_rate_hz: Optional[float] = None
+    detail: Optional[str] = None
+
+
 class SweepResult(BaseModel):
     """Result of triggering and pulling a new REW measurement."""
 
@@ -111,3 +122,5 @@ class SweepResult(BaseModel):
     has_frequency_response: bool = False
     has_impulse_response: bool = False
     has_distortion: bool = False
+    rew_free_manual_rta_required: bool = False
+    rew_free_rta_checklist: Optional[str] = None

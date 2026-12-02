@@ -215,27 +215,30 @@ class TestSignalPlayer:
         allow_full_scale: bool = False,
     ) -> dict[str, object]:
         self.stop()
-        # Pre-generate 4 seconds of seamless stereo signal
-        buf = generate_signal_block(
-            signal_type=signal_type,
-            frames=sample_rate * 4,
-            sample_rate=sample_rate,
-            level_dbfs=level_dbfs,
-            highpass_hz=highpass_hz,
-            allow_full_scale=allow_full_scale,
-        )
+        try:
+            import sounddevice as sd  # type: ignore[import-untyped]
+        except Exception as exc:
+            raise RuntimeError(f"Audio playback unavailable: {exc}") from exc
+
+        dev = int(output_device) if isinstance(output_device, str) and output_device.isdigit() else output_device
+        native_sr: Optional[int] = None
+        try:
+            dev_info = sd.query_devices(dev, kind="output")
+            if isinstance(dev_info, dict) and dev_info.get("default_samplerate"):
+                native_sr = int(round(float(dev_info["default_samplerate"])))
+        except Exception:
+            native_sr = None
+
+        candidate_rates: list[int] = []
+        for sr_cand in (int(sample_rate), native_sr, 48000, 44100):
+            if sr_cand and sr_cand > 0 and sr_cand not in candidate_rates:
+                candidate_rates.append(sr_cand)
+
         max_db = MAX_SINE_LEVEL_DBFS if (signal_type in _SINE_FREQS_HZ and allow_full_scale) else MAX_SAFE_LEVEL_DBFS
         with self._lock:
-            self._buffer = buf
-            self._cursor = 0
             self.active_signal = signal_type
             self.active_level_dbfs = min(float(level_dbfs), max_db)
             self.active_highpass_hz = highpass_hz
-
-            try:
-                import sounddevice as sd  # type: ignore[import-untyped]
-            except Exception as exc:
-                raise RuntimeError(f"Audio playback unavailable: {exc}") from exc
 
             def _callback(outdata: np.ndarray, frames: int, _time_info: object, _status: object) -> None:
                 local_buf = self._buffer
@@ -255,14 +258,45 @@ class TestSignalPlayer:
                     outdata[first:] = local_buf[:rem]
                     self._cursor = rem % n
 
-            stream = sd.OutputStream(
-                samplerate=sample_rate,
-                channels=2,
-                dtype="float32",
-                device=output_device,
-                callback=_callback,
-            )
-            stream.start()
+            last_exc: Optional[Exception] = None
+            active_sr = candidate_rates[0]
+            stream = None
+            for sr_try in candidate_rates:
+                buf = generate_signal_block(
+                    signal_type=signal_type,
+                    frames=sr_try * 4,
+                    sample_rate=sr_try,
+                    level_dbfs=level_dbfs,
+                    highpass_hz=highpass_hz,
+                    allow_full_scale=allow_full_scale,
+                )
+                self._buffer = buf
+                self._cursor = 0
+                try:
+                    stream = sd.OutputStream(
+                        samplerate=sr_try,
+                        channels=2,
+                        dtype="float32",
+                        device=dev,
+                        callback=_callback,
+                    )
+                    stream.start()
+                    active_sr = sr_try
+                    break
+                except Exception as exc:
+                    last_exc = exc
+                    if stream is not None:
+                        try:
+                            stream.close()
+                        except Exception:
+                            pass
+                        stream = None
+
+            if stream is None:
+                self._buffer = None
+                self.active_signal = None
+                raise RuntimeError(f"Could not open audio output stream ({candidate_rates}): {last_exc}")
+
             self._stream = stream
 
         return {
@@ -270,6 +304,7 @@ class TestSignalPlayer:
             "signal_type": signal_type.value,
             "level_dbfs": self.active_level_dbfs,
             "highpass_hz": self.active_highpass_hz,
+            "sample_rate": active_sr,
         }
 
     def stop(self) -> dict[str, object]:

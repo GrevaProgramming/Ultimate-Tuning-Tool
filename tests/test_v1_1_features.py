@@ -9,21 +9,27 @@ from __future__ import annotations
 
 import base64
 import io
+import math
 from pathlib import Path
 import zipfile
 
 from fastapi import FastAPI
 from fastapi.testclient import TestClient
 import httpx
+import numpy as np
 import pytest
 
 from backend.app import create_app
 from backend.config import AppConfig
 from backend.dsp_targets.exporter import (
     build_peq_export_zip,
+    compute_rbj_apf_biquad,
+    compute_rbj_crossover_biquads,
     compute_rbj_peaking_biquad,
-    format_helix_afpx_xml,
+    format_equalizer_apo_txt,
+    format_helix_manual_sheet,
     format_minidsp_biquads_txt,
+    format_minidsp_xo_apf_biquads_txt,
 )
 from backend.rew_bridge.installer import (
     FALLBACK_REW_INSTALLER_URL,
@@ -106,11 +112,21 @@ async def test_app_self_updater_semver_and_mock_release() -> None:
     assert res_same.update_available is False
 
 
-def test_minidsp_biquad_and_helix_afpx_exporters() -> None:
+def test_minidsp_biquad_helix_pack_and_eqapo_exporters() -> None:
     b0, b1, b2, a1, a2 = compute_rbj_peaking_biquad(1000.0, -4.0, 2.5, sample_rate=96000.0)
     # Valid stable peaking biquad should have finite DC gain ~ 1.0
     dc_gain = (b0 + b1 + b2) / (1.0 - a1 - a2)
     assert abs(dc_gain - 1.0) < 0.02
+
+    # LR24 HPF sections: 2 biquads with zero DC gain
+    xo_biquads = compute_rbj_crossover_biquads("hpf", 80.0, slope_db=24, topology="Linkwitz-Riley", sample_rate=96000.0)
+    assert len(xo_biquads) == 2
+    for xb0, xb1, xb2, xa1, xa2 in xo_biquads:
+        assert abs((xb0 + xb1 + xb2) / (1.0 - xa1 - xa2)) < 1e-6
+
+    # 2nd-order APF biquad: unity DC gain
+    ab0, ab1, ab2, aa1, aa2 = compute_rbj_apf_biquad(2, 450.0, q=1.0, sample_rate=96000.0)
+    assert abs(((ab0 + ab1 + ab2) / (1.0 - aa1 - aa2)) - 1.0) < 1e-6
 
     ch = ChannelConfig(
         id="FL_Midbass",
@@ -131,17 +147,31 @@ def test_minidsp_biquad_and_helix_afpx_exporters() -> None:
             inverted=True,
         ),
     )
-    bands = [{"freq_hz": 240.0, "gain_db": -3.5, "q": 3.0, "role": "surgical_cut"}]
+    bands = [
+        {"freq_hz": 240.0, "gain_db": -3.5, "q": 3.0, "role": "surgical_cut"},
+        {"freq_hz": 900.0, "gain_db": 2.0, "q": 1.8, "role": "broad_envelope"},
+    ]
+    apfs = [{"target_channel_id": "FL_Midbass", "order": 2, "freq_hz": 450.0, "q": 1.0, "beneficial": True}]
 
-    mini = format_minidsp_biquads_txt(ch, bands, sample_rate=96000)
-    assert "biquad1," in mini
-    assert "b0=" in mini and "a2=" in mini
+    mini_peq = format_minidsp_biquads_txt(ch, bands, sample_rate=96000)
+    assert "biquad1," in mini_peq
+    assert "biquad2," in mini_peq
+    assert "#" not in mini_peq
+    assert "a0=" not in mini_peq
+    assert "b0=" in mini_peq and "a2=" in mini_peq
 
-    afpx = format_helix_afpx_xml(ch, bands, session_name="Civic Type R")
-    assert "<HelixChannelPreset" in afpx
-    assert 'delayMs="1.45"' in afpx
-    assert 'invertPolarity="true"' in afpx
-    assert 'frequencyHz="240.0"' in afpx
+    mini_xo_apf = format_minidsp_xo_apf_biquads_txt(ch, apf_recommendations=apfs, sample_rate=96000)
+    assert "biquad1," in mini_xo_apf
+    assert "biquad5," in mini_xo_apf  # 2 HPF + 2 LPF + 1 APF
+    assert "#" not in mini_xo_apf
+    assert "a0=" not in mini_xo_apf
+
+    eqapo = format_equalizer_apo_txt(ch, bands, apf_recommendations=apfs, session_name="Civic Type R")
+    assert "Preamp: -1.00 dB" in eqapo
+    assert "Filter: ON HPQ Fc 80.0 Hz Q 0.7071" in eqapo
+    assert "Filter: ON LPQ Fc 3200.0 Hz Q 0.7071" in eqapo
+    assert "Filter: ON PK Fc 240.0 Hz Gain -3.50 dB Q 3.00" in eqapo
+    assert "Filter: ON AP Fc 450.0 Hz Q 1.0000" in eqapo
 
 
 def test_session_backup_import_and_v1_1_api_routes(monkeypatch, tmp_path: Path) -> None:
@@ -183,18 +213,40 @@ def test_session_backup_import_and_v1_1_api_routes(monkeypatch, tmp_path: Path) 
     mini_resp = client.get(f"/api/sessions/{sess.session_id}/export/minidsp/FL_Midbass?sample_rate=96000")
     assert mini_resp.status_code == 200
     assert "biquad1," in mini_resp.text
+    assert "#" not in mini_resp.text
+    assert "a0=" not in mini_resp.text
+
+    mini_xo_resp = client.get(
+        f"/api/sessions/{sess.session_id}/export/minidsp/FL_Midbass?sample_rate=96000&bank=xo_apf"
+    )
+    assert mini_xo_resp.status_code == 200
+    assert "biquad1," in mini_xo_resp.text
+    assert "#" not in mini_xo_resp.text
 
     helix_resp = client.get(f"/api/sessions/{sess.session_id}/export/helix/FL_Midbass")
     assert helix_resp.status_code == 200
-    assert "<HelixChannelPreset" in helix_resp.text
+    assert "Equaliser: Generic" in helix_resp.text
+    assert "HelixChannelPreset" not in helix_resp.text
+
+    helix_sheet_resp = client.get(f"/api/sessions/{sess.session_id}/export/helix-sheet")
+    assert helix_sheet_resp.status_code == 200
+    assert "HELIX DSP PC-TOOL SETUP SHEET" in helix_sheet_resp.text
+
+    eqapo_resp = client.get(f"/api/sessions/{sess.session_id}/export/equalizer-apo/FL_Midbass")
+    assert eqapo_resp.status_code == 200
+    assert "Filter: ON PK Fc" in eqapo_resp.text
 
     zip_resp = client.get(f"/api/sessions/{sess.session_id}/export/peq-zip")
     assert zip_resp.status_code == 200
     with zipfile.ZipFile(io.BytesIO(zip_resp.content), "r") as zf:
         znames = zf.namelist()
+        assert not any(name.endswith(".afpx") for name in znames)
         assert "FL_Midbass_PEQ.txt" in znames
-        assert "minidsp_96k/FL_Midbass_biquads.txt" in znames
-        assert "helix_afpx/FL_Midbass.afpx" in znames
+        assert "minidsp_96k/FL_Midbass_peq.txt" in znames
+        assert "minidsp_96k/FL_Midbass_xo_apf.txt" in znames
+        assert "helix_dsp_pc_tool/FL_Midbass_REW_PEQ.txt" in znames
+        assert "helix_dsp_pc_tool/Helix_Manual_Entry_Sheet.txt" in znames
+        assert "equalizer_apo/FL_Midbass_EQAPO.txt" in znames
 
     bak_resp = client.get(f"/api/sessions/{sess.session_id}/backup")
     assert bak_resp.status_code == 200
@@ -212,3 +264,112 @@ def test_session_backup_import_and_v1_1_api_routes(monkeypatch, tmp_path: Path) 
     upd_resp = client.get("/api/app/update-check")
     assert upd_resp.status_code == 200
     assert upd_resp.json()["current_version"] == APP_VERSION
+
+
+def _eval_minidsp_biquads(
+    biquads: list[tuple[float, float, float, float, float]],
+    freqs_hz: np.ndarray,
+    sample_rate: float,
+) -> np.ndarray:
+    """Evaluate MiniDSP biquads H(z) = (b0 + b1*z^-1 + b2*z^-2) / (1 - a1_mdsp*z^-1 - a2_mdsp*z^-2)."""
+    w = 2.0 * np.pi * np.asarray(freqs_hz, dtype=np.float64) / float(sample_rate)
+    z1 = np.exp(-1j * w)
+    z2 = z1 * z1
+    h_total = np.ones_like(z1, dtype=np.complex128)
+    for b0, b1, b2, neg_a1, neg_a2 in biquads:
+        num = b0 + b1 * z1 + b2 * z2
+        # MiniDSP stores a1 = -(a1/a0), a2 = -(a2/a0), so standard denominator 1 + (a1/a0)z^-1 + (a2/a0)z^-2 is 1 - a1_mdsp*z^-1 - a2_mdsp*z^-2
+        den = 1.0 - neg_a1 * z1 - neg_a2 * z2
+        h_total *= num / den
+    return h_total
+
+
+def test_minidsp_biquad_numeric_frequency_and_phase_response() -> None:
+    sweep_freqs = np.geomspace(20.0, 20000.0, 600)
+
+    for sr in (48000.0, 96000.0):
+        # 1) LR4 (24 dB/oct): two identical cascaded Q=0.7071 Butterworth sections hitting -3.01 dB each (-6.02 dB total) at fc
+        for fc in (250.0, 2500.0):
+            for kind, stop_freq in (("lpf", fc * 2.0), ("hpf", fc / 2.0)):
+                lr4_biquads = compute_rbj_crossover_biquads(
+                    kind=kind,
+                    freq_hz=fc,
+                    slope_db=24,
+                    topology="Linkwitz-Riley",
+                    sample_rate=sr,
+                )
+                assert len(lr4_biquads) == 2
+                # Identical cascaded Butterworth 2nd-order sections
+                for c1, c2 in zip(lr4_biquads[0], lr4_biquads[1]):
+                    assert math.isclose(c1, c2, rel_tol=1e-9, abs_tol=1e-12)
+
+                h_sec0 = _eval_minidsp_biquads([lr4_biquads[0]], np.array([fc]), sr)[0]
+                sec_db_at_fc = 20.0 * math.log10(abs(h_sec0))
+                assert math.isclose(sec_db_at_fc, -3.0103, abs_tol=0.05), (
+                    f"{kind} LR4 section @ {fc} Hz / {sr} Hz = {sec_db_at_fc:.4f} dB"
+                )
+
+                h_casc = _eval_minidsp_biquads(lr4_biquads, np.array([fc, stop_freq]), sr)
+                casc_fc_db = 20.0 * math.log10(abs(h_casc[0]))
+                casc_stop_db = 20.0 * math.log10(abs(h_casc[1]))
+                assert math.isclose(casc_fc_db, -6.0206, abs_tol=0.05), (
+                    f"{kind} LR4 total @ {fc} Hz / {sr} Hz = {casc_fc_db:.4f} dB"
+                )
+                warp_ratio = (
+                    math.tan(math.pi * stop_freq / sr) / math.tan(math.pi * fc / sr)
+                    if kind == "lpf"
+                    else math.tan(math.pi * fc / sr) / math.tan(math.pi * stop_freq / sr)
+                )
+                expected_warped_db = -20.0 * math.log10(1.0 + warp_ratio ** 4)
+                assert math.isclose(casc_stop_db, expected_warped_db, abs_tol=0.01), (
+                    f"{kind} LR4 1-oct warped stopband @ {stop_freq} Hz / {sr} Hz = {casc_stop_db:.4f} dB (expected {expected_warped_db:.4f})"
+                )
+                if fc <= 250.0:
+                    assert math.isclose(casc_stop_db, -20.0 * math.log10(17.0), abs_tol=0.1)
+
+        # 2) LR2 (12 dB/oct): single Q=0.5 biquad hitting -6.02 dB at fc
+        for kind in ("lpf", "hpf"):
+            lr2_biquads = compute_rbj_crossover_biquads(
+                kind=kind,
+                freq_hz=250.0,
+                slope_db=12,
+                topology="Linkwitz-Riley",
+                sample_rate=sr,
+            )
+            assert len(lr2_biquads) == 1
+            h_lr2 = _eval_minidsp_biquads(lr2_biquads, np.array([250.0]), sr)[0]
+            lr2_fc_db = 20.0 * math.log10(abs(h_lr2))
+            assert math.isclose(lr2_fc_db, -6.0206, abs_tol=0.05), (
+                f"{kind} LR2 @ 250 Hz / {sr} Hz = {lr2_fc_db:.4f} dB"
+            )
+
+        # 3) 1st-order APF: 0.00 dB flat magnitude across 20 Hz - 20 kHz & -90 deg at fc
+        apf1 = compute_rbj_apf_biquad(order=1, freq_hz=500.0, sample_rate=sr)
+        h_apf1_sweep = _eval_minidsp_biquads([apf1], sweep_freqs, sr)
+        mag_apf1_db = 20.0 * np.log10(np.abs(h_apf1_sweep))
+        assert float(np.max(np.abs(mag_apf1_db))) < 0.01
+
+        apf1_dense = np.concatenate([[0.0], np.geomspace(1.0, 500.0, 400)])
+        h_apf1_phase = _eval_minidsp_biquads([apf1], apf1_dense, sr)
+        unwrapped_apf1_deg = np.rad2deg(np.unwrap(np.angle(h_apf1_phase)))
+        # Ensure phase starts at 0 deg at DC rather than +/-180 deg if negative-real at DC (order-1 APF is +1 at DC -> 0 deg? Check DC: (k-1)/(k+1) with z^-1=1 -> (k-1 + 1)/(1 + (k-1)) = k/k = +1 -> 0 deg? Wait: compute (b0+b1)/(1-neg_a1) = ((k-1)/(k+1) + 1) / (1 + (k-1)/(k+1)) = +1 -> 0 deg!)
+        # Reference to DC at index 0
+        phase1_at_fc = float(unwrapped_apf1_deg[-1] - unwrapped_apf1_deg[0])
+        assert math.isclose(phase1_at_fc, -90.0, abs_tol=0.2), (
+            f"1st-order APF @ 500 Hz / {sr} Hz phase = {phase1_at_fc:.4f} deg"
+        )
+
+        # 4) 2nd-order APF: 0.00 dB flat magnitude across 20 Hz - 20 kHz & -180 deg at fc
+        for q_val in (0.707, 2.0):
+            apf2 = compute_rbj_apf_biquad(order=2, freq_hz=500.0, q=q_val, sample_rate=sr)
+            h_apf2_sweep = _eval_minidsp_biquads([apf2], sweep_freqs, sr)
+            mag_apf2_db = 20.0 * np.log10(np.abs(h_apf2_sweep))
+            assert float(np.max(np.abs(mag_apf2_db))) < 0.01
+
+            apf2_dense = np.concatenate([[0.0], np.geomspace(1.0, 500.0, 400)])
+            h_apf2_phase = _eval_minidsp_biquads([apf2], apf2_dense, sr)
+            unwrapped_apf2_deg = np.rad2deg(np.unwrap(np.angle(h_apf2_phase)))
+            phase2_at_fc = float(unwrapped_apf2_deg[-1] - unwrapped_apf2_deg[0])
+            assert math.isclose(phase2_at_fc, -180.0, abs_tol=0.2), (
+                f"2nd-order APF (Q={q_val}) @ 500 Hz / {sr} Hz phase = {phase2_at_fc:.4f} deg"
+            )

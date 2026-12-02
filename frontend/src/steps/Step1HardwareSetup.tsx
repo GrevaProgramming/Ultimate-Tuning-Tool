@@ -1,8 +1,25 @@
 import { ChangeEvent, useEffect, useRef, useState } from "react";
-import { api, AudioDeviceInfo, DspMode, RewDetectionStatus, TuningSession } from "../api/client";
+import { api, AudioDeviceInfo, DspMode, RewAudioDevicesStatus, RewDetectionStatus, TuningSession } from "../api/client";
 import { DetailFlap, InfoTip } from "../components/Disclosure";
 import { FirstRunRewBanner } from "../components/FirstRunRewBanner";
 import { StepShell } from "../components/StepShell";
+
+function devicesRoughlyMatch(selected?: string | null, rewDev?: string | null): boolean {
+  if (!selected || !rewDev) return true;
+  if (/^default\s+(input|output)$/i.test(rewDev.trim())) return true;
+  const norm = (s: string) =>
+    s
+      .toLowerCase()
+      .replace(/excl:|wasapi:|asio:|\(windows wasapi\)|\(wasapi\)|\(windows directsound\)|\(directsound\)|\(wdm-ks\)|\(mme\)/g, " ")
+      .replace(/[^a-z0-9]+/g, " ")
+      .split(/\s+/)
+      .filter((w) => w && w !== "microphone" && w !== "speakers" && w !== "audio")
+      .join(" ");
+  const a = norm(selected);
+  const b = norm(rewDev);
+  if (!a || !b) return true;
+  return a === b || a.includes(b) || b.includes(a);
+}
 
 interface Props {
   session: TuningSession;
@@ -21,6 +38,7 @@ export function Step1HardwareSetup({
 }: Props) {
   const [inputs, setInputs] = useState<AudioDeviceInfo[]>([]);
   const [outputs, setOutputs] = useState<AudioDeviceInfo[]>([]);
+  const [rewAudio, setRewAudio] = useState<RewAudioDevicesStatus | null>(null);
   const [preset, setPreset] = useState(session.topology_preset);
   const [dspMode, setDspMode] = useState<DspMode>(session.dsp_mode);
   const [inputDev, setInputDev] = useState(session.input_device || "");
@@ -45,6 +63,17 @@ export function Step1HardwareSetup({
       })
       .catch(() => {});
   }, []);
+
+  useEffect(() => {
+    if (!rewStatus?.api_reachable) {
+      setRewAudio(null);
+      return;
+    }
+    api
+      .getRewAudioDevices()
+      .then(setRewAudio)
+      .catch(() => {});
+  }, [rewStatus?.api_reachable]);
 
   useEffect(() => {
     const init: Record<string, { hpf: string; lpf: string; delay: string; gain: string; inverted: boolean }> = {};
@@ -149,6 +178,9 @@ export function Step1HardwareSetup({
         output_device: outputDev || null,
       });
       onSessionUpdate(updated);
+      if (rewStatus?.api_reachable) {
+        api.getRewAudioDevices().then(setRewAudio).catch(() => {});
+      }
       if (advance) onNext();
     } catch (ex) {
       setErr(ex instanceof Error ? ex.message : String(ex));
@@ -197,6 +229,35 @@ export function Step1HardwareSetup({
       }
     >
       <FirstRunRewBanner status={rewStatus} onStatusChange={onRewStatusChange} />
+
+      {rewAudio?.reachable && (
+        <div
+          className={`banner ${
+            !devicesRoughlyMatch(inputDev, rewAudio.input_device) ||
+            !devicesRoughlyMatch(outputDev, rewAudio.output_device)
+              ? "warn"
+              : "info"
+          }`}
+          style={{ flexDirection: "column", alignItems: "stretch", gap: "0.25rem" }}
+        >
+          <div className="row" style={{ justifyContent: "space-between", flexWrap: "wrap", gap: "0.4rem" }}>
+            <strong>
+              REW Active Audio Devices ({rewAudio.driver || "Java/WASAPI"})
+            </strong>
+            <span className="mono" style={{ fontSize: "0.78rem" }}>
+              In: {rewAudio.input_device || "Unspecified"} · Out: {rewAudio.output_device || "Unspecified"}
+            </span>
+          </div>
+          {(!devicesRoughlyMatch(inputDev, rewAudio.input_device) ||
+            !devicesRoughlyMatch(outputDev, rewAudio.output_device)) && (
+            <div style={{ fontSize: "0.82rem" }}>
+              <strong>Device Mismatch Warning:</strong> UTT selection (<code>{inputDev || "Default"}</code> /{" "}
+              <code>{outputDev || "Default"}</code>) differs from REW&apos;s active device. Verify REW{" "}
+              <em>Preferences → Soundcard</em> uses your measurement mic (not a built-in laptop mic) before sweeping.
+            </div>
+          )}
+        </div>
+      )}
 
       <div className="banner info" style={{ flexDirection: "column", alignItems: "stretch", gap: "0.3rem" }}>
         <div className="row" style={{ justifyContent: "space-between", flexWrap: "wrap", gap: "0.4rem" }}>
@@ -466,8 +527,8 @@ export function Step1HardwareSetup({
         <label className="field">
           DSP Workflow Mode
           <select value={dspMode} onChange={(e) => setDspMode(e.target.value as DspMode)}>
-            <option value="manual">Manual / Standard DSP (Full Export Support in Step 9)</option>
-            <option value="helix">Helix DSP Preset Export (.afpx)</option>
+            <option value="manual">Manual / Standard DSP (Full Export Support in Step 10)</option>
+            <option value="helix">Helix DSP PC-Tool Pack (REW PEQ .txt + Setup Sheet)</option>
             <option value="minidsp">MiniDSP Biquad Preset Export</option>
           </select>
         </label>

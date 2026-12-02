@@ -23,9 +23,11 @@ from backend.diagnostics import record_event
 from backend.dsp_targets.base import DspInstructionCard, DspInstructionRow
 from backend.dsp_targets.exporter import (
     build_peq_export_zip,
+    format_equalizer_apo_txt,
     format_full_car_tuning_sheet,
-    format_helix_afpx_xml,
+    format_helix_manual_sheet,
     format_minidsp_biquads_txt,
+    format_minidsp_xo_apf_biquads_txt,
     format_rew_generic_peq_txt,
 )
 from backend.dsp_targets.manual_dsp import ManualDspAdapter
@@ -445,30 +447,69 @@ async def export_minidsp_biquads(
     session_id: str,
     channel_id: str,
     sample_rate: int = 96000,
+    bank: str = "peq",
 ) -> PlainTextResponse:
     store = _get_store(request)
     session = _require_session(store, session_id)
     ch = _require_channel(session, channel_id)
-    bands = session.peq_bands_by_channel.get(ch.id, [])
-    content = format_minidsp_biquads_txt(ch, bands, sample_rate=sample_rate)
     sr_tag = "48k" if sample_rate <= 48000 else "96k"
+    if bank.strip().lower() in ("xo_apf", "crossover", "xo"):
+        content = format_minidsp_xo_apf_biquads_txt(
+            ch,
+            apf_recommendations=session.apf_recommendations,
+            sample_rate=sample_rate,
+        )
+        filename = f"{ch.id}_minidsp_{sr_tag}_xo_apf.txt"
+    else:
+        bands = session.peq_bands_by_channel.get(ch.id, [])
+        content = format_minidsp_biquads_txt(ch, bands, sample_rate=sample_rate)
+        filename = f"{ch.id}_minidsp_{sr_tag}_peq.txt"
     return PlainTextResponse(
         content=content,
-        headers={"Content-Disposition": f'attachment; filename="{ch.id}_minidsp_{sr_tag}.txt"'},
+        headers={"Content-Disposition": f'attachment; filename="{filename}"'},
     )
 
 
 @router.get("/sessions/{session_id}/export/helix/{channel_id}")
-async def export_helix_afpx(request: Request, session_id: str, channel_id: str) -> Response:
+async def export_helix_rew_peq(request: Request, session_id: str, channel_id: str) -> PlainTextResponse:
     store = _get_store(request)
     session = _require_session(store, session_id)
     ch = _require_channel(session, channel_id)
     bands = session.peq_bands_by_channel.get(ch.id, [])
-    content = format_helix_afpx_xml(ch, bands, session_name=session.name)
-    return Response(
-        content=content.encode("utf-8"),
-        media_type="application/xml",
-        headers={"Content-Disposition": f'attachment; filename="{ch.id}.afpx"'},
+    content = format_rew_generic_peq_txt(ch, bands, session_name=session.name)
+    return PlainTextResponse(
+        content=content,
+        headers={"Content-Disposition": f'attachment; filename="{ch.id}_Helix_REW_PEQ.txt"'},
+    )
+
+
+@router.get("/sessions/{session_id}/export/helix-sheet")
+async def export_helix_manual_sheet(request: Request, session_id: str) -> PlainTextResponse:
+    store = _get_store(request)
+    session = _require_session(store, session_id)
+    safe_sess = "".join(c if c.isalnum() or c in "-_" else "_" for c in session.name).strip("_") or "car_tune"
+    content = format_helix_manual_sheet(session)
+    return PlainTextResponse(
+        content=content,
+        headers={"Content-Disposition": f'attachment; filename="{safe_sess}_Helix_Manual_Entry_Sheet.txt"'},
+    )
+
+
+@router.get("/sessions/{session_id}/export/equalizer-apo/{channel_id}")
+async def export_equalizer_apo(request: Request, session_id: str, channel_id: str) -> PlainTextResponse:
+    store = _get_store(request)
+    session = _require_session(store, session_id)
+    ch = _require_channel(session, channel_id)
+    bands = session.peq_bands_by_channel.get(ch.id, [])
+    content = format_equalizer_apo_txt(
+        ch,
+        bands,
+        apf_recommendations=session.apf_recommendations,
+        session_name=session.name,
+    )
+    return PlainTextResponse(
+        content=content,
+        headers={"Content-Disposition": f'attachment; filename="{ch.id}_EQAPO.txt"'},
     )
 
 
@@ -518,6 +559,8 @@ class FullSystemVerifyResponse(BaseModel):
     crossover_warnings: list[str] = Field(default_factory=list)
     lr_balance_warnings: list[str] = Field(default_factory=list)
     snr_check: Optional[SnrCheckResult] = None
+    rew_free_manual_rta_required: bool = False
+    rew_free_rta_checklist: Optional[str] = None
     session: TuningSession
 
 
@@ -720,6 +763,8 @@ async def verify_full_system_mmm(
         crossover_warnings=xover_warnings,
         lr_balance_warnings=lr_warnings,
         snr_check=snr_check,
+        rew_free_manual_rta_required=False if payload.use_mock else result.rew_free_manual_rta_required,
+        rew_free_rta_checklist=None if payload.use_mock else result.rew_free_rta_checklist,
         session=session,
     )
 

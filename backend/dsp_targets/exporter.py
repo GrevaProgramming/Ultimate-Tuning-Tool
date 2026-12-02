@@ -1,15 +1,18 @@
-"""Exporters for REW Generic PEQ .txt, MiniDSP biquads, Helix .afpx XML, and Tuning Sheets."""
+"""Exporters for REW Generic PEQ .txt, MiniDSP biquads, Helix DSP PC-Tool Pack, Equalizer APO, and Tuning Sheets."""
 
 from __future__ import annotations
 
 import io
 import math
-from typing import Any
-from xml.sax.saxutils import escape as xml_escape
+from typing import Any, Optional
 import zipfile
 
 from backend.acoustic.eq_engine import compute_system_headroom_plan
 from backend.session.models import ChannelConfig, TuningSession
+
+
+def _speed_of_sound_cm_per_ms() -> float:
+    return 34.3
 
 
 def compute_rbj_peaking_biquad(
@@ -18,7 +21,7 @@ def compute_rbj_peaking_biquad(
     q: float,
     sample_rate: float = 96000.0,
 ) -> tuple[float, float, float, float, float]:
-    """Return MiniDSP-normalized biquad coefficients (b0, b1, b2, -a1, -a2)."""
+    """Return MiniDSP-normalized peaking EQ biquad coefficients (b0, b1, b2, -a1, -a2)."""
     if abs(gain_db) < 1e-6:
         return (1.0, 0.0, 0.0, 0.0, 0.0)
     a = 10.0 ** (float(gain_db) / 40.0)
@@ -44,12 +47,141 @@ def compute_rbj_peaking_biquad(
     )
 
 
+def _crossover_section_qs(slope_db: int, topology: Optional[str]) -> list[Optional[float]]:
+    """Return per-section Q factors (None denotes a 1st-order 6 dB/oct section)."""
+    topo = (topology or "Linkwitz-Riley").lower()
+    slope = int(slope_db or 24)
+    is_bw = "butterworth" in topo or "bw" in topo
+    if slope <= 6:
+        return [None]
+    if slope <= 12:
+        return [0.7071067811865476 if is_bw else 0.5]
+    if slope <= 18:
+        return [None, 1.0]
+    if slope <= 24:
+        return [0.541196100146197, 1.3065629648763766] if is_bw else [0.7071067811865476, 0.7071067811865476]
+    if slope <= 36:
+        return [None, 1.0, 1.0]
+    return [0.541196100146197, 1.3065629648763766, 0.541196100146197, 1.3065629648763766]
+
+
+def compute_rbj_crossover_biquads(
+    kind: str,
+    freq_hz: float,
+    slope_db: int = 24,
+    topology: Optional[str] = "Linkwitz-Riley",
+    sample_rate: float = 96000.0,
+) -> list[tuple[float, float, float, float, float]]:
+    """Return MiniDSP-normalized cascaded HPF/LPF biquad coefficients (b0, b1, b2, -a1, -a2)."""
+    fc = min(max(10.0, float(freq_hz)), float(sample_rate) * 0.45)
+    w0 = 2.0 * math.pi * fc / float(sample_rate)
+    cos_w0 = math.cos(w0)
+    sin_w0 = math.sin(w0)
+    norm_kind = kind.strip().lower()
+    if norm_kind not in ("hpf", "lpf"):
+        raise ValueError(f"Unsupported crossover kind '{kind}'. Expected 'hpf' or 'lpf'.")
+
+    biquads: list[tuple[float, float, float, float, float]] = []
+    for q_val in _crossover_section_qs(slope_db, topology):
+        if q_val is None:
+            k = math.tan(w0 / 2.0)
+            a0 = 1.0 + k
+            if norm_kind == "lpf":
+                b0 = k / a0
+                b1 = k / a0
+            else:
+                b0 = 1.0 / a0
+                b1 = -1.0 / a0
+            a1 = (k - 1.0) / a0
+            biquads.append((b0, b1, 0.0, -a1, 0.0))
+            continue
+
+        alpha = sin_w0 / (2.0 * q_val)
+        a0 = 1.0 + alpha
+        a1 = -2.0 * cos_w0
+        a2 = 1.0 - alpha
+        if norm_kind == "lpf":
+            b0 = (1.0 - cos_w0) / 2.0
+            b1 = 1.0 - cos_w0
+            b2 = (1.0 - cos_w0) / 2.0
+        else:
+            b0 = (1.0 + cos_w0) / 2.0
+            b1 = -(1.0 + cos_w0)
+            b2 = (1.0 + cos_w0) / 2.0
+        biquads.append((b0 / a0, b1 / a0, b2 / a0, -(a1 / a0), -(a2 / a0)))
+    return biquads
+
+
+def compute_rbj_apf_biquad(
+    order: int,
+    freq_hz: float,
+    q: Optional[float] = 0.707,
+    sample_rate: float = 96000.0,
+) -> tuple[float, float, float, float, float]:
+    """Return MiniDSP-normalized 1st- or 2nd-order APF coefficients (b0, b1, b2, -a1, -a2)."""
+    fc = min(max(10.0, float(freq_hz)), float(sample_rate) * 0.45)
+    w0 = 2.0 * math.pi * fc / float(sample_rate)
+    if int(order) == 1:
+        k = math.tan(w0 / 2.0)
+        coeff = (k - 1.0) / (k + 1.0)
+        return (coeff, 1.0, 0.0, -coeff, 0.0)
+
+    q_val = max(0.1, float(q or 0.707))
+    cos_w0 = math.cos(w0)
+    alpha = math.sin(w0) / (2.0 * q_val)
+    b0 = 1.0 - alpha
+    b1 = -2.0 * cos_w0
+    b2 = 1.0 + alpha
+    a0 = 1.0 + alpha
+    a1 = -2.0 * cos_w0
+    a2 = 1.0 - alpha
+    return (b0 / a0, b1 / a0, b2 / a0, -(a1 / a0), -(a2 / a0))
+
+
+def _format_biquad_blocks(biquads: list[tuple[float, float, float, float, float]]) -> str:
+    """Format pure MiniDSP Device Console biquad blocks with zero comments."""
+    if not biquads:
+        biquads = [(1.0, 0.0, 0.0, 0.0, 0.0)]
+    blocks: list[str] = []
+    last_idx = len(biquads)
+    for idx, (b0, b1, b2, neg_a1, neg_a2) in enumerate(biquads, start=1):
+        end_comma = "," if idx < last_idx else ""
+        blocks.append(
+            "\n".join(
+                [
+                    f"biquad{idx},",
+                    f"b0={b0:.10f},",
+                    f"b1={b1:.10f},",
+                    f"b2={b2:.10f},",
+                    f"a1={neg_a1:.10f},",
+                    f"a2={neg_a2:.10f}{end_comma}",
+                ]
+            )
+        )
+    return "\n".join(blocks) + "\n"
+
+
+def _beneficial_apfs_for_channel(
+    channel_id: str,
+    apf_recommendations: Optional[list[dict[str, Any]]],
+) -> list[dict[str, Any]]:
+    if not apf_recommendations:
+        return []
+    out: list[dict[str, Any]] = []
+    for apf in apf_recommendations:
+        if not apf.get("beneficial", True):
+            continue
+        if apf.get("target_channel_id") == channel_id:
+            out.append(apf)
+    return out
+
+
 def format_rew_generic_peq_txt(
     channel: ChannelConfig,
     bands: list[dict[str, Any]],
     session_name: str = "",
 ) -> str:
-    """Format PEQ bands in standard REW Generic Equalizer .txt syntax."""
+    """Format PEQ bands in standard REW Generic Equalizer .txt syntax (also native to Helix DSP PC-Tool)."""
     lines = [
         "Filter Settings file",
         "",
@@ -77,95 +209,155 @@ def format_minidsp_biquads_txt(
     bands: list[dict[str, Any]],
     sample_rate: int = 96000,
 ) -> str:
-    """Format PEQ bands as MiniDSP-compatible cascaded biquad text coefficients."""
+    """Format PEQ bands as pure paste-ready MiniDSP cascaded biquads (zero comments)."""
+    del channel  # Signature preserved for direct callers; output must contain zero '#' lines
     sr = 48000 if int(sample_rate) <= 48000 else 96000
-    lines = [
-        f"# Ultimate Tuning Tool (UTT) MiniDSP Biquad Export ({sr} Hz)",
-        f"# Channel: {channel.label} ({channel.id})",
-        "",
-    ]
-    if not bands:
-        lines.extend(
-            [
-                "biquad1,",
-                "b0=1.0000000000,",
-                "b1=0.0000000000,",
-                "b2=0.0000000000,",
-                "a1=0.0000000000,",
-                "a2=0.0000000000",
-            ]
-        )
-        return "\n".join(lines) + "\n"
-
-    blocks: list[str] = []
-    for idx, b in enumerate(bands, start=1):
-        b0, b1, b2, neg_a1, neg_a2 = compute_rbj_peaking_biquad(
+    biquads = [
+        compute_rbj_peaking_biquad(
             freq_hz=float(b.get("freq_hz", 1000.0)),
             gain_db=float(b.get("gain_db", 0.0)),
             q=float(b.get("q", 1.0)),
             sample_rate=float(sr),
         )
-        blocks.append(
-            "\n".join(
-                [
-                    f"# Band {idx}: {float(b.get('freq_hz', 1000.0)):.1f} Hz | "
-                    f"{float(b.get('gain_db', 0.0)):+.2f} dB | Q={float(b.get('q', 1.0)):.2f}",
-                    f"biquad{idx},",
-                    f"b0={b0:.10f},",
-                    f"b1={b1:.10f},",
-                    f"b2={b2:.10f},",
-                    f"a1={neg_a1:.10f},",
-                    f"a2={neg_a2:.10f}",
-                ]
+        for b in bands
+    ]
+    return _format_biquad_blocks(biquads)
+
+
+def format_minidsp_xo_apf_biquads_txt(
+    channel: ChannelConfig,
+    apf_recommendations: Optional[list[dict[str, Any]]] = None,
+    sample_rate: int = 96000,
+) -> str:
+    """Format HPF/LPF crossovers and Step 9 APFs as pure paste-ready MiniDSP biquads."""
+    sr = 48000 if int(sample_rate) <= 48000 else 96000
+    st = channel.dsp_state
+    biquads: list[tuple[float, float, float, float, float]] = []
+    if st.hpf_hz is not None and st.hpf_hz > 0.0:
+        biquads.extend(
+            compute_rbj_crossover_biquads(
+                kind="hpf",
+                freq_hz=float(st.hpf_hz),
+                slope_db=int(st.hpf_slope_db or 24),
+                topology=st.hpf_type,
+                sample_rate=float(sr),
             )
         )
-    return "\n".join(lines) + "\n\n".join(blocks) + "\n"
+    if st.lpf_hz is not None and st.lpf_hz > 0.0:
+        biquads.extend(
+            compute_rbj_crossover_biquads(
+                kind="lpf",
+                freq_hz=float(st.lpf_hz),
+                slope_db=int(st.lpf_slope_db or 24),
+                topology=st.lpf_type,
+                sample_rate=float(sr),
+            )
+        )
+    for apf in _beneficial_apfs_for_channel(channel.id, apf_recommendations):
+        biquads.append(
+            compute_rbj_apf_biquad(
+                order=int(apf.get("order", 2)),
+                freq_hz=float(apf.get("freq_hz", 500.0)),
+                q=apf.get("q"),
+                sample_rate=float(sr),
+            )
+        )
+    return _format_biquad_blocks(biquads)
 
 
-def format_helix_afpx_xml(
+def format_helix_manual_sheet(session: TuningSession) -> str:
+    """Build a plain-text Audiotec Fischer Helix DSP PC-Tool manual-entry + REW PEQ import sheet."""
+    c_cm_ms = _speed_of_sound_cm_per_ms()
+    lines = [
+        "=" * 72,
+        "ULTIMATE TUNING TOOL (UTT) — HELIX DSP PC-TOOL SETUP SHEET",
+        f"Session : {session.name} ({session.vehicle or 'Vehicle Unspecified'})",
+        f"Topology: {session.topology_preset}",
+        "=" * 72,
+        "HOW TO LOAD INTO AUDIOTEC FISCHER DSP PC-TOOL:",
+        "  1. For each channel below, enter HPF/LPF, Delay (ms or cm), Level trim, and Polarity.",
+        "  2. On the EQ tab of each channel, click 'Import REW Filter Settings' and load:",
+        "     helix_dsp_pc_tool/<Channel_ID>_REW_PEQ.txt",
+        "  3. If Step 9 All-Pass Filters (APF) are listed below, add them in the APF/Phase tab.",
+        "",
+    ]
+    for ch in session.channels:
+        st = ch.dsp_state
+        hpf = (
+            f"{st.hpf_hz:.1f} Hz | {st.hpf_slope_db or 24} dB/oct | {st.hpf_type or 'Linkwitz-Riley'}"
+            if st.hpf_hz is not None
+            else "Bypass (OFF)"
+        )
+        lpf = (
+            f"{st.lpf_hz:.1f} Hz | {st.lpf_slope_db or 24} dB/oct | {st.lpf_type or 'Linkwitz-Riley'}"
+            if st.lpf_hz is not None
+            else "Bypass (OFF)"
+        )
+        delay_cm = st.delay_ms * c_cm_ms
+        pol = "Inverted (180 deg)" if st.inverted else "Normal (0 deg)"
+        apfs = _beneficial_apfs_for_channel(ch.id, session.apf_recommendations)
+        peq_count = len(session.peq_bands_by_channel.get(ch.id, []))
+
+        lines.append(f"[{ch.id}] {ch.label}")
+        lines.append(f"  High-Pass (HPF) : {hpf}")
+        lines.append(f"  Low-Pass  (LPF) : {lpf}")
+        lines.append(f"  Time Alignment  : {st.delay_ms:.2f} ms ({delay_cm:.1f} cm)")
+        lines.append(f"  Output Level    : {st.gain_db:+.1f} dB")
+        lines.append(f"  Polarity        : {pol}")
+        lines.append(f"  REW PEQ Import  : {ch.id}_REW_PEQ.txt ({peq_count} bands)")
+        if apfs:
+            for apf in apfs:
+                q_str = f", Q={float(apf['q']):.2f}" if apf.get("q") else ""
+                lines.append(
+                    f"  All-Pass (APF)  : {apf.get('order')}st/nd-Order @ {float(apf['freq_hz']):.1f} Hz{q_str}"
+                )
+        lines.append("")
+    lines.append("=" * 72)
+    return "\n".join(lines)
+
+
+def format_equalizer_apo_txt(
     channel: ChannelConfig,
     bands: list[dict[str, Any]],
+    apf_recommendations: Optional[list[dict[str, Any]]] = None,
     session_name: str = "",
 ) -> str:
-    """Format channel crossovers, delay, polarity, gain, and PEQ in Helix .afpx XML."""
+    """Format channel gain, crossovers, PEQ, and Step 9 APF filters in Equalizer APO syntax."""
     st = channel.dsp_state
-    hpf_hz = f"{st.hpf_hz:.1f}" if st.hpf_hz is not None else "0.0"
-    hpf_slope = str(st.hpf_slope_db or 24) if st.hpf_hz is not None else "0"
-    hpf_type = xml_escape(st.hpf_type or "Linkwitz-Riley") if st.hpf_hz is not None else "Bypass"
-    lpf_hz = f"{st.lpf_hz:.1f}" if st.lpf_hz is not None else "0.0"
-    lpf_slope = str(st.lpf_slope_db or 24) if st.lpf_hz is not None else "0"
-    lpf_type = xml_escape(st.lpf_type or "Linkwitz-Riley") if st.lpf_hz is not None else "Bypass"
+    lines = [
+        f"# Ultimate Tuning Tool (UTT) Equalizer APO Config — {channel.label} ({channel.id})",
+    ]
+    if session_name:
+        lines.append(f"# Session: {session_name}")
+    lines.append(f"Preamp: {st.gain_db:+.2f} dB")
 
-    band_lines = []
-    for idx, b in enumerate(bands, start=1):
-        band_lines.append(
-            f'      <Band index="{idx}" enabled="true" frequencyHz="{float(b.get("freq_hz", 1000.0)):.1f}" '
-            f'gainDb="{float(b.get("gain_db", 0.0)):.2f}" q="{float(b.get("q", 1.0)):.2f}" '
-            f'role="{xml_escape(str(b.get("role", "peq")))}" />'
-        )
-    bands_block = "\n".join(band_lines)
+    if st.hpf_hz is not None and st.hpf_hz > 0.0:
+        for q_val in _crossover_section_qs(int(st.hpf_slope_db or 24), st.hpf_type):
+            if q_val is None:
+                lines.append(f"Filter: ON HP Fc {st.hpf_hz:.1f} Hz")
+            else:
+                lines.append(f"Filter: ON HPQ Fc {st.hpf_hz:.1f} Hz Q {q_val:.4f}")
 
-    return "\n".join(
-        [
-            '<?xml version="1.0" encoding="utf-8"?>',
-            f'<HelixChannelPreset version="1.0" app="Ultimate Tuning Tool" session="{xml_escape(session_name)}">',
-            f'  <Channel id="{xml_escape(channel.id)}" label="{xml_escape(channel.label)}" '
-            f'driverType="{xml_escape(channel.driver_type.value)}" side="{xml_escape(channel.side.value)}" />',
-            "  <Crossover>",
-            f'    <HighPass enabled="{str(st.hpf_hz is not None).lower()}" frequencyHz="{hpf_hz}" '
-            f'slopeDb="{hpf_slope}" topology="{hpf_type}" />',
-            f'    <LowPass enabled="{str(st.lpf_hz is not None).lower()}" frequencyHz="{lpf_hz}" '
-            f'slopeDb="{lpf_slope}" topology="{lpf_type}" />',
-            "  </Crossover>",
-            f'  <Output delayMs="{st.delay_ms:.2f}" gainDb="{st.gain_db:.2f}" '
-            f'invertPolarity="{str(st.inverted).lower()}" />',
-            f'  <Equalizer bandCount="{len(bands)}">',
-            *([bands_block] if bands_block else []),
-            "  </Equalizer>",
-            "</HelixChannelPreset>",
-            "",
-        ]
-    )
+    if st.lpf_hz is not None and st.lpf_hz > 0.0:
+        for q_val in _crossover_section_qs(int(st.lpf_slope_db or 24), st.lpf_type):
+            if q_val is None:
+                lines.append(f"Filter: ON LP Fc {st.lpf_hz:.1f} Hz")
+            else:
+                lines.append(f"Filter: ON LPQ Fc {st.lpf_hz:.1f} Hz Q {q_val:.4f}")
+
+    for b in bands:
+        freq = float(b.get("freq_hz", 1000.0))
+        gain = float(b.get("gain_db", 0.0))
+        q_val = float(b.get("q", 1.0))
+        lines.append(f"Filter: ON PK Fc {freq:.1f} Hz Gain {gain:+.2f} dB Q {q_val:.2f}")
+
+    for apf in _beneficial_apfs_for_channel(channel.id, apf_recommendations):
+        freq = float(apf.get("freq_hz", 500.0))
+        q_val = float(apf.get("q") or 0.707)
+        lines.append(f"Filter: ON AP Fc {freq:.1f} Hz Q {q_val:.4f}")
+
+    lines.append("")
+    return "\n".join(lines)
 
 
 def format_full_car_tuning_sheet(session: TuningSession) -> str:
@@ -236,23 +428,47 @@ def format_full_car_tuning_sheet(session: TuningSession) -> str:
 
 
 def build_peq_export_zip(session: TuningSession) -> bytes:
-    """Create a .zip with REW Generic PEQ .txt, MiniDSP biquads, Helix .afpx, and Tuning Sheet."""
+    """Create a .zip with REW Generic PEQ, MiniDSP PEQ & XO/APF biquads, Helix pack, EqAPO, and Tuning Sheet."""
     buf = io.BytesIO()
     with zipfile.ZipFile(buf, mode="w", compression=zipfile.ZIP_DEFLATED) as zf:
         for ch in session.channels:
             bands = session.peq_bands_by_channel.get(ch.id, [])
-            zf.writestr(f"{ch.id}_PEQ.txt", format_rew_generic_peq_txt(ch, bands, session_name=session.name))
+            rew_txt = format_rew_generic_peq_txt(ch, bands, session_name=session.name)
+            zf.writestr(f"{ch.id}_PEQ.txt", rew_txt)
+            zf.writestr(f"helix_dsp_pc_tool/{ch.id}_REW_PEQ.txt", rew_txt)
             zf.writestr(
-                f"minidsp_96k/{ch.id}_biquads.txt",
+                f"minidsp_96k/{ch.id}_peq.txt",
                 format_minidsp_biquads_txt(ch, bands, sample_rate=96000),
             )
             zf.writestr(
-                f"minidsp_48k/{ch.id}_biquads.txt",
+                f"minidsp_96k/{ch.id}_xo_apf.txt",
+                format_minidsp_xo_apf_biquads_txt(
+                    ch,
+                    apf_recommendations=session.apf_recommendations,
+                    sample_rate=96000,
+                ),
+            )
+            zf.writestr(
+                f"minidsp_48k/{ch.id}_peq.txt",
                 format_minidsp_biquads_txt(ch, bands, sample_rate=48000),
             )
             zf.writestr(
-                f"helix_afpx/{ch.id}.afpx",
-                format_helix_afpx_xml(ch, bands, session_name=session.name),
+                f"minidsp_48k/{ch.id}_xo_apf.txt",
+                format_minidsp_xo_apf_biquads_txt(
+                    ch,
+                    apf_recommendations=session.apf_recommendations,
+                    sample_rate=48000,
+                ),
             )
+            zf.writestr(
+                f"equalizer_apo/{ch.id}_EQAPO.txt",
+                format_equalizer_apo_txt(
+                    ch,
+                    bands,
+                    apf_recommendations=session.apf_recommendations,
+                    session_name=session.name,
+                ),
+            )
+        zf.writestr("helix_dsp_pc_tool/Helix_Manual_Entry_Sheet.txt", format_helix_manual_sheet(session))
         zf.writestr("Full_Car_Tuning_Sheet.txt", format_full_car_tuning_sheet(session))
     return buf.getvalue()

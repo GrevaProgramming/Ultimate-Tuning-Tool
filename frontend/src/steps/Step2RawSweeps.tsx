@@ -39,6 +39,7 @@ export function Step2RawSweeps({ session, useMock, onSessionUpdate, onNext }: Pr
   const [chartTab, setChartTab] = useState<"snr" | "fr">("snr");
   const [snrByChannel, setSnrByChannel] = useState<Record<string, SnrCheckResult>>({});
   const [safetyWarnings, setSafetyWarnings] = useState<string[]>([]);
+  const [rewFreeChecklist, setRewFreeChecklist] = useState<string | null>(null);
   const [mutePrompt, setMutePrompt] = useState<MutePromptTarget | null>(null);
   const [err, setErr] = useState<string | null>(null);
 
@@ -75,6 +76,9 @@ export function Step2RawSweeps({ session, useMock, onSessionUpdate, onNext }: Pr
         averages: 16,
         use_mock: useMock,
       });
+      if (res.rew_free_manual_rta_required && res.rew_free_rta_checklist) {
+        setRewFreeChecklist(res.rew_free_rta_checklist);
+      }
       await loadTraces();
       const plot = await api.getTracePlot(session.session_id, res.trace.trace_id);
       setAmbientPlot(plot);
@@ -106,6 +110,9 @@ export function Step2RawSweeps({ session, useMock, onSessionUpdate, onNext }: Pr
       });
       if (res.snr_check) {
         setSnrByChannel((prev) => ({ ...prev, [ch.id]: res.snr_check! }));
+      }
+      if (res.rew_free_manual_rta_required && res.rew_free_rta_checklist) {
+        setRewFreeChecklist(res.rew_free_rta_checklist);
       }
       if (res.safety_warnings?.length) {
         setSafetyWarnings(res.safety_warnings);
@@ -212,6 +219,7 @@ export function Step2RawSweeps({ session, useMock, onSessionUpdate, onNext }: Pr
         </div>
 
         {err && <div className="banner danger">{err}</div>}
+        {rewFreeChecklist && <div className="banner warn">{rewFreeChecklist}</div>}
         {latestSnr?.warning && <div className="banner warn">{latestSnr.warning}</div>}
         {safetyWarnings.map((w, i) => (
           <div key={`raw-sw-${i}`} className="banner warn">

@@ -52,6 +52,18 @@ class SimRewState:
             "notes": "",
             "level_dbfs": -25.0,
         }
+        self.sweep_config: dict[str, Any] = {
+            "startFreq": 20.0,
+            "endFreq": 20000.0,
+            "length": "256k",
+            "timingReference": "None",
+        }
+        self.audio_devices: dict[str, Any] = {
+            "driver": "Java",
+            "inputDevice": "Default Input",
+            "outputDevice": "Default Output",
+            "sampleRate": 48000,
+        }
         self.rta: dict[str, Any] = {
             "running": False,
             "has_data": False,
@@ -80,6 +92,18 @@ class SimRewState:
         self.rta["has_data"] = False
         self.rta["last_label"] = "Full_System"
         self.loaded_cal_paths.clear()
+        self.sweep_config = {
+            "startFreq": 20.0,
+            "endFreq": 20000.0,
+            "length": "256k",
+            "timingReference": "None",
+        }
+        self.audio_devices = {
+            "driver": "Java",
+            "inputDevice": "Default Input",
+            "outputDevice": "Default Output",
+            "sampleRate": 48000,
+        }
 
     def _infer_stage_from_title(self, title: str) -> str:
         low = title.lower()
@@ -336,6 +360,86 @@ def create_sim_rew_app(state: SimRewState) -> FastAPI:
         state.pending["title"] = title
         state.rta["last_label"] = title or state.rta.get("last_label", "Full_System")
         return {"message": f"Options processed, next name: {title}"}
+
+    @rew.get("/measure/sweep/configuration")
+    def get_sweep_config() -> dict[str, Any]:
+        _guard_protocol("/measure/sweep/configuration")
+        return dict(state.sweep_config)
+
+    @rew.post("/measure/sweep/configuration")
+    def set_sweep_config(payload: dict[str, Any]) -> dict[str, Any]:
+        _guard_protocol("/measure/sweep/configuration")
+        state.sweep_config.update(payload)
+        return dict(state.sweep_config)
+
+    @rew.post("/measure/timing")
+    def set_timing_ref(payload: dict[str, Any]) -> dict[str, Any]:
+        _guard_protocol("/measure/timing")
+        if "timingReference" in payload:
+            state.sweep_config["timingReference"] = payload["timingReference"]
+        return {"timingReference": state.sweep_config.get("timingReference", "None")}
+
+    @rew.get("/audio")
+    def get_audio_info() -> dict[str, Any]:
+        _guard_protocol("/audio")
+        return dict(state.audio_devices)
+
+    @rew.get("/audio/driver")
+    def get_audio_driver() -> dict[str, Any]:
+        _guard_protocol("/audio/driver")
+        return {"driver": state.audio_devices["driver"]}
+
+    @rew.get("/audio/sample-rate")
+    def get_audio_sample_rate() -> dict[str, Any]:
+        _guard_protocol("/audio/sample-rate")
+        return {"sampleRate": state.audio_devices["sampleRate"]}
+
+    @rew.get("/audio/asio/device")
+    def get_asio_device() -> dict[str, Any]:
+        _guard_protocol("/audio/asio/device")
+        return {"device": state.audio_devices.get("asioDevice") or state.audio_devices["outputDevice"]}
+
+    @rew.post("/audio/asio/device")
+    def set_asio_device(payload: dict[str, Any]) -> dict[str, Any]:
+        _guard_protocol("/audio/asio/device")
+        dev = str(payload.get("device") or payload.get("name") or "")
+        if dev:
+            state.audio_devices["asioDevice"] = dev
+            state.audio_devices["inputDevice"] = dev
+            state.audio_devices["outputDevice"] = dev
+        return {"device": state.audio_devices.get("asioDevice", "")}
+
+    @rew.get("/audio/java/input-device")
+    def get_java_input() -> dict[str, Any]:
+        _guard_protocol("/audio/java/input-device")
+        return {"device": state.audio_devices["inputDevice"]}
+
+    @rew.post("/audio/java/input-device")
+    def set_java_input(payload: dict[str, Any]) -> dict[str, Any]:
+        _guard_protocol("/audio/java/input-device")
+        dev = str(payload.get("device") or payload.get("name") or "")
+        if dev:
+            state.audio_devices["inputDevice"] = dev
+        return {"device": state.audio_devices["inputDevice"]}
+
+    @rew.get("/audio/java/output-device")
+    def get_java_output() -> dict[str, Any]:
+        _guard_protocol("/audio/java/output-device")
+        return {"device": state.audio_devices["outputDevice"]}
+
+    @rew.post("/audio/java/output-device")
+    def set_java_output(payload: dict[str, Any]) -> dict[str, Any]:
+        _guard_protocol("/audio/java/output-device")
+        dev = str(payload.get("device") or payload.get("name") or "")
+        if dev:
+            state.audio_devices["outputDevice"] = dev
+        return {"device": state.audio_devices["outputDevice"]}
+
+    @rew.get("/input-levels/last-levels")
+    @rew.get("/input-levels")
+    def get_input_levels() -> dict[str, Any]:
+        _guard_protocol("/input-levels")
+        return {"inputPeakDbfs": -6.5, "clipped": False, "headroomDb": 6.5}
 
     @rew.post("/measure/command", status_code=202)
     def trigger_measure_cmd(payload: dict[str, Any]) -> dict[str, Any]:

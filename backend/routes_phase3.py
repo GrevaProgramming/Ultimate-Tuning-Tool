@@ -637,6 +637,8 @@ async def measure_mmm(
         snr_check=snr_check,
         wrong_speaker_suspected=safety_rep.wrong_speaker_suspected if safety_rep else False,
         safety_warnings=list(safety_rep.warnings) if safety_rep else [],
+        rew_free_manual_rta_required=False if payload.use_mock else result.rew_free_manual_rta_required,
+        rew_free_rta_checklist=None if payload.use_mock else result.rew_free_rta_checklist,
     )
 
 

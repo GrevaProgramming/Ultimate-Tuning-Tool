@@ -1,5 +1,5 @@
 import { ChangeEvent, useEffect, useRef, useState } from "react";
-import { api, RewDetectionStatus, TuningSession } from "./api/client";
+import { api, hasActiveCaptureRequests, RewDetectionStatus, TuningSession } from "./api/client";
 import { AmbientDitherBackdrop } from "./components/AmbientDitherBackdrop";
 import { hasSeenLaunchModeModal, LaunchModeModal } from "./components/LaunchModeModal";
 import { PrerequisiteAlert } from "./components/PrerequisiteAlert";
@@ -36,13 +36,15 @@ export function App() {
   const [sessions, setSessions] = useState<TuningSession[]>([]);
   const [activeSession, setActiveSession] = useState<TuningSession | null>(null);
   const [activeStep, setActiveStep] = useState<number>(0);
-  const [step9TabReq, setStep9TabReq] = useState<"verify" | "vault" | undefined>(undefined);
+  const [step10TabReq, setStep10TabReq] = useState<"verify" | "vault" | undefined>(undefined);
+  const [bootLoading, setBootLoading] = useState<boolean>(true);
+  const [bootError, setBootError] = useState<string | null>(null);
   const [newVehicle, setNewVehicle] = useState("");
   const [useMock, setUseMock] = useState<boolean>(false);
   const [importErr, setImportErr] = useState<string | null>(null);
   const [showLaunchModal, setShowLaunchModal] = useState(false);
   const [pendingTransition, setPendingTransition] = useState<PendingStepTransition | null>(null);
-  const [pendingStep9Tab, setPendingStep9Tab] = useState<"verify" | "vault" | undefined>(undefined);
+  const [pendingStep10Tab, setPendingStep10Tab] = useState<"verify" | "vault" | undefined>(undefined);
   const [deleteTarget, setDeleteTarget] = useState<TuningSession | null>(null);
   const [deleteConfirmChecked, setDeleteConfirmChecked] = useState(false);
   const [deleteBusy, setDeleteBusy] = useState(false);
@@ -58,20 +60,56 @@ export function App() {
   };
 
   const bootstrap = async () => {
-    const [status, list] = await Promise.all([api.getRewStatus(), api.listSessions()]);
-    setRewStatus(status);
-    if (list.length > 0) {
-      setSessions(list);
-      openSession(list[0]);
-    } else {
-      const created = await api.createSession("Daily Driver Tune", "My Vehicle");
-      setSessions([created]);
-      openSession(created, true);
+    setBootLoading(true);
+    setBootError(null);
+    try {
+      const [status, list] = await Promise.all([api.getRewStatus(), api.listSessions()]);
+      setRewStatus(status);
+      if (list.length > 0) {
+        setSessions(list);
+        openSession(list[0]);
+      } else {
+        const created = await api.createSession("Daily Driver Tune", "My Vehicle");
+        setSessions([created]);
+        openSession(created, true);
+      }
+    } catch (ex) {
+      setBootError(ex instanceof Error ? ex.message : String(ex));
+    } finally {
+      setBootLoading(false);
     }
   };
 
   useEffect(() => {
     bootstrap();
+  }, []);
+
+  useEffect(() => {
+    let mounted = true;
+    let inFlight: AbortController | null = null;
+    const id = window.setInterval(() => {
+      if (document.hidden || hasActiveCaptureRequests()) return;
+      inFlight?.abort();
+      const controller = new AbortController();
+      inFlight = controller;
+      api
+        .getRewStatus(controller.signal)
+        .then((status) => {
+          if (mounted && !controller.signal.aborted) {
+            setRewStatus(status);
+          }
+        })
+        .catch(() => {
+          if (mounted && !controller.signal.aborted) {
+            setRewStatus((prev) => (prev ? { ...prev, api_reachable: false } : prev));
+          }
+        });
+    }, 12000);
+    return () => {
+      mounted = false;
+      window.clearInterval(id);
+      inFlight?.abort();
+    };
   }, []);
 
   const handleCreateSession = async () => {
@@ -128,18 +166,18 @@ export function App() {
     nextTab?: "verify" | "vault"
   ) => {
     if (!activeSession || targetStep === activeStep) {
-      setStep9TabReq(nextTab);
+      setStep10TabReq(nextTab);
       setActiveStep(targetStep);
       return;
     }
     if (isSavePromptDisabled(activeSession.session_id)) {
-      setStep9TabReq(nextTab);
+      setStep10TabReq(nextTab);
       setActiveStep(targetStep);
       return;
     }
     const fromTitle = STEPS.find((s) => s.id === activeStep)?.title || `Step ${activeStep}`;
     const toTitle = STEPS.find((s) => s.id === targetStep)?.title || `Step ${targetStep}`;
-    setPendingStep9Tab(nextTab);
+    setPendingStep10Tab(nextTab);
     setPendingTransition({
       fromStep: activeStep,
       toStep: targetStep,
@@ -192,10 +230,10 @@ export function App() {
           onCancel={() => setPendingTransition(null)}
           onProceed={() => {
             if (pendingTransition) {
-              setStep9TabReq(pendingStep9Tab);
+              setStep10TabReq(pendingStep10Tab);
               setActiveStep(pendingTransition.toStep);
               setPendingTransition(null);
-              setPendingStep9Tab(undefined);
+              setPendingStep10Tab(undefined);
             }
           }}
         />
@@ -436,6 +474,19 @@ export function App() {
 
         <main className="main-scroll">
           <UpdateBanner />
+          {bootLoading && !activeSession && (
+            <div className="banner info">Connecting to Ultimate Tuning Tool backend...</div>
+          )}
+          {bootError && !activeSession && (
+            <div className="banner danger" style={{ justifyContent: "space-between", flexWrap: "wrap", gap: "0.5rem" }}>
+              <div>
+                <strong>Could not load your vehicle tunes:</strong> {bootError}
+              </div>
+              <button type="button" className="btn sm primary" onClick={bootstrap}>
+                Retry Connection
+              </button>
+            </div>
+          )}
           <PrerequisiteAlert
             session={activeSession}
             activeStep={activeStep}
@@ -525,7 +576,7 @@ export function App() {
             <Step10VerificationHub
               session={activeSession}
               useMock={useMock}
-              initialTab={step9TabReq}
+              initialTab={step10TabReq}
               onSessionUpdate={handleSessionUpdate}
               onJumpToStep={(s) => requestStepNavigation(s, "enter")}
             />

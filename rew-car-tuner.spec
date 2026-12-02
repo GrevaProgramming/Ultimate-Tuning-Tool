@@ -18,10 +18,8 @@ hiddenimports = [
     "backend.routes_phase4",
     "clr_loader",
     "pythonnet",
-    "comtypes",
     "win32api",
     "win32com.client",
-    "pywinauto",
     "scipy.signal",
     "scipy.interpolate",
     "numpy",
@@ -33,7 +31,8 @@ for pkg in ("uvicorn", "fastapi", "starlette", "pydantic", "webview", "sounddevi
     binaries += p_bins
     hiddenimports += p_mods
 
-hiddenimports += collect_submodules("scipy._lib")
+for sub_pkg in ("scipy._lib", "comtypes", "pywinauto"):
+    hiddenimports += collect_submodules(sub_pkg)
 datas += collect_data_files("webview")
 
 a = Analysis(

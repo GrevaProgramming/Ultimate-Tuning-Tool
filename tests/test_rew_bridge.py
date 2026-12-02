@@ -4,7 +4,9 @@ from __future__ import annotations
 
 import math
 from pathlib import Path
+from typing import Any
 
+from fastapi import FastAPI, HTTPException, Request
 import httpx
 import pytest
 from fastapi.testclient import TestClient
@@ -212,3 +214,362 @@ def test_clean_child_env_strips_pyinstaller_internal_paths(monkeypatch, tmp_path
     assert keep_dir in cleaned["PATH"]
     assert "LD_LIBRARY_PATH" not in cleaned
     assert "_MEIPASS2" not in cleaned
+
+
+@pytest.mark.asyncio
+async def test_configure_measure_pre_sweep_sets_sweep_range_and_timing_ref() -> None:
+    mock_app = create_mock_rew_app(pro_licensed=True)
+    transport = httpx.ASGITransport(app=mock_app)
+    async with RewApiClient(base_url="http://rew.test", transport=transport) as client:
+        warnings = await client.configure_measure_pre_sweep(
+            SweepRequest(
+                label="FL_Tweeter_LP_TA_Pass1",
+                start_freq_hz=2500.0,
+                end_freq_hz=20000.0,
+                level_dbfs=-18.0,
+                use_acoustic_timing_ref=True,
+            )
+        )
+        assert warnings == []
+        cfg = await client.get_sweep_configuration()
+        assert cfg is not None
+        assert cfg["startFreq"] == pytest.approx(2500.0)
+        assert cfg["endFreq"] == pytest.approx(20000.0)
+        assert cfg["timingReference"] == "Acoustic"
+
+
+@pytest.mark.asyncio
+async def test_rew_active_audio_devices_and_fuzzy_mismatch_detection() -> None:
+    from backend.audio.devices import audio_device_names_match
+
+    mock_app = create_mock_rew_app(pro_licensed=True)
+    transport = httpx.ASGITransport(app=mock_app)
+    async with RewApiClient(base_url="http://rew.test", transport=transport) as client:
+        pushed, warns = await client.set_active_audio_devices(
+            input_device="Realtek Built-in Array Mic",
+            output_device="Speakers (USB Audio)",
+        )
+        assert pushed is True
+        assert warns == []
+        active = await client.get_active_audio_devices()
+        assert active.reachable is True
+        assert active.input_device == "Realtek Built-in Array Mic"
+
+    assert audio_device_names_match("EXCL: UMIK-1 Gain: 18dB", "Microphone (2- UMIK-1 Gain: 18dB)") is True
+    assert audio_device_names_match("EXCL: UMIK-1", "Realtek Built-in Array Mic") is False
+
+
+def test_test_signal_player_falls_back_from_48k_to_44100(monkeypatch) -> None:
+    import types
+    import sys
+    from backend.audio.generator import SignalType, TestSignalPlayer
+
+    attempted_rates: list[int] = []
+
+    class _FakeOutputStream:
+        def __init__(self, samplerate: int, **_kwargs):
+            attempted_rates.append(int(samplerate))
+            if int(samplerate) == 48000:
+                raise ValueError("PaErrorCode -9997: Invalid sample rate 48000")
+
+        def start(self) -> None:
+            pass
+
+        def stop(self) -> None:
+            pass
+
+        def close(self) -> None:
+            pass
+
+    fake_sd = types.SimpleNamespace(
+        OutputStream=_FakeOutputStream,
+        query_devices=lambda dev, kind=None: {"default_samplerate": 48000.0},
+    )
+    monkeypatch.setitem(sys.modules, "sounddevice", fake_sd)
+
+    player = TestSignalPlayer()
+    info = player.start(SignalType.SINE_1KHZ, level_dbfs=-10.0, sample_rate=48000)
+    try:
+        assert info["playing"] is True
+        assert info["sample_rate"] == 44100
+        assert attempted_rates == [48000, 44100]
+    finally:
+        player.stop()
+
+
+def test_wasapi_exclusive_skips_local_mic_monitor_collision(monkeypatch, tmp_path: Path) -> None:
+    from fastapi.testclient import TestClient
+    from backend.audio.devices import is_wasapi_exclusive_device
+
+    assert is_wasapi_exclusive_device("EXCL: UMIK-1 Gain: 18dB") is True
+    assert is_wasapi_exclusive_device("Primary Sound Capture Driver") is False
+
+    monkeypatch.setenv("UTT_DATA_DIR", str(tmp_path / "utt_wasapi"))
+    app = create_app(AppConfig(trigger_mode=TriggerMode.PRO_API))
+    mock_app = create_mock_rew_app(pro_licensed=True)
+    app.state.rew_transport = httpx.ASGITransport(app=mock_app)
+
+    monitor_started = {"count": 0}
+
+    class _ExplodingMonitor:
+        def __init__(self, **_kwargs):
+            monitor_started["count"] += 1
+
+        def start(self) -> bool:
+            return False
+
+        def stop(self) -> None:
+            pass
+
+        def result(self):
+            raise AssertionError("MicPeakMonitor should not run when input_device is WASAPI Exclusive")
+
+    monkeypatch.setattr("backend.routes_phase2.MicPeakMonitor", _ExplodingMonitor)
+
+    client = TestClient(app)
+    sess = client.post("/api/sessions", json={"name": "WASAPI Test"}).json()
+    sid = sess["session_id"]
+    client.patch(
+        f"/api/sessions/{sid}/topology",
+        json={
+            "topology_preset": "2way_front_sub",
+            "dsp_mode": "manual",
+            "input_device": "EXCL: UMIK-1 Gain: 18dB",
+            "output_device": "Speakers (USB DAC)",
+        },
+    )
+    resp = client.post(
+        f"/api/sessions/{sid}/measure/nearfield",
+        json={"channel_id": "FL_Midbass", "start_freq_hz": 40.0, "end_freq_hz": 20000.0, "use_mock": False},
+    )
+    assert resp.status_code == 200
+    assert monitor_started["count"] == 0
+    clip = resp.json()["clip_check"]
+    assert clip["monitored"] is True
+    assert clip["clipped"] is False
+
+
+def test_uia_pid_scoping_ignores_browser_rta_tabs_and_checks_uipi(monkeypatch) -> None:
+    from backend.rew_bridge import automation
+
+    fake_windows = [
+        (101, 2001, "RTA Spectrum Analyzer - Google Chrome"),
+        (102, 3001, "REW V5.40 beta 152 - Room EQ Wizard"),
+        (103, 3001, "RTA (1/48 oct)"),
+    ]
+    fake_exes = {2001: "chrome.exe", 3001: "roomeqwizard.exe"}
+    rew_hwnd, rew_pids, _ = automation._discover_rew_windows(
+        enum_fn=lambda: fake_windows,
+        proc_name_fn=lambda pid: fake_exes.get(pid, ""),
+    )
+    assert rew_hwnd == 102
+    assert rew_pids == {3001}
+    assert automation._wait_for_pid_window(rew_pids, "rta", 0.05, enum_fn=lambda: fake_windows) == 103
+
+    monkeypatch.setattr(automation, "_is_process_elevated", lambda pid: True if pid == 3001 else False)
+    with pytest.raises(RuntimeError, match="UIPI"):
+        automation._check_uipi_elevation_mismatch(3001)
+
+
+@pytest.mark.asyncio
+async def test_mmm_coordinator_flags_rew_free_manual_rta_checklist() -> None:
+    from backend.rew_bridge.automation import MmmCoordinator, REW_FREE_RTA_CHECKLIST
+
+    mock_app = create_mock_rew_app(pro_licensed=False)
+    mock_app.state.rta_state["has_data"] = True
+
+    class _FakeRtaTrigger(SweepTriggerBackend):
+        def dismiss_blocking_dialogs(self) -> int:
+            return 0
+
+        def trigger_rew_measure(self) -> None:
+            pass
+
+        def trigger_rew_rta(self, action: str = "toggle") -> None:
+            if action == "start":
+                mock_app.state.rta_state["running"] = True
+                mock_app.state.rta_state["has_data"] = True
+            elif action == "stop":
+                mock_app.state.rta_state["running"] = False
+
+    transport = httpx.ASGITransport(app=mock_app)
+    cfg = AppConfig(trigger_mode=TriggerMode.AUTO)
+    async with RewApiClient(base_url="http://rew.test", transport=transport) as client:
+        coord = MmmCoordinator(client=client, config=cfg, signal_player=None, uia_trigger=_FakeRtaTrigger())
+        res, bundle = await coord.capture_mmm(label="FL_Midbass_Raw", duration_s=0.05, play_pink_noise=False)
+
+    assert res.trigger_method == "free_uia_hotkey"
+    assert res.rew_free_manual_rta_required is True
+    assert res.rew_free_rta_checklist == REW_FREE_RTA_CHECKLIST
+    assert bundle.frequency_response is not None
+
+
+@pytest.mark.asyncio
+async def test_rew_5_40_rest_paths_and_graceful_404_405_fallback() -> None:
+    import json
+
+    # 1) Exact paths & payload keys against a strict REW v5.40 simulator
+    seen: list[tuple[str, str, Any]] = []
+    strict_rew = FastAPI()
+    driver_mode = {"driver": "ASIO", "asio_device": "Focusrite USB ASIO", "java_in": "UMIK-1", "java_out": "DAC"}
+
+    @strict_rew.get("/version")
+    def _ver():
+        return {"message": "5.40 Beta 152 API"}
+
+    @strict_rew.get("/measure/sweep/configuration")
+    def _get_swp():
+        seen.append(("GET", "/measure/sweep/configuration", None))
+        return {"startFreq": 20.0, "endFreq": 20000.0, "length": "256k"}
+
+    @strict_rew.post("/measure/sweep/configuration")
+    async def _post_swp(req: Request):
+        body = await req.json()
+        seen.append(("POST", "/measure/sweep/configuration", body))
+        # Strict REW v5.40 schema must NOT receive timingReference inside /measure/sweep/configuration
+        assert "timingReference" not in body
+        return body
+
+    @strict_rew.post("/measure/timing")
+    async def _post_timing(req: Request):
+        body = await req.json()
+        seen.append(("POST", "/measure/timing", body))
+        assert body == {"timingReference": "Acoustic"}
+        return body
+
+    @strict_rew.post("/measure/level")
+    async def _post_lvl(req: Request):
+        seen.append(("POST", "/measure/level", await req.json()))
+        return {}
+
+    @strict_rew.post("/measure/notes")
+    async def _post_notes(req: Request):
+        seen.append(("POST", "/measure/notes", await req.json()))
+        return {}
+
+    @strict_rew.post("/measure/naming")
+    async def _post_naming(req: Request):
+        seen.append(("POST", "/measure/naming", await req.json()))
+        return {}
+
+    @strict_rew.get("/audio/driver")
+    def _get_drv():
+        seen.append(("GET", "/audio/driver", None))
+        return {"driver": driver_mode["driver"]}
+
+    @strict_rew.get("/audio/sample-rate")
+    def _get_sr():
+        seen.append(("GET", "/audio/sample-rate", None))
+        return {"sampleRate": 96000}
+
+    @strict_rew.get("/audio/asio/device")
+    def _get_asio():
+        seen.append(("GET", "/audio/asio/device", None))
+        return {"device": driver_mode["asio_device"]}
+
+    @strict_rew.post("/audio/asio/device")
+    async def _post_asio(req: Request):
+        body = await req.json()
+        seen.append(("POST", "/audio/asio/device", body))
+        driver_mode["asio_device"] = body["device"]
+        return body
+
+    @strict_rew.get("/audio/java/input-device")
+    def _get_jin():
+        seen.append(("GET", "/audio/java/input-device", None))
+        return {"device": driver_mode["java_in"]}
+
+    @strict_rew.post("/audio/java/input-device")
+    async def _post_jin(req: Request):
+        body = await req.json()
+        seen.append(("POST", "/audio/java/input-device", body))
+        driver_mode["java_in"] = body["device"]
+        return body
+
+    @strict_rew.get("/audio/java/output-device")
+    def _get_jout():
+        seen.append(("GET", "/audio/java/output-device", None))
+        return {"device": driver_mode["java_out"]}
+
+    @strict_rew.post("/audio/java/output-device")
+    async def _post_jout(req: Request):
+        body = await req.json()
+        seen.append(("POST", "/audio/java/output-device", body))
+        driver_mode["java_out"] = body["device"]
+        return body
+
+    @strict_rew.get("/input-levels/last-levels")
+    def _get_last_lvl():
+        seen.append(("GET", "/input-levels/last-levels", None))
+        return {"inputPeakDbfs": -7.2, "clipped": False, "headroomDb": 7.2}
+
+    async with RewApiClient(base_url="http://rew.test", transport=httpx.ASGITransport(app=strict_rew)) as client:
+        warns = await client.configure_measure_pre_sweep(
+            SweepRequest(
+                label="FL_Midbass_TA",
+                start_freq_hz=60.0,
+                end_freq_hz=8000.0,
+                level_dbfs=-20.0,
+                notes="Strict test",
+                use_acoustic_timing_ref=True,
+            )
+        )
+        assert warns == []
+
+        # ASIO queries/sets /audio/asio/device
+        asio_status = await client.get_active_audio_devices()
+        assert asio_status.driver == "ASIO"
+        assert asio_status.sample_rate_hz == 96000.0
+        assert asio_status.input_device == "Focusrite USB ASIO"
+        pushed, pw = await client.set_active_audio_devices(input_device="Motu M4 ASIO", output_device="Motu M4 ASIO")
+        assert pushed is True and pw == []
+
+        # Java queries/sets /audio/java/input-device + /audio/java/output-device
+        driver_mode["driver"] = "Java"
+        java_pushed, jw = await client.set_active_audio_devices(input_device="UMIK-2", output_device="Helix USB")
+        assert java_pushed is True and jw == []
+        java_status = await client.get_active_audio_devices()
+        assert java_status.driver == "Java"
+        assert java_status.input_device == "UMIK-2"
+        assert java_status.output_device == "Helix USB"
+
+        lvls = await client.get_input_levels()
+        assert lvls is not None and lvls["inputPeakDbfs"] == pytest.approx(-7.2)
+
+    paths_seen = {(m, p) for m, p, _ in seen}
+    assert ("POST", "/measure/sweep/configuration") in paths_seen
+    assert ("POST", "/measure/timing") in paths_seen
+    assert ("GET", "/audio/driver") in paths_seen
+    assert ("GET", "/audio/sample-rate") in paths_seen
+    assert ("GET", "/audio/asio/device") in paths_seen
+    assert ("POST", "/audio/asio/device") in paths_seen
+    assert ("POST", "/audio/java/input-device") in paths_seen
+    assert ("POST", "/audio/java/output-device") in paths_seen
+    assert ("GET", "/input-levels/last-levels") in paths_seen
+
+    # 2) Returning HTTP 404 / 405 on all optional endpoints degrades gracefully without breaking captures
+    degraded_rew = FastAPI()
+
+    @degraded_rew.api_route("/{full_path:path}", methods=["GET", "POST"])
+    def _reject_all(full_path: str, req: Request):
+        status = 405 if req.method == "POST" else 404
+        raise HTTPException(status_code=status, detail=f"{status} for /{full_path}")
+
+    async with RewApiClient(base_url="http://rew.test", transport=httpx.ASGITransport(app=degraded_rew)) as client:
+        assert await client.get_sweep_configuration() is None
+        pre_warns = await client.configure_measure_pre_sweep(
+            SweepRequest(label="FallbackSweep", level_dbfs=-20.0, notes="n", use_acoustic_timing_ref=True)
+        )
+        assert len(pre_warns) >= 3  # warnings logged gracefully, zero uncaught exceptions
+
+        dev_status = await client.get_active_audio_devices()
+        assert dev_status.reachable is False
+        assert dev_status.input_device is None
+
+        pushed_fail, push_warns = await client.set_active_audio_devices(input_device="UMIK-1", output_device="DAC")
+        assert pushed_fail is False
+        assert len(push_warns) == 2
+
+        assert await client.get_input_levels() is None
+        assert json.dumps(pre_warns)  # sanity check serializable warnings
+

@@ -39,7 +39,7 @@ from backend.rew_bridge.launcher import (
     check_rew_status,
     ensure_rew_running,
 )
-from backend.rew_bridge.models import MeasurementSummary, RewDetectionStatus, SweepRequest, SweepResult
+from backend.rew_bridge.models import MeasurementSummary, RewAudioDevicesStatus, RewDetectionStatus, SweepRequest, SweepResult
 from backend.routes_phase2 import router as phase2_router
 from backend.routes_phase3 import router as phase3_router
 from backend.routes_phase4 import router as phase4_router
@@ -227,6 +227,16 @@ def create_app(config: Optional[AppConfig] = None) -> FastAPI:
     @app.get("/api/rew/auto-install/status", response_model=RewInstallProgress)
     async def get_rew_auto_install_status() -> RewInstallProgress:
         return app.state.rew_installer.get_status()
+
+    @app.get("/api/rew/audio-devices", response_model=RewAudioDevicesStatus)
+    async def get_rew_audio_devices() -> RewAudioDevicesStatus:
+        transport = getattr(app.state, "rew_transport", None)
+        base_url = "http://rew.sim" if transport is not None else app.state.config.rew_base_url
+        try:
+            async with RewApiClient(base_url=base_url, timeout=3.0, transport=transport) as client:
+                return await client.get_active_audio_devices()
+        except Exception as exc:
+            return RewAudioDevicesStatus(reachable=False, detail=str(exc))
 
     @app.get("/api/rew/measurements", response_model=list[MeasurementSummary])
     async def list_rew_measurements() -> list[MeasurementSummary]:

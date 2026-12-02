@@ -6,6 +6,7 @@ import asyncio
 import ctypes
 import ctypes.wintypes
 import os
+import sys
 import time
 from typing import Callable, Optional, Protocol
 
@@ -114,12 +115,136 @@ def _press_combo(mod_vk: int, vk: int) -> None:
     user32.keybd_event(mod_vk, 0, _KEYEVENTF_KEYUP, 0)
 
 
-class WindowsUiaSweepTrigger:
-    """Win32 + hotkey trigger for Free-tier REW without moving the user's mouse cursor.
+_PROCESS_QUERY_LIMITED_INFORMATION = 0x1000
+_TOKEN_QUERY = 0x0008
+_TOKEN_ELEVATION = 20
 
-    Saves the user's foreground window (our app), dismisses any REW startup/mic-cal
-    modal warnings, focuses REW, opens/starts the Measure dialog (`Ctrl+M` -> `Alt+S` / `Space`),
-    and immediately restores focus back to our app.
+REW_FREE_RTA_CHECKLIST = (
+    "REW Free cannot configure RTA automatically — confirm in REW RTA: "
+    "Spectrum · No Smoothing · 64k FFT · Forever Avg · 93.75% Overlap."
+)
+
+_BROWSER_EXES = ("chrome.exe", "msedge.exe", "firefox.exe", "brave.exe", "opera.exe", "explorer.exe")
+_REW_EXE_HINTS = ("roomeqwizard", "rew", "javaw.exe", "java.exe")
+
+
+def _get_process_image_name(pid: int) -> str:
+    """Return lowercased executable basename for PID on Windows, or ''."""
+    if os.name != "nt" or not pid:
+        return ""
+    kernel32 = ctypes.windll.kernel32
+    handle = kernel32.OpenProcess(_PROCESS_QUERY_LIMITED_INFORMATION, False, int(pid))
+    if not handle:
+        return ""
+    try:
+        buf_len = ctypes.wintypes.DWORD(512)
+        buf = ctypes.create_unicode_buffer(512)
+        if kernel32.QueryFullProcessImageNameW(handle, 0, buf, ctypes.byref(buf_len)):
+            return os.path.basename(buf.value).lower()
+    except Exception:
+        return ""
+    finally:
+        kernel32.CloseHandle(handle)
+    return ""
+
+
+def _is_process_elevated(pid: int) -> Optional[bool]:
+    """Return True if PID has an elevated Windows token, False if not, or None if unknown."""
+    if os.name != "nt" or not pid:
+        return None
+    kernel32 = ctypes.windll.kernel32
+    advapi32 = ctypes.windll.advapi32
+    handle = kernel32.OpenProcess(_PROCESS_QUERY_LIMITED_INFORMATION, False, int(pid))
+    if not handle:
+        # Access denied on a non-system PID usually means target process has higher UIPI integrity
+        return True
+    try:
+        token = ctypes.wintypes.HANDLE()
+        if not advapi32.OpenProcessToken(handle, _TOKEN_QUERY, ctypes.byref(token)):
+            return None
+        try:
+            elevated = ctypes.wintypes.DWORD(0)
+            ret_len = ctypes.wintypes.DWORD(0)
+            ok = advapi32.GetTokenInformation(
+                token,
+                _TOKEN_ELEVATION,
+                ctypes.byref(elevated),
+                ctypes.sizeof(elevated),
+                ctypes.byref(ret_len),
+            )
+            return bool(elevated.value) if ok else None
+        finally:
+            kernel32.CloseHandle(token)
+    finally:
+        kernel32.CloseHandle(handle)
+
+
+def _check_uipi_elevation_mismatch(rew_pid: int) -> None:
+    """Raise an actionable RuntimeError when REW is elevated while UTT is not."""
+    if os.name != "nt" or not rew_pid:
+        return
+    rew_elevated = _is_process_elevated(rew_pid)
+    self_elevated = _is_process_elevated(os.getpid())
+    if rew_elevated is True and self_elevated is False:
+        raise RuntimeError(
+            "REW is running as Administrator while UTT is running as a standard user — "
+            "Windows UIPI blocks automated keystrokes between them. Restart REW normally "
+            "(without Run as Administrator) or run UTT with matching privileges."
+        )
+
+
+def _is_rew_main_window(title: str, exe_name: str) -> bool:
+    low = title.lower()
+    if not ("rew v" in low or "room eq wizard" in low):
+        return False
+    if exe_name and exe_name in _BROWSER_EXES:
+        return False
+    if exe_name and not any(hint in exe_name for hint in _REW_EXE_HINTS):
+        return False
+    return True
+
+
+def _discover_rew_windows(
+    enum_fn: Optional[Callable[[], list[tuple[int, int, str]]]] = None,
+    proc_name_fn: Optional[Callable[[int], str]] = None,
+) -> tuple[Optional[int], set[int], list[tuple[int, int, str]]]:
+    """Return (rew_main_hwnd, rew_pids, all_windows) scoped strictly to REW's process."""
+    windows = (enum_fn or _enum_visible_windows)()
+    get_exe = proc_name_fn or _get_process_image_name
+    rew_hwnd: Optional[int] = None
+    rew_pids: set[int] = set()
+    for hwnd, pid, title in windows:
+        exe_name = get_exe(pid)
+        if _is_rew_main_window(title, exe_name):
+            rew_pids.add(pid)
+            if rew_hwnd is None:
+                rew_hwnd = hwnd
+    return rew_hwnd, rew_pids, windows
+
+
+def _wait_for_pid_window(
+    rew_pids: set[int],
+    needle: str,
+    timeout_s: float,
+    enum_fn: Optional[Callable[[], list[tuple[int, int, str]]]] = None,
+) -> Optional[int]:
+    """Poll briefly for a window owned by rew_pids whose title contains needle."""
+    deadline = time.monotonic() + max(0.05, timeout_s)
+    fetcher = enum_fn or _enum_visible_windows
+    while True:
+        for hwnd, pid, title in fetcher():
+            if pid in rew_pids and needle in title.lower():
+                return hwnd
+        if time.monotonic() >= deadline:
+            return None
+        time.sleep(0.06)
+
+
+class WindowsUiaSweepTrigger:
+    """PID-scoped Win32 / pywinauto UIA trigger for Free-tier REW without moving the mouse.
+
+    Only interacts with windows belonging to REW's verified PID (never browsers or other tools),
+    raises an actionable error on Windows UIPI elevation mismatches, and restores focus back to UTT.
     """
 
     def __init__(self, post_open_delay_s: float = 0.65, post_start_delay_s: float = 0.35) -> None:
@@ -139,13 +264,51 @@ class WindowsUiaSweepTrigger:
             return
         _focus_hwnd(hwnd)
 
+    def _find_rew_context(self) -> tuple[int, set[int]]:
+        rew_hwnd, rew_pids, _windows = _discover_rew_windows()
+        if rew_hwnd is None or not rew_pids:
+            raise RuntimeError("Could not find an open Room EQ Wizard main window.")
+        for pid in rew_pids:
+            _check_uipi_elevation_mismatch(pid)
+        return rew_hwnd, rew_pids
+
+    def _try_pywinauto_invoke(self, pid: int, title_regex: str, button_titles: tuple[str, ...]) -> bool:
+        """Best-effort UIA control invoke via pywinauto, scoped to REW's PID."""
+        try:
+            if getattr(sys, "frozen", False):
+                try:
+                    import comtypes.client  # type: ignore[import-untyped]
+
+                    # Prevent comtypes from trying to write generated typelib modules into a read-only _internal dir
+                    comtypes.client.gen_dir = None
+                except Exception:
+                    pass
+            from pywinauto import Application  # type: ignore[import-untyped]
+
+            app = Application(backend="uia").connect(process=pid, timeout=1.0)
+            win = app.window(title_re=title_regex)
+            if not win.exists(timeout=0.3):
+                return False
+            win.set_focus()
+            for btn_title in button_titles:
+                btn = win.child_window(title_re=f".*{btn_title}.*", control_type="Button")
+                if btn.exists(timeout=0.15):
+                    btn.invoke()
+                    return True
+        except Exception:
+            return False
+        return False
+
     def dismiss_blocking_dialogs(self) -> int:
-        """Close non-sweep modal REW popups (device change, previous measurements, mic cal)."""
+        """Close non-sweep modal REW popups (device change, previous measurements, mic cal) scoped to REW PIDs."""
         if os.name != "nt":
             return 0
         user32 = ctypes.windll.user32
+        _rew_hwnd, rew_pids, windows = _discover_rew_windows()
         closed = 0
-        for hwnd, _pid, title in _enum_visible_windows():
+        for hwnd, pid, title in windows:
+            if rew_pids and pid not in rew_pids:
+                continue
             low = title.lower()
             if any(
                 needle in low
@@ -166,54 +329,28 @@ class WindowsUiaSweepTrigger:
         caller_hwnd = self._get_foreground_hwnd()
         try:
             if self.dismiss_blocking_dialogs():
-                time.sleep(0.35)
+                time.sleep(0.3)
 
-            windows = _enum_visible_windows()
-            rew_hwnd = next(
-                (
-                    hwnd
-                    for hwnd, _pid, title in windows
-                    if "rew v" in title.lower() or "room eq wizard" in title.lower()
-                ),
-                None,
-            )
-            if rew_hwnd is None:
-                raise RuntimeError("Could not find an open Room EQ Wizard main window.")
-
-            measure_hwnd = next(
-                (
-                    hwnd
-                    for hwnd, _pid, title in windows
-                    if "make a measurement" in title.lower()
-                ),
-                None,
-            )
+            rew_hwnd, rew_pids = self._find_rew_context()
+            rew_pid = next(iter(rew_pids))
+            measure_hwnd = _wait_for_pid_window(rew_pids, "make a measurement", timeout_s=0.08)
 
             if measure_hwnd is None:
                 _focus_hwnd(rew_hwnd)
-                time.sleep(0.2)
+                time.sleep(0.15)
                 _press_combo(_VK_CONTROL, _VK_M)
-                time.sleep(self.post_open_delay_s)
-                measure_hwnd = next(
-                    (
-                        hwnd
-                        for hwnd, _pid, title in _enum_visible_windows()
-                        if "make a measurement" in title.lower()
-                    ),
-                    None,
-                )
+                measure_hwnd = _wait_for_pid_window(rew_pids, "make a measurement", timeout_s=self.post_open_delay_s)
+
+            if measure_hwnd is not None and self._try_pywinauto_invoke(rew_pid, "(?i).*make a measurement.*", ("Start",)):
+                return
 
             target_hwnd = measure_hwnd or rew_hwnd
             _focus_hwnd(target_hwnd)
-            time.sleep(0.2)
-
-            # Try Start button mnemonic (Alt+S), then Space if dialog stays open
+            time.sleep(0.15)
             _press_combo(_VK_MENU, _VK_S)
             time.sleep(self.post_start_delay_s)
 
-            still_open = any(
-                "make a measurement" in title.lower() for _, _, title in _enum_visible_windows()
-            )
+            still_open = _wait_for_pid_window(rew_pids, "make a measurement", timeout_s=0.06) is not None
             if still_open:
                 _press_key(_VK_SPACE)
                 time.sleep(self.post_start_delay_s)
@@ -221,35 +358,22 @@ class WindowsUiaSweepTrigger:
             self._restore_foreground_hwnd(caller_hwnd)
 
     def trigger_rew_rta(self, action: str = "toggle") -> None:
-        """Open REW RTA window (Ctrl+Shift+T) and send Alt+T / Space / Alt+S, then restore focus."""
+        """Open REW's PID-scoped RTA window (Ctrl+Shift+T) and send Alt+T / Alt+S, then restore focus."""
         if os.name != "nt":
             raise RuntimeError("WindowsUiaSweepTrigger is only supported on Windows.")
 
         caller_hwnd = self._get_foreground_hwnd()
         try:
             self.dismiss_blocking_dialogs()
-            windows = _enum_visible_windows()
-            rta_hwnd = next(
-                (
-                    hwnd
-                    for hwnd, _pid, title in windows
-                    if "rta" in title.lower() or "spectrum" in title.lower()
-                ),
-                None,
+            rew_hwnd, rew_pids = self._find_rew_context()
+            rew_pid = next(iter(rew_pids))
+            rta_hwnd = (
+                _wait_for_pid_window(rew_pids, "rta", timeout_s=0.06)
+                or _wait_for_pid_window(rew_pids, "spectrum", timeout_s=0.06)
             )
             if rta_hwnd is None:
-                rew_hwnd = next(
-                    (
-                        hwnd
-                        for hwnd, _pid, title in windows
-                        if "rew v" in title.lower() or "room eq wizard" in title.lower()
-                    ),
-                    None,
-                )
-                if rew_hwnd is None:
-                    raise RuntimeError("Could not find an open Room EQ Wizard main window.")
                 _focus_hwnd(rew_hwnd)
-                time.sleep(0.2)
+                time.sleep(0.15)
                 user32 = ctypes.windll.user32
                 user32.keybd_event(_VK_CONTROL, 0, 0, 0)
                 user32.keybd_event(_VK_SHIFT, 0, 0, 0)
@@ -258,24 +382,24 @@ class WindowsUiaSweepTrigger:
                 user32.keybd_event(_VK_T, 0, _KEYEVENTF_KEYUP, 0)
                 user32.keybd_event(_VK_SHIFT, 0, _KEYEVENTF_KEYUP, 0)
                 user32.keybd_event(_VK_CONTROL, 0, _KEYEVENTF_KEYUP, 0)
-                time.sleep(self.post_open_delay_s)
-                rta_hwnd = next(
-                    (
-                        hwnd
-                        for hwnd, _pid, title in _enum_visible_windows()
-                        if "rta" in title.lower() or "spectrum" in title.lower()
-                    ),
-                    rew_hwnd,
+                rta_hwnd = (
+                    _wait_for_pid_window(rew_pids, "rta", timeout_s=self.post_open_delay_s)
+                    or _wait_for_pid_window(rew_pids, "spectrum", timeout_s=0.08)
+                    or rew_hwnd
                 )
+
+            norm = action.strip().lower()
+            btn_titles = ("Save",) if norm == "save" else ("Start", "Stop")
+            if self._try_pywinauto_invoke(rew_pid, "(?i).*(rta|spectrum).*", btn_titles):
+                return
 
             _focus_hwnd(rta_hwnd)
             time.sleep(0.15)
-            norm = action.strip().lower()
             if norm == "save":
                 _press_combo(_VK_MENU, _VK_S)
             else:
                 _press_combo(_VK_MENU, _VK_T)
-            time.sleep(0.25)
+            time.sleep(0.2)
         finally:
             self._restore_foreground_hwnd(caller_hwnd)
 
@@ -423,10 +547,17 @@ class MmmCoordinator:
         start_time = time.monotonic()
         await asyncio.to_thread(self.uia_trigger.dismiss_blocking_dialogs)
 
+        rew_free_manual_rta = False
         try:
             await self.client.configure_rta_mmm(averages=averages)
         except RewProRequiredError:
-            pass
+            rew_free_manual_rta = True
+            record_event(
+                "rew_bridge",
+                "rta_config_pro_required",
+                {"label": label, "averages": averages},
+                level="WARN",
+            )
 
         if play_pink_noise and self.signal_player is not None:
             try:
@@ -511,6 +642,8 @@ class MmmCoordinator:
             has_frequency_response=True,
             has_impulse_response=False,
             has_distortion=False,
+            rew_free_manual_rta_required=rew_free_manual_rta,
+            rew_free_rta_checklist=REW_FREE_RTA_CHECKLIST if rew_free_manual_rta else None,
         )
         record_event(
             "rew_bridge",

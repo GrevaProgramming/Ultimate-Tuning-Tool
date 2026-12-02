@@ -21,6 +21,7 @@ from backend.rew_bridge.models import (
     ImpulseResponseData,
     MeasurementBundle,
     MeasurementSummary,
+    RewAudioDevicesStatus,
     SweepRequest,
 )
 
@@ -424,19 +425,102 @@ class RewApiClient:
             )
             raise
 
-    async def configure_measure_pre_sweep(self, request: SweepRequest) -> None:
-        """Best-effort configuration of level/notes/naming on REW before sweep."""
-        if request.level_dbfs is not None:
-            r = await self.client.post("/measure/level", json={"value": request.level_dbfs, "unit": "dBFS"})
-            if r.status_code >= 400 and not _is_pro_error(r):
-                r.raise_for_status()
-        if request.notes:
-            await self.client.post("/measure/notes", json=request.notes)
-        if request.label:
-            await self.client.post(
-                "/measure/naming",
-                json={"title": request.label, "namingOption": "Use title only"},
+    async def get_sweep_configuration(self) -> Optional[dict[str, Any]]:
+        """Query REW's current measurement sweep configuration, or None if unavailable."""
+        try:
+            resp = await self._get_with_retry("/measure/sweep/configuration")
+            if resp.status_code == 200 and resp.content:
+                data = resp.json()
+                return dict(data) if isinstance(data, dict) else None
+        except Exception:
+            pass
+        return None
+
+    async def configure_measure_pre_sweep(self, request: SweepRequest) -> list[str]:
+        """Configure sweep range, timing ref, level, notes, and naming on REW before sweep."""
+        warnings: list[str] = []
+        start_hz = float(max(10.0, request.start_freq_hz))
+        end_hz = float(min(24000.0, max(request.end_freq_hz, start_hz + 10.0)))
+
+        existing_cfg = await self.get_sweep_configuration()
+        use_hz_keys = bool(existing_cfg and ("startFreqHz" in existing_cfg or "endFreqHz" in existing_cfg))
+        sweep_cfg: dict[str, Any] = {
+            ("startFreqHz" if use_hz_keys else "startFreq"): round(start_hz, 2),
+            ("endFreqHz" if use_hz_keys else "endFreq"): round(end_hz, 2),
+            "length": "256k",
+        }
+        try:
+            cfg_resp = await self.client.post("/measure/sweep/configuration", json=sweep_cfg)
+            if cfg_resp.status_code >= 400 or _is_pro_error(cfg_resp):
+                detail = ""
+                try:
+                    detail = cfg_resp.text[:240]
+                except Exception:
+                    pass
+                record_event(
+                    "rew_bridge",
+                    "sweep_config_rejected",
+                    {"status_code": cfg_resp.status_code, "payload": sweep_cfg, "detail": detail},
+                    level="WARN",
+                )
+                warnings.append(
+                    f"REW rejected sweep configuration (HTTP {cfg_resp.status_code}) — verify REW sweep range {start_hz:.0f}–{end_hz:.0f} Hz manually."
+                )
+            else:
+                record_event("rew_bridge", "sweep_configured", sweep_cfg)
+        except Exception as exc:
+            record_event(
+                "rew_bridge",
+                "sweep_config_error",
+                {"payload": sweep_cfg, "error": str(exc)},
+                level="WARN",
             )
+            warnings.append(
+                f"Could not push sweep range ({start_hz:.0f}–{end_hz:.0f} Hz) to REW: {exc}"
+            )
+
+        optional_posts: list[tuple[str, Any, str]] = [
+            (
+                "/measure/timing",
+                {"timingReference": "Acoustic" if request.use_acoustic_timing_ref else "None"},
+                "timing reference",
+            ),
+        ]
+        if request.level_dbfs is not None:
+            optional_posts.append(
+                ("/measure/level", {"value": request.level_dbfs, "unit": "dBFS"}, "measurement level")
+            )
+        if request.notes:
+            optional_posts.append(("/measure/notes", request.notes, "measurement notes"))
+        if request.label:
+            optional_posts.append(
+                (
+                    "/measure/naming",
+                    {"title": request.label, "namingOption": "Use title only"},
+                    "measurement naming",
+                )
+            )
+
+        for path, body, label in optional_posts:
+            try:
+                resp = await self.client.post(path, json=body)
+                if resp.status_code >= 400 or _is_pro_error(resp):
+                    record_event(
+                        "rew_bridge",
+                        "pre_sweep_optional_rejected",
+                        {"endpoint": path, "status_code": resp.status_code},
+                        level="WARN",
+                    )
+                    warnings.append(f"REW did not apply {label} via {path} (HTTP {resp.status_code}).")
+            except Exception as exc:
+                record_event(
+                    "rew_bridge",
+                    "pre_sweep_optional_error",
+                    {"endpoint": path, "error": str(exc)},
+                    level="WARN",
+                )
+                warnings.append(f"Could not apply {label} via {path}: {exc}")
+        return warnings
 
     async def run_measurement_command(
         self,
@@ -567,6 +651,183 @@ class RewApiClient:
         except Exception:
             pass
         return await self.get_input_calibration_status()
+
+    @staticmethod
+    def _extract_device_name(payload: Any) -> Optional[str]:
+        if isinstance(payload, str):
+            val = payload.strip()
+            return val or None
+        if isinstance(payload, dict):
+            for key in (
+                "device",
+                "name",
+                "driver",
+                "audioDriver",
+                "inputDevice",
+                "outputDevice",
+                "selected",
+                "value",
+                "message",
+            ):
+                v = payload.get(key)
+                if isinstance(v, str) and v.strip():
+                    return v.strip()
+        return None
+
+    async def get_active_audio_devices(self) -> RewAudioDevicesStatus:
+        """Query REW's active audio driver, sample rate, and input/output devices gracefully."""
+        driver: Optional[str] = None
+        in_dev: Optional[str] = None
+        out_dev: Optional[str] = None
+        sample_rate: Optional[float] = None
+        reachable = False
+
+        # Prefer REW v5.40 /audio/driver first, falling back to /audio if 404/405/empty
+        try:
+            drv_resp = await self._get_with_retry("/audio/driver")
+            if drv_resp.status_code == 200 and drv_resp.content:
+                reachable = True
+                try:
+                    driver = self._extract_device_name(drv_resp.json())
+                except Exception:
+                    txt = (drv_resp.text or "").strip()
+                    if txt:
+                        driver = txt
+        except Exception:
+            pass
+
+        try:
+            resp = await self._get_with_retry("/audio")
+            if resp.status_code == 200 and resp.content:
+                reachable = True
+                data = resp.json()
+                if isinstance(data, dict):
+                    drv = data.get("driver") or data.get("audioDriver")
+                    if not driver and isinstance(drv, str) and drv.strip():
+                        driver = drv.strip()
+                    in_dev = in_dev or (data.get("inputDevice") if isinstance(data.get("inputDevice"), str) else None)
+                    out_dev = out_dev or (data.get("outputDevice") if isinstance(data.get("outputDevice"), str) else None)
+                    sr = data.get("sampleRate") or data.get("sampleRateHz")
+                    if isinstance(sr, (int, float)) and sr > 0:
+                        sample_rate = float(sr)
+        except Exception:
+            pass
+
+        if sample_rate is None:
+            try:
+                sr_resp = await self._get_with_retry("/audio/sample-rate")
+                if sr_resp.status_code == 200 and sr_resp.content:
+                    reachable = True
+                    sr_data = sr_resp.json()
+                    if isinstance(sr_data, (int, float)) and sr_data > 0:
+                        sample_rate = float(sr_data)
+                    elif isinstance(sr_data, dict):
+                        sr_val = sr_data.get("sampleRate") or sr_data.get("sampleRateHz") or sr_data.get("value")
+                        if isinstance(sr_val, (int, float)) and sr_val > 0:
+                            sample_rate = float(sr_val)
+            except Exception:
+                pass
+
+        is_asio = bool(driver and "asio" in driver.lower())
+        if is_asio:
+            try:
+                asio_resp = await self._get_with_retry("/audio/asio/device")
+                if asio_resp.status_code == 200 and asio_resp.content:
+                    reachable = True
+                    asio_dev = self._extract_device_name(asio_resp.json())
+                    if asio_dev:
+                        in_dev = in_dev or asio_dev
+                        out_dev = out_dev or asio_dev
+            except Exception:
+                pass
+            in_paths: tuple[str, ...] = ("/audio/asio/input-device",)
+            out_paths: tuple[str, ...] = ("/audio/asio/output-device",)
+        else:
+            in_paths = ("/audio/java/input-device",)
+            out_paths = ("/audio/java/output-device",)
+
+        for path in in_paths:
+            if in_dev:
+                break
+            try:
+                resp = await self._get_with_retry(path)
+                if resp.status_code == 200 and resp.content:
+                    reachable = True
+                    in_dev = self._extract_device_name(resp.json())
+            except Exception:
+                pass
+
+        for path in out_paths:
+            if out_dev:
+                break
+            try:
+                resp = await self._get_with_retry(path)
+                if resp.status_code == 200 and resp.content:
+                    reachable = True
+                    out_dev = self._extract_device_name(resp.json())
+            except Exception:
+                pass
+
+        return RewAudioDevicesStatus(
+            reachable=reachable,
+            driver=driver,
+            input_device=in_dev,
+            output_device=out_dev,
+            sample_rate_hz=sample_rate,
+        )
+
+    async def set_active_audio_devices(
+        self,
+        input_device: Optional[str] = None,
+        output_device: Optional[str] = None,
+    ) -> tuple[bool, list[str]]:
+        """Best-effort push of UTT's selected input/output devices to REW."""
+        warnings: list[str] = []
+        pushed_any = False
+        cur = await self.get_active_audio_devices()
+        use_asio = bool(cur.driver and "asio" in cur.driver.lower())
+
+        if use_asio:
+            asio_target = output_device or input_device
+            if asio_target:
+                try:
+                    resp = await self.client.post("/audio/asio/device", json={"device": asio_target})
+                    if 200 <= resp.status_code < 300:
+                        pushed_any = True
+                    else:
+                        warnings.append(
+                            f"REW did not switch ASIO device to '{asio_target}' (HTTP {resp.status_code})."
+                        )
+                except Exception as exc:
+                    warnings.append(f"Could not push ASIO device '{asio_target}' to REW: {exc}")
+            return pushed_any, warnings
+
+        for kind, val in (("input", input_device), ("output", output_device)):
+            if not val:
+                continue
+            path = f"/audio/java/{kind}-device"
+            try:
+                resp = await self.client.post(path, json={"device": val})
+                if 200 <= resp.status_code < 300:
+                    pushed_any = True
+                else:
+                    warnings.append(f"REW did not switch {kind} device to '{val}' (HTTP {resp.status_code}).")
+            except Exception as exc:
+                warnings.append(f"Could not push {kind} device '{val}' to REW: {exc}")
+        return pushed_any, warnings
+
+    async def get_input_levels(self) -> Optional[dict[str, Any]]:
+        """Query REW's live input peak/headroom telemetry (/input-levels/last-levels, fallback /input-levels)."""
+        for path in ("/input-levels/last-levels", "/input-levels"):
+            try:
+                resp = await self._get_with_retry(path)
+                if resp.status_code == 200 and resp.content:
+                    data = resp.json()
+                    if isinstance(data, dict):
+                        return dict(data)
+            except Exception:
+                pass
+        return None
 
     # ---- RTA / Moving Mic Method (MMM) endpoints ----
 

@@ -63,6 +63,7 @@ export function Step7UnsmoothedEq({ session, useMock, onSessionUpdate, onNext }:
   const [pairTargets, setPairTargets] = useState<PairTargetsResponse | null>(null);
   const [snrResult, setSnrResult] = useState<SnrCheckResult | null>(null);
   const [safetyWarnings, setSafetyWarnings] = useState<string[]>([]);
+  const [rewFreeChecklist, setRewFreeChecklist] = useState<string | null>(null);
   const [eqWarnings, setEqWarnings] = useState<string[]>([]);
   const [batchSummary, setBatchSummary] = useState<{
     solved: number;
@@ -154,6 +155,9 @@ export function Step7UnsmoothedEq({ session, useMock, onSessionUpdate, onNext }:
         use_mock: useMock,
       });
       setSnrResult(res.snr_check || null);
+      if (res.rew_free_manual_rta_required && res.rew_free_rta_checklist) {
+        setRewFreeChecklist(res.rew_free_rta_checklist);
+      }
       if (res.safety_warnings?.length) {
         setSafetyWarnings(res.safety_warnings);
       } else if (res.wrong_speaker_suspected) {
@@ -450,6 +454,7 @@ export function Step7UnsmoothedEq({ session, useMock, onSessionUpdate, onNext }:
         </div>
 
         {err && <div className="banner danger">{err}</div>}
+        {rewFreeChecklist && <div className="banner warn">{rewFreeChecklist}</div>}
         {snrResult?.warning && <div className="banner warn">{snrResult.warning}</div>}
         {safetyWarnings.map((w, i) => (
           <div key={`s7-sw-${i}`} className="banner warn">
@@ -533,11 +538,14 @@ export function Step7UnsmoothedEq({ session, useMock, onSessionUpdate, onNext }:
                   <a className="btn sm" href={api.getChannelPeqUrl(session.session_id, result.channel_id)} download>
                     REW .txt
                   </a>
-                  <a className="btn sm" href={api.getMiniDspBiquadUrl(session.session_id, result.channel_id)} download>
-                    MiniDSP 96k
+                  <a className="btn sm" href={api.getMiniDspBiquadUrl(session.session_id, result.channel_id, 96000, "peq")} download>
+                    MiniDSP 96k PEQ
                   </a>
-                  <a className="btn sm" href={api.getHelixAfpxUrl(session.session_id, result.channel_id)} download>
-                    Helix .afpx
+                  <a className="btn sm" href={api.getHelixRewPeqUrl(session.session_id, result.channel_id)} download>
+                    Helix REQ .txt
+                  </a>
+                  <a className="btn sm" href={api.getEqualizerApoUrl(session.session_id, result.channel_id)} download>
+                    EqAPO .txt
                   </a>
                 </>
               )}

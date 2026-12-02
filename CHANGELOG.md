@@ -5,6 +5,18 @@ All notable changes to **Ultimate Tuning Tool (UTT)** are documented in this fil
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [1.4.0] - 2026-12-02
+
+### Added
+- **Equalizer APO & MiniDSP XO/APF Exports:** Added per-channel Equalizer APO `.txt` filter export plus MiniDSP `48 kHz` and `96 kHz` HPF/LPF crossover and Step 9 APF cascaded biquad banks (`minidsp_48k/`, `minidsp_96k/`).
+- **Frontend Crash Resilience & Timeout Guards:** Added React `ErrorBoundary` with plain-English recovery and client-error diagnostic beacons, startup `Retry Connection` recovery, a pause-aware 12s REW connection heartbeat, and `AbortController` timeouts (`15s` standard / `90s` captures).
+- **Playwright Chromium E2E Suite:** Added end-to-end headless browser tests covering startup error recovery, `ErrorBoundary` rendering, and the full Steps 00–10 Fresh Mode workflow.
+
+### Changed & Fixed
+- **Honest Helix DSP PC-Tool Pack (`exporter.py`, Step 10 UI):** Replaced synthetic `.afpx` XML with native per-channel **REW Generic EQ `.txt`** files and a plain-text **Helix Manual Entry Sheet** (`Helix_Manual_Entry_Sheet.txt`).
+- **Pure MiniDSP Paste Compatibility (`exporter.py`):** Stripped all `#` comment lines and `a0` terms (with negated `a1`/`a2` sign convention) from MiniDSP biquad outputs, verified numerically across LR4/LR2 crossovers and 1st/2nd-order APFs.
+- **REW v5.40+ REST & Windows Audio Hardening (`client.py`, `automation.py`, `devices.py`, `generator.py`):** Wired `/measure/sweep/configuration`, `/measure/timing`, `/audio/driver`, `/audio/sample-rate`, `/audio/asio/device`, `/audio/java/*`, and `/input-levels/last-levels` with graceful `404`/`405` fallback; skipped WASAPI Exclusive local mic-monitor collisions; added native sample-rate fallback in `TestSignalPlayer`; scoped Win32/UIA automation strictly to REW's PID (with UIPI checks and frozen `comtypes.client.gen_dir = None` safety); and surfaced an explicit REW Free manual RTA checklist when auto-configuration is unavailable.
+
 ## [1.3.2] - 2026-12-02
 
 ### Fixed

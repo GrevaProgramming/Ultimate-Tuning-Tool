@@ -35,6 +35,7 @@ from backend.acoustic.time_align import (
 )
 from backend.audio.devices import (
     apply_calibration_correction,
+    is_wasapi_exclusive_device,
     list_audio_devices,
     parse_calibration_file,
     should_apply_software_cal,
@@ -205,6 +206,8 @@ class MeasureResponse(BaseModel):
     missing_starter_hpf: bool = False
     wrong_speaker_suspected: bool = False
     safety_warnings: list[str] = Field(default_factory=list)
+    rew_free_manual_rta_required: bool = False
+    rew_free_rta_checklist: Optional[str] = None
 
 
 class SolveLowerCrossoversRequest(BaseModel):
@@ -630,13 +633,15 @@ async def _capture_channel_measurement(
             clip_check = evaluate_peak_clipping(-0.1 if req.simulate_clip else -6.5, monitored=True)
     else:
         has_sim = _has_sim_rew(request)
+        skip_local_monitor = has_sim or is_wasapi_exclusive_device(session.input_device)
         monitor = (
             MicPeakMonitor(input_device=session.input_device)
-            if (stage == TraceStage.NEARFIELD_DISTORTION and not has_sim)
+            if (stage == TraceStage.NEARFIELD_DISTORTION and not skip_local_monitor)
             else None
         )
         if monitor is not None:
             monitor.start()
+        rew_input_levels: Optional[dict[str, Any]] = None
         try:
             async with _make_rew_client(request) as client:
                 coord = SweepCoordinator(
@@ -654,6 +659,8 @@ async def _capture_channel_measurement(
                         use_acoustic_timing_ref=req.use_acoustic_timing_ref,
                     )
                 )
+                if stage == TraceStage.NEARFIELD_DISTORTION:
+                    rew_input_levels = await client.get_input_levels()
             trigger_method = result.trigger_method
         except Exception as exc:
             if monitor is not None:
@@ -661,19 +668,44 @@ async def _capture_channel_measurement(
             raise HTTPException(status_code=502, detail=f"REW capture failed: {exc}") from exc
         if monitor is not None:
             monitor.stop()
-            clip_check = monitor.result()
-        elif stage == TraceStage.NEARFIELD_DISTORTION:
-            clip_check = evaluate_peak_clipping(-6.5, monitored=True)
+            local_clip_check = monitor.result()
+        else:
+            local_clip_check = None
+
         if stage == TraceStage.NEARFIELD_DISTORTION:
             if req.simulate_clip:
                 clip_check = evaluate_peak_clipping(-0.1, monitored=True)
-            # Also honor any REW metadata headroom/clipping flags if local audio input was locked
-            raw_meta = bundle.summary.raw_metadata or {}
-            headroom = raw_meta.get("headroom_db") or raw_meta.get("inputHeadroomDb")
-            if raw_meta.get("clipped") is True:
-                clip_check = evaluate_peak_clipping(0.0, monitored=True)
-            elif isinstance(headroom, (int, float)) and float(headroom) <= abs(CLIP_THRESHOLD_DBFS):
-                clip_check = evaluate_peak_clipping(-float(headroom), monitored=True)
+            else:
+                # Prefer REW's own measurement peak/headroom telemetry (avoids WASAPI Exclusive collision)
+                raw_meta = bundle.summary.raw_metadata or {}
+                headroom = raw_meta.get("headroom_db") or raw_meta.get("inputHeadroomDb")
+                rew_clipped = raw_meta.get("clipped")
+                if rew_clipped is None and rew_input_levels:
+                    rew_clipped = rew_input_levels.get("clipped")
+                    if headroom is None:
+                        headroom = rew_input_levels.get("headroomDb") or rew_input_levels.get("headroom_db")
+
+                if rew_clipped is True:
+                    clip_check = evaluate_peak_clipping(0.0, monitored=True)
+                elif isinstance(headroom, (int, float)) and float(headroom) <= abs(CLIP_THRESHOLD_DBFS):
+                    clip_check = evaluate_peak_clipping(-float(headroom), monitored=True)
+                elif isinstance(headroom, (int, float)):
+                    clip_check = evaluate_peak_clipping(-float(headroom), monitored=True)
+                elif rew_input_levels and isinstance(rew_input_levels.get("inputPeakDbfs"), (int, float)):
+                    clip_check = evaluate_peak_clipping(float(rew_input_levels["inputPeakDbfs"]), monitored=True)
+                elif local_clip_check is not None:
+                    clip_check = local_clip_check
+                elif has_sim:
+                    clip_check = evaluate_peak_clipping(-6.5, monitored=True)
+                else:
+                    clip_check = evaluate_peak_clipping(
+                        None,
+                        monitored=False,
+                        warning=(
+                            "Skipped concurrent local mic monitor to avoid WASAPI Exclusive collision — "
+                            "confirm REW showed no input clipping."
+                        ),
+                    )
 
     # Automatic rejection + backoff persistence if near-field sweep clipped the microphone
     if stage == TraceStage.NEARFIELD_DISTORTION and clip_check is not None and clip_check.clipped:
@@ -1089,6 +1121,16 @@ async def update_topology(
         record_change_and_flag_downstream(
             session, "lower_crossovers", detail=f"Topology changed to {payload.topology_preset}"
         )
+    if payload.input_device or payload.output_device:
+        try:
+            async with _make_rew_client(request, timeout=2.5) as client:
+                await client.set_active_audio_devices(
+                    input_device=payload.input_device,
+                    output_device=payload.output_device,
+                )
+        except Exception:
+            pass
+
     if 1 not in session.completed_steps:
         session.completed_steps.append(1)
     session.current_step = max(session.current_step, 2)
@@ -1167,6 +1209,8 @@ async def measure_ambient_baseline(
         fr_points=len(bundle.frequency_response.frequencies_hz) if bundle.frequency_response else 0,
         peak_time_ms=None,
         snr_check=None,
+        rew_free_manual_rta_required=False if payload.use_mock else result.rew_free_manual_rta_required,
+        rew_free_rta_checklist=None if payload.use_mock else result.rew_free_rta_checklist,
     )
 
 
@@ -1287,6 +1331,8 @@ async def measure_raw_driver(
         snr_check=snr_check,
         wrong_speaker_suspected=safety_rep.wrong_speaker_suspected if safety_rep else False,
         safety_warnings=list(safety_rep.warnings) if safety_rep else [],
+        rew_free_manual_rta_required=False if payload.use_mock else result.rew_free_manual_rta_required,
+        rew_free_rta_checklist=None if payload.use_mock else result.rew_free_rta_checklist,
     )
 
 

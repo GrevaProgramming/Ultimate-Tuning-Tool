@@ -60,6 +60,7 @@ export function Step6TargetAndMmm({ session, useMock, onSessionUpdate, onNext }:
   const [measuringId, setMeasuringId] = useState<string | null>(null);
   const [snrResult, setSnrResult] = useState<SnrCheckResult | null>(null);
   const [safetyWarnings, setSafetyWarnings] = useState<string[]>([]);
+  const [rewFreeChecklist, setRewFreeChecklist] = useState<string | null>(null);
   const [lpfCard, setLpfCard] = useState<DspInstructionCard | null>(null);
   const [lpfPlots, setLpfPlots] = useState<Array<{ channel_id: string; plot: CrossoverPlotData }>>([]);
   const [lpfSlopeStatus, setLpfSlopeStatus] = useState<Record<string, string>>({});
@@ -143,6 +144,9 @@ export function Step6TargetAndMmm({ session, useMock, onSessionUpdate, onNext }:
         use_mock: useMock,
       });
       setSnrResult(res.snr_check || null);
+      if (res.rew_free_manual_rta_required && res.rew_free_rta_checklist) {
+        setRewFreeChecklist(res.rew_free_rta_checklist);
+      }
       if (res.safety_warnings?.length) {
         setSafetyWarnings(res.safety_warnings);
       } else if (res.wrong_speaker_suspected) {
@@ -287,6 +291,7 @@ export function Step6TargetAndMmm({ session, useMock, onSessionUpdate, onNext }:
         }
       >
         {err && <div className="banner danger">{err}</div>}
+        {rewFreeChecklist && <div className="banner warn">{rewFreeChecklist}</div>}
         {snrResult?.warning && <div className="banner warn">{snrResult.warning}</div>}
         {safetyWarnings.map((w, i) => (
           <div key={`s6-sw-${i}`} className="banner warn">

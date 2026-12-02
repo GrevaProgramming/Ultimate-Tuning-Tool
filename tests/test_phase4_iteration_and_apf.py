@@ -178,6 +178,23 @@ def test_phase4_iteration_summary_compare_and_apf_routes(monkeypatch, tmp_path: 
     peq_zip = client.get(f"/api/sessions/{sid}/export/peq-zip")
     assert peq_zip.status_code == 200
     assert peq_zip.headers["content-type"] == "application/zip"
+    import io, zipfile
+    with zipfile.ZipFile(io.BytesIO(peq_zip.content), "r") as zf:
+        znames = zf.namelist()
+        assert not any(n.endswith(".afpx") for n in znames)
+        assert "helix_dsp_pc_tool/Helix_Manual_Entry_Sheet.txt" in znames
+        assert "helix_dsp_pc_tool/FL_Midbass_REW_PEQ.txt" in znames
+        assert "equalizer_apo/FL_Midbass_EQAPO.txt" in znames
+        assert "minidsp_96k/FL_Midbass_peq.txt" in znames
+        assert "minidsp_96k/FL_Midbass_xo_apf.txt" in znames
+        mini_peq_txt = zf.read("minidsp_96k/FL_Midbass_peq.txt").decode("utf-8")
+        mini_xo_txt = zf.read("minidsp_96k/FL_Midbass_xo_apf.txt").decode("utf-8")
+        assert "#" not in mini_peq_txt and "a0=" not in mini_peq_txt
+        assert "#" not in mini_xo_txt and "a0=" not in mini_xo_txt
+        eqapo_txt = zf.read("equalizer_apo/FL_Midbass_EQAPO.txt").decode("utf-8")
+        assert "Filter: ON PK Fc" in eqapo_txt
+        helix_sheet_txt = zf.read("helix_dsp_pc_tool/Helix_Manual_Entry_Sheet.txt").decode("utf-8")
+        assert "FL_Midbass_REW_PEQ.txt" in helix_sheet_txt
 
     sheet = client.get(f"/api/sessions/{sid}/export/tuning-sheet")
     assert sheet.status_code == 200

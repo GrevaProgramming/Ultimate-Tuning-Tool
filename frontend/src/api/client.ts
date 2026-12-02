@@ -151,6 +151,15 @@ export interface RewDetectionStatus {
   prompt_message: string | null;
 }
 
+export interface RewAudioDevicesStatus {
+  reachable: boolean;
+  driver: string | null;
+  input_device: string | null;
+  output_device: string | null;
+  sample_rate_hz: number | null;
+  detail: string | null;
+}
+
 export interface RewInstallProgress {
   state: "idle" | "downloading" | "installing" | "done" | "error";
   progress_pct: number;
@@ -427,6 +436,8 @@ export interface FullSystemVerifyResponse {
   crossover_warnings: string[];
   lr_balance_warnings: string[];
   snr_check?: SnrCheckResult | null;
+  rew_free_manual_rta_required?: boolean;
+  rew_free_rta_checklist?: string | null;
   session: TuningSession;
 }
 
@@ -569,26 +580,95 @@ export interface SolveApfResponse {
   session: TuningSession;
 }
 
-async function apiFetch<T>(url: string, init?: RequestInit): Promise<T> {
-  const resp = await fetch(url, {
-    headers: { "Content-Type": "application/json" },
-    ...init,
-  });
-  if (!resp.ok) {
-    let msg = `HTTP ${resp.status}`;
-    try {
-      const data = await resp.json();
-      msg = data.detail || JSON.stringify(data);
-    } catch {
-      msg = await resp.text();
-    }
-    throw new Error(msg);
+type ApiFetchInit = RequestInit & {
+  timeoutMs?: number;
+};
+
+let activeCaptureRequests = 0;
+
+export function hasActiveCaptureRequests(): boolean {
+  return activeCaptureRequests > 0;
+}
+
+function _isCaptureRequest(url: string): boolean {
+  return url.includes("/measure/") || url.includes("/verify/");
+}
+
+function _defaultTimeoutMs(url: string): number {
+  if (
+    url.includes("/measure/") ||
+    url.includes("/verify/") ||
+    url.includes("/rew/launch") ||
+    url.includes("/rew/auto-install") ||
+    url.includes("/app/update-install")
+  ) {
+    return 90_000;
   }
-  return (await resp.json()) as T;
+  return 15_000;
+}
+
+async function apiFetch<T>(url: string, init?: ApiFetchInit): Promise<T> {
+  const { timeoutMs, signal: externalSignal, ...rest } = init || {};
+  const effectiveTimeoutMs = timeoutMs ?? _defaultTimeoutMs(url);
+  const controller = new AbortController();
+  const isCapture = _isCaptureRequest(url);
+  if (isCapture) {
+    activeCaptureRequests += 1;
+  }
+  let timedOut = false;
+
+  const onExternalAbort = () => controller.abort();
+  if (externalSignal) {
+    if (externalSignal.aborted) {
+      controller.abort();
+    } else {
+      externalSignal.addEventListener("abort", onExternalAbort, { once: true });
+    }
+  }
+
+  const timer = window.setTimeout(() => {
+    timedOut = true;
+    controller.abort();
+  }, effectiveTimeoutMs);
+
+  try {
+    const resp = await fetch(url, {
+      headers: { "Content-Type": "application/json" },
+      ...rest,
+      signal: controller.signal,
+    });
+    if (!resp.ok) {
+      let msg = `HTTP ${resp.status}`;
+      try {
+        const data = await resp.json();
+        msg = data.detail || JSON.stringify(data);
+      } catch {
+        msg = await resp.text();
+      }
+      throw new Error(msg);
+    }
+    return (await resp.json()) as T;
+  } catch (err) {
+    if (timedOut) {
+      throw new Error(
+        `Request timed out after ${Math.round(effectiveTimeoutMs / 1000)}s — check REW and retry.`
+      );
+    }
+    throw err;
+  } finally {
+    if (isCapture) {
+      activeCaptureRequests = Math.max(0, activeCaptureRequests - 1);
+    }
+    window.clearTimeout(timer);
+    if (externalSignal) {
+      externalSignal.removeEventListener("abort", onExternalAbort);
+    }
+  }
 }
 
 export const api = {
-  getRewStatus: () => apiFetch<RewDetectionStatus>("/api/rew/status"),
+  getRewStatus: (signal?: AbortSignal) => apiFetch<RewDetectionStatus>("/api/rew/status", { signal }),
+  getRewAudioDevices: () => apiFetch<RewAudioDevicesStatus>("/api/rew/audio-devices"),
   setRewPath: (executable_path: string) =>
     apiFetch<RewDetectionStatus>("/api/rew/path", {
       method: "POST",
@@ -698,6 +778,8 @@ export const api = {
       trigger_method: string;
       fr_points: number;
       snr_check?: SnrCheckResult | null;
+      rew_free_manual_rta_required?: boolean;
+      rew_free_rta_checklist?: string | null;
     }>(`/api/sessions/${sessionId}/measure/ambient`, {
       method: "POST",
       body: JSON.stringify(payload),
@@ -725,6 +807,8 @@ export const api = {
       snr_check?: SnrCheckResult | null;
       wrong_speaker_suspected?: boolean;
       safety_warnings?: string[];
+      rew_free_manual_rta_required?: boolean;
+      rew_free_rta_checklist?: string | null;
     }>(`/api/sessions/${sessionId}/measure/raw`, {
       method: "POST",
       body: JSON.stringify({ ...payload, crossovers_active: false }),
@@ -920,6 +1004,8 @@ export const api = {
       snr_check?: SnrCheckResult | null;
       wrong_speaker_suspected?: boolean;
       safety_warnings?: string[];
+      rew_free_manual_rta_required?: boolean;
+      rew_free_rta_checklist?: string | null;
     }>(`/api/sessions/${sessionId}/measure/mmm`, { method: "POST", body: JSON.stringify(payload) }),
   resetChannelMmmTraces: (sessionId: string, channelId: string) =>
     apiFetch<{ deleted_count: number; channel_id: string; session: TuningSession }>(
@@ -1056,10 +1142,13 @@ export const api = {
     }>(`/api/sessions/${sessionId}/headroom/apply-trim`, { method: "POST" }),
   getChannelPeqUrl: (sessionId: string, channelId: string) =>
     `/api/sessions/${sessionId}/export/peq/${encodeURIComponent(channelId)}`,
-  getMiniDspBiquadUrl: (sessionId: string, channelId: string, sampleRate = 96000) =>
-    `/api/sessions/${sessionId}/export/minidsp/${encodeURIComponent(channelId)}?sample_rate=${sampleRate}`,
-  getHelixAfpxUrl: (sessionId: string, channelId: string) =>
+  getMiniDspBiquadUrl: (sessionId: string, channelId: string, sampleRate = 96000, bank: "peq" | "xo_apf" = "peq") =>
+    `/api/sessions/${sessionId}/export/minidsp/${encodeURIComponent(channelId)}?sample_rate=${sampleRate}&bank=${bank}`,
+  getHelixRewPeqUrl: (sessionId: string, channelId: string) =>
     `/api/sessions/${sessionId}/export/helix/${encodeURIComponent(channelId)}`,
+  getHelixManualSheetUrl: (sessionId: string) => `/api/sessions/${sessionId}/export/helix-sheet`,
+  getEqualizerApoUrl: (sessionId: string, channelId: string) =>
+    `/api/sessions/${sessionId}/export/equalizer-apo/${encodeURIComponent(channelId)}`,
   getAllPeqZipUrl: (sessionId: string) => `/api/sessions/${sessionId}/export/peq-zip`,
   getSessionBackupUrl: (sessionId: string) => `/api/sessions/${sessionId}/backup`,
   importSessionBackup: (filename: string, content_base64: string) =>

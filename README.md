@@ -21,7 +21,7 @@
 
 ## Quick Start
 
-1. Download **`UTT-Setup-1.3.2.exe`** from **[Releases](https://github.com/GrevaProgramming/Ultimate-Tuning-Tool/releases/latest)** and run the installer.
+1. Download **`UTT-Setup-1.4.0.exe`** from **[Releases](https://github.com/GrevaProgramming/Ultimate-Tuning-Tool/releases/latest)** and run the installer.
 2. Open **UTT** — if you don't have Room EQ Wizard yet, click **Auto-Install REW (1-Click)** inside the app (works with both REW Free and Pro).
 3. Plug in your USB mic, load its 90° calibration file, and follow the steps. Built-in auto-updates keep you current.
 
@@ -34,7 +34,7 @@
 - **Smarter EQ, no clipping:** Averages multiple mic sweeps, ignores unfixable cabin dips so it won't waste headroom, checks for digital clipping with a 1-click fix, and includes 7 popular target curves (Audiofrog, ResoNix, Jazzi, Harman, RAW-Cat, Half-Whitledge) plus custom imports.
 - **Up-front bass without phase math:** The Sub-to-Midbass Wizard walks you through delay and polarity checks so your sub blends right into the front stage—no messy phase graphs required.
 - **Built for real-world tweaking:** Start fresh or load an existing DSP tune in Iterate Mode, save before/after snapshots in the Preset Vault, and use the **"Something doesn't sound right?"** troubleshooter when you want to dial in a specific fix.
-- **Ready for your DSP:** Exports directly to **REW Generic PEQ (`.txt`)**, **MiniDSP Biquads (`48/96 kHz`)**, and **Helix DSP (`.afpx`)**, plus full-car `.zip` packs, printable tuning sheets, and portable `.utt.zip` car backups.
+- **Ready for your DSP:** Exports directly to **REW Generic PEQ (`.txt`)**, paste-ready **MiniDSP Biquads (`48/96 kHz` PEQ + XO/APF)**, **Helix DSP PC-Tool Pack** (`REW_PEQ.txt` + manual setup sheet), and **Equalizer APO (`.txt`)**, plus full-car `.zip` packs, printable tuning sheets, and portable `.utt.zip` car backups.
 
 ---
 

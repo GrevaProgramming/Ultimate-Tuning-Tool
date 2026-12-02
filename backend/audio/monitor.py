@@ -28,6 +28,7 @@ def evaluate_peak_clipping(
     peak_dbfs: Optional[float],
     monitored: bool = True,
     threshold_dbfs: float = CLIP_THRESHOLD_DBFS,
+    warning: Optional[str] = None,
 ) -> MicClipCheckResult:
     """Evaluate measured input peak (dBFS) against the clipping threshold."""
     if not monitored or peak_dbfs is None or not math.isfinite(peak_dbfs):
@@ -36,7 +37,7 @@ def evaluate_peak_clipping(
             peak_dbfs=None,
             clipped=False,
             threshold_dbfs=float(threshold_dbfs),
-            warning=None,
+            warning=warning,
         )
 
     clipped = float(peak_dbfs) >= float(threshold_dbfs)
@@ -45,7 +46,7 @@ def evaluate_peak_clipping(
         peak_dbfs=round(float(peak_dbfs), 2),
         clipped=clipped,
         threshold_dbfs=float(threshold_dbfs),
-        warning=MIC_CLIP_WARNING if clipped else None,
+        warning=MIC_CLIP_WARNING if clipped else warning,
     )
 
 
@@ -126,6 +127,14 @@ class MicPeakMonitor:
             peak_lin = self._max_abs
             monitored = self._monitored
         if not monitored:
-            return evaluate_peak_clipping(None, monitored=False, threshold_dbfs=self.threshold_dbfs)
+            return evaluate_peak_clipping(
+                None,
+                monitored=False,
+                threshold_dbfs=self.threshold_dbfs,
+                warning=(
+                    "Local mic clip monitor could not open the microphone stream "
+                    "(likely held by REW WASAPI Exclusive) — watch REW's own input meter/clip indicator."
+                ),
+            )
         peak_db = 20.0 * math.log10(peak_lin) if peak_lin > 1e-12 else -120.0
         return evaluate_peak_clipping(peak_db, monitored=True, threshold_dbfs=self.threshold_dbfs)
