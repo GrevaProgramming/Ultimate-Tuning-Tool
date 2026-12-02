@@ -119,9 +119,15 @@ def _evaluate_candidate_delay_and_polarity(
     phase_b_deg: np.ndarray,
     delay_range_ms: float = 0.5,
     steps: int = 41,
+    weights: Optional[np.ndarray] = None,
 ) -> tuple[bool, float, float, float]:
-    """Find polarity flip + fine delay offset (ms) on channel B that minimizes |phase_A - phase_B|."""
-    diff_before = float(np.mean(np.abs(_wrap_deg(phase_a_deg - phase_b_deg))))
+    """Find polarity flip + fine delay offset (ms) on channel B that minimizes weighted |phase_A - phase_B|."""
+    if weights is not None and len(weights) == len(freqs) and float(np.sum(weights)) > 0.0:
+        w = weights / float(np.sum(weights))
+    else:
+        w = np.full_like(freqs, 1.0 / max(len(freqs), 1), dtype=np.float64)
+
+    diff_before = float(np.sum(w * np.abs(_wrap_deg(phase_a_deg - phase_b_deg))))
     best_err = diff_before
     best_invert = False
     best_delay = 0.0
@@ -133,7 +139,7 @@ def _evaluate_candidate_delay_and_polarity(
             # Delay shifts phase by -360 * f * delay_s
             shift_deg = -360.0 * freqs * (d_ms / 1000.0)
             b_adj = phase_b_deg + pol_offset + shift_deg
-            err = float(np.mean(np.abs(_wrap_deg(phase_a_deg - b_adj))))
+            err = float(np.sum(w * np.abs(_wrap_deg(phase_a_deg - b_adj))))
             if err < best_err - 0.5:
                 best_err = err
                 best_invert = invert
@@ -239,13 +245,13 @@ def detect_geometric_crossover_null(
     for idx in in_band[::step]:
         fc = float(f[idx])
         c_mask = (f >= fc * 0.94) & (f <= fc * 1.06)
-        l_mask = (f >= fc / 1.48) & (f <= fc / 1.25)
-        r_mask = (f >= fc * 1.25) & (f <= fc * 1.48)
+        l_mask = (f >= fc / 1.85) & (f <= fc / 1.22)
+        r_mask = (f >= fc * 1.22) & (f <= fc * 1.85)
         if not (np.any(c_mask) and np.any(l_mask) and np.any(r_mask)):
             continue
         m_c = float(np.median(m_comp[c_mask]))
-        m_l = float(np.median(m_comp[l_mask]))
-        m_r = float(np.median(m_comp[r_mask]))
+        m_l = float(np.percentile(m_comp[l_mask], 80))
+        m_r = float(np.percentile(m_comp[r_mask], 80))
         if min(m_l, m_r) - m_c < 4.0:
             continue
         bridge = 0.5 * (m_l + m_r)
@@ -331,10 +337,15 @@ def solve_inter_pair_phase(
             f"try shifting the crossover frequency up or down."
         )
 
+    # Weight phase error by joint magnitude (clamped so collapsed nulls are down-weighted and peaks don't dominate)
+    joint_mag = np.sqrt(np.maximum(m_lo * m_hi, 1e-12))
+    med_mag = max(float(np.median(joint_mag)), 1e-6)
+    mag_weights = np.clip(joint_mag / med_mag, 0.05, 1.5)
+
     # Allow wider delay window (half-period at low crossover frequencies, capped at 6 ms)
     max_delay = min(6.0, max(0.5, 500.0 / max(crossover_hz, 40.0)))
     invert, delay_ms, err_before, err_after = _evaluate_candidate_delay_and_polarity(
-        grid, p_hi, p_lo, delay_range_ms=max_delay, steps=61
+        grid, p_hi, p_lo, delay_range_ms=max_delay, steps=61, weights=mag_weights
     )
 
     z_lo_before = m_lo * np.exp(1j * np.deg2rad(p_lo))

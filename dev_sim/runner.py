@@ -219,12 +219,58 @@ def generate_fuzz_scenarios(count: int, seed: int = 42) -> list[SimScenarioConfi
             if noise_floor <= 55.0:
                 expected["expect_geometric_xo_null"] = True
 
-        # Non-minimum-phase multi-wrap APF chaos (~25%)
+        # Non-minimum-phase multi-wrap APF chaos (~25%) vs clean fixable APF mismatch (~15%)
         apf_chaos_chs: list[str] = []
+        apf_fix_ch: Optional[str] = None
+        apf_fix_fc = 850.0
         if rng.random() < 0.25 and drivers:
             chaos_drv = next((d for d in drivers if d.side == "left"), drivers[0])
             apf_chaos_chs.append(chaos_drv.channel_id)
             expected["expect_apf_no_harm"] = True
+        elif rng.random() < 0.30 and drivers:
+            fix_drv = next(
+                (d for d in drivers if d.driver_type == "midrange" and d.side == "right"),
+                None,
+            )
+            if fix_drv is not None:
+                apf_fix_ch = fix_drv.channel_id
+                apf_fix_fc = round(rng.uniform(600.0, 1400.0), 0)
+            else:
+                fix_mb = next(
+                    (d for d in drivers if d.driver_type == "midbass" and d.side == "right"),
+                    None,
+                )
+                if fix_mb is not None:
+                    apf_fix_ch = fix_mb.channel_id
+                    apf_fix_fc = round(rng.uniform(240.0, 480.0), 0)
+
+        # Asymmetric single-side L/R door null (~25%)
+        if rng.random() < 0.25 and drivers:
+            asym_mb = next((d for d in drivers if d.driver_type == "midbass" and d.side == "left"), None)
+            if asym_mb is not None:
+                asym_hz = round(rng.uniform(140.0, 320.0), 1)
+                nulls.append(
+                    CabinNullSpec(
+                        freq_hz=asym_hz,
+                        depth_db=round(rng.uniform(15.0, 20.0), 1),
+                        bandwidth_hz=round(asym_hz / 16.0, 1),
+                        channel_ids=[asym_mb.channel_id],
+                    )
+                )
+
+        # Windshield/dash comb filtering (~20%)
+        comb_ms: Optional[float] = None
+        comb_chs: list[str] = []
+        if rng.random() < 0.20:
+            comb_ms = round(rng.uniform(0.75, 1.35), 2)
+            comb_chs = [d.channel_id for d in drivers if d.driver_type in ("tweeter", "midrange")]
+
+        # Subwoofer cabin mode + adjacent trunk cancellation (~25% of sub scenarios)
+        sub_mode_hz: Optional[float] = None
+        sub_mode_gain = 11.5
+        if any(d.driver_type == "subwoofer" for d in drivers) and rng.random() < 0.25:
+            sub_mode_hz = round(rng.uniform(38.0, 50.0), 1)
+            sub_mode_gain = round(rng.uniform(9.5, 13.0), 1)
 
         # Staged REW handshake chaos & transient GET timeout/disconnect (~25%)
         rew_handshake_chaos = rng.random() < 0.25
@@ -290,6 +336,12 @@ def generate_fuzz_scenarios(count: int, seed: int = 42) -> list[SimScenarioConfi
                     nulls=nulls,
                     reflection_spikes=spikes,
                     apf_phase_chaos_channels=apf_chaos_chs,
+                    comb_filter_delay_ms=comb_ms,
+                    comb_filter_channels=comb_chs,
+                    sub_cabin_mode_hz=sub_mode_hz,
+                    sub_cabin_mode_gain_db=sub_mode_gain,
+                    apf_fixable_shift_channel=apf_fix_ch,
+                    apf_fixable_shift_fc_hz=apf_fix_fc,
                 ),
                 dsp_constraints=quant,
                 trace_overrides=overrides,
@@ -314,6 +366,10 @@ async def _run_scenario_inside_app(scenario: SimScenarioConfig) -> GradeReport:
         "guardrail_422_count": 0,
         "idempotency_checks": {},
         "snr_warnings_count": 0,
+        "comb_filter_active": bool(scenario.cabin.comb_filter_delay_ms),
+        "sub_mode_notch_active": bool(scenario.cabin.sub_cabin_mode_hz),
+        "apf_fixable_active": bool(scenario.cabin.apf_fixable_shift_channel),
+        "asymmetric_null_active": any(bool(n.channel_ids) for n in scenario.cabin.nulls),
     }
     current_step = "init_reset"
     session_data: Optional[dict[str, Any]] = None
@@ -1113,11 +1169,34 @@ async def run_scenarios(scenarios: list[SimScenarioConfig]) -> BatchGradeReport:
     for sc in scenarios:
         results.append(await _run_scenario_inside_app(sc))
     passed = sum(1 for r in results if r.passed)
+    summary_keys = (
+        "comb_filter_active",
+        "sub_mode_notch_active",
+        "apf_fixable_active",
+        "asymmetric_null_active",
+        "geometric_xo_null_detected",
+        "rew_handshake_recovered",
+        "cal_rejected_invalid",
+        "double_cal_prevented",
+        "bumped_mic_spike_sanitized",
+        "wrong_speaker_detected",
+        "missing_starter_hpf_detected",
+        "sub_align_converged",
+        "mic_levels_solved",
+    )
+    edge_case_summary = {
+        k: sum(1 for r in results if bool(r.metrics.get(k)))
+        for k in summary_keys
+    }
+    edge_case_summary["apf_beneficial_scenarios"] = sum(
+        1 for r in results if (r.metrics.get("apf_beneficial_count") or 0) > 0
+    )
     return BatchGradeReport(
         total=len(results),
         passed_count=passed,
         failed_count=len(results) - passed,
         duration_ms=round((time.perf_counter() - t0) * 1000.0, 2),
+        edge_case_summary=edge_case_summary,
         results=results,
     )
 

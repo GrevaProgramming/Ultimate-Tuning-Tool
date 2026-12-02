@@ -345,30 +345,51 @@ class VirtualCar:
         for null in self.cabin.nulls:
             if null.channel_ids and driver.channel_id not in null.channel_ids:
                 continue
-            dip = -abs(null.depth_db) * np.exp(-0.5 * ((freqs - null.freq_hz) / max(null.bandwidth_hz, 2.0)) ** 2)
-            cabin_db += dip
-            # Non-minimum-phase phase anomaly around cancellation null
-            non_min_phase_deg += -45.0 * np.exp(-0.5 * ((freqs - null.freq_hz) / max(null.bandwidth_hz, 2.0)) ** 2)
+            dip_shape = np.exp(-0.5 * ((freqs - null.freq_hz) / max(null.bandwidth_hz, 2.0)) ** 2)
+            cabin_db += -abs(null.depth_db) * dip_shape
+            # Non-minimum-phase phase anomaly around cancellation null (sharp ~170 deg jump for deep >=16 dB nulls)
+            phase_jump_deg = -170.0 if abs(null.depth_db) >= 16.0 else -45.0
+            non_min_phase_deg += phase_jump_deg * dip_shape
 
         for spike in self.cabin.reflection_spikes:
             if spike.channel_ids and driver.channel_id not in spike.channel_ids:
                 continue
             cabin_db += spike.gain_db * np.exp(-0.5 * ((freqs - spike.freq_hz) / max(spike.bandwidth_hz, 2.0)) ** 2)
 
+        if driver.driver_type == "subwoofer" and self.cabin.sub_cabin_mode_hz:
+            m_hz = float(self.cabin.sub_cabin_mode_hz)
+            m_bw = max(3.5, m_hz * 0.10)
+            cabin_db += float(self.cabin.sub_cabin_mode_gain_db) * np.exp(-0.5 * ((freqs - m_hz) / m_bw) ** 2)
+            notch_hz = min(115.0, m_hz * 1.65)
+            cabin_db += -15.5 * np.exp(-0.5 * ((freqs - notch_hz) / 4.0) ** 2)
+
         if driver.channel_id in self.cabin.apf_phase_chaos_channels:
             # Multi-wrap non-minimum-phase cabin reflections that 1st/2nd-order APFs cannot improve
             logf = np.log2(np.maximum(freqs, 20.0) / 100.0)
             non_min_phase_deg += 155.0 * np.sin(3.4 * logf) + 115.0 * np.cos(8.7 * logf)
+        elif self.cabin.apf_fixable_shift_channel == driver.channel_id:
+            # Clean 2nd-order L/R all-pass asymmetry (fixable by Step 9 APF optimizer)
+            non_min_phase_deg += second_order_apf_phase_deg(freqs, self.cabin.apf_fixable_shift_fc_hz, 0.9)
 
         total_db = driver.sensitivity_db + lf_db + hf_db + breakup_db + cabin_db
         mag = np.power(10.0, total_db / 20.0)
 
-        # Minimum-phase approximation from natural slopes + localized non-min-phase null glitch
+        # Minimum-phase approximation from natural slopes + localized non-min-phase null/APF effects
         nat_lp = _crossover_tf(freqs, driver.natural_hf_hz, "BW12", is_hpf=False)
         nat_hp = _crossover_tf(freqs, driver.natural_lf_hz, "BW12", is_hpf=True)
         nat_phase = np.exp(1j * (np.angle(nat_lp * nat_hp) + np.deg2rad(non_min_phase_deg)))
         pol = -1.0 if driver.polarity_inverted else 1.0
-        return pol * mag * nat_phase
+        h_out = pol * mag * nat_phase
+
+        # Windshield/dash comb filtering above ~1.1 kHz
+        comb_ms = self.cabin.comb_filter_delay_ms
+        if comb_ms and comb_ms > 0.0 and driver.driver_type in ("tweeter", "midrange"):
+            if not self.cabin.comb_filter_channels or driver.channel_id in self.cabin.comb_filter_channels:
+                w_hf = 1.0 / (1.0 + np.power(1100.0 / np.maximum(freqs, 20.0), 4))
+                h_comb = 1.0 + 0.50 * np.exp(-1j * 2.0 * math.pi * freqs * (comb_ms / 1000.0))
+                h_out = h_out * ((1.0 - w_hf) + w_hf * h_comb)
+
+        return h_out
 
     def _dsp_complex(
         self,

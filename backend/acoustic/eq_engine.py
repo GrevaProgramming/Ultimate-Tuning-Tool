@@ -179,12 +179,17 @@ def compute_weakest_speaker_target_shift(
         if hi <= lo * 1.15:
             lo, hi = max(20.0, float(rf[0])), min(20000.0, float(rf[-1]))
         grid = np.geomspace(lo, hi, 96)
-        smooth = fractional_octave_smooth(grid, np.interp(grid, rf, rm), 1.0 / 3.0)
+        raw_interp = np.interp(grid, rf, rm)
+        smooth = fractional_octave_smooth(grid, raw_interp, 1.0 / 3.0)
         rel_target = np.asarray(
             evaluate_target_curve(target_curve_id, grid.tolist(), custom_curve=custom_target_curve),
             dtype=np.float64,
         )
-        diff = smooth - rel_target
+        # Exclude narrow cancellation notches so single-driver nulls don't drag the car's target anchor down
+        valid_mask = (raw_interp - smooth) > -4.5
+        if int(np.sum(valid_mask)) < 16:
+            valid_mask = np.ones_like(grid, dtype=bool)
+        diff = (smooth - rel_target)[valid_mask]
         med_offset = float(np.median(diff))
         p30_offset = float(np.percentile(diff, 30)) + min(float(max_boost_db), 3.0) * 0.35
         per_channel_median[ch_id] = round(med_offset, 2)
@@ -330,6 +335,22 @@ def _detect_nulls_and_spikes(
                     reason=f"Narrow reflection peak (+{prom:.1f} dB vs smoothed) — surgical cut Q={q_val}",
                 )
             )
+
+    # Suppress windshield/dash comb-filter tooth chasing above 1.2 kHz:
+    # Periodic HF reflections create >=3 tightly-packed alternating moderate peaks & deep notches.
+    hf_nulls = [n for n in nulls if n.center_hz >= 1200.0]
+    hf_mod_spikes = [s for s in spikes if s.freq_hz >= 1200.0 and s.prominence_db < 6.5]
+    if len(hf_nulls) >= 2 and len(hf_mod_spikes) >= 3:
+        comb_freqs: set[float] = set()
+        for s in hf_mod_spikes:
+            has_close_peer = any(
+                other is not s and abs(np.log2(s.freq_hz / other.freq_hz)) <= 0.75
+                for other in hf_mod_spikes
+            )
+            if has_close_peer:
+                comb_freqs.add(s.freq_hz)
+        if len(comb_freqs) >= 3:
+            spikes = [s for s in spikes if s.freq_hz not in comb_freqs]
 
     spikes.sort(key=lambda s: -s.prominence_db)
     return nulls, spikes

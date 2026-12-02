@@ -56,6 +56,12 @@ class CabinAcousticsSpec(BaseModel):
     blurred_impulse_channels: list[str] = Field(default_factory=list)
     double_peak_impulse_channels: list[str] = Field(default_factory=list)
     apf_phase_chaos_channels: list[str] = Field(default_factory=list)
+    comb_filter_delay_ms: Optional[float] = None
+    comb_filter_channels: list[str] = Field(default_factory=list)
+    sub_cabin_mode_hz: Optional[float] = None
+    sub_cabin_mode_gain_db: float = 11.5
+    apf_fixable_shift_channel: Optional[str] = None
+    apf_fixable_shift_fc_hz: float = 850.0
 
 
 class DspConstraintSpec(BaseModel):

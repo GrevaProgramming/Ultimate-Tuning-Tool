@@ -5,6 +5,18 @@ All notable changes to **Ultimate Tuning Tool (UTT)** are documented in this fil
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [1.3.2] - 2026-12-02
+
+### Fixed
+- **EQ Comb-Filter Tooth Chasing (`eq_engine.py`):** Stopped Step 7 EQ from placing surgical cuts on clustered high-frequency comb-filter teeth so it smooths the overall tonal envelope instead.
+- **Asymmetric Null Target Anchoring (`eq_engine.py`):** Excluded narrow cancellation nulls from weakest-speaker target anchoring (`compute_weakest_speaker_target_shift`) so an asymmetric single-side door null cannot drag down the system target.
+- **Magnitude-Weighted Crossover Phase Scoring (`phase.py`):** Added magnitude weighting to Step 8 inter-pair phase scoring so collapsed null bins and high-Q resonance spikes cannot pull delay or polarity solutions.
+- **Adjacent-Null Crossover Shoulder Hardening (`phase.py`):** Widened `detect_geometric_crossover_null` shoulder windows to `[fc/1.85 .. fc/1.22]` and `[fc*1.22 .. fc*1.85]` using the 80th percentile so adjacent secondary nulls do not mask crossover nulls.
+
+### Testing & `dev_sim/`
+- Added the 10-case `tests/test_null_resonance_premortem.py` deterministic torture suite covering comb filtering, resonance–null dipoles, asymmetric L/R nulls, wide shallow dips vs. narrow deep nulls, subwoofer cabin mode + trunk cancellation, and Phase/APF edge cases.
+- Expanded `dev_sim/` (`faults.py`, `virtual_car.py`, `grader.py`, `runner.py`) with comb filtering, subwoofer cabin modes, fixable L/R APF shifts, and native `BatchGradeReport.edge_case_summary` reporting (`91/91` pytest, `9/9` built-in scenarios, `50/50` `seed=2026` fuzz passing with `0%` geometric-null false positives and `0` APF chaos overlap).
+
 ## [1.3.1] - 2026-12-01
 
 ### Added

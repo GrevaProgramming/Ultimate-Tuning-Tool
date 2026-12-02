@@ -27,6 +27,7 @@ class BatchGradeReport(BaseModel):
     passed_count: int
     failed_count: int
     duration_ms: float
+    edge_case_summary: dict[str, int] = Field(default_factory=dict)
     results: list[GradeReport] = Field(default_factory=list)
 
 
@@ -251,6 +252,10 @@ def evaluate_scenario(
         "bumped_mic_spike_sanitized": bool(observations.get("bumped_mic_spike_sanitized", False)),
         "apf_beneficial_count": observations.get("apf_beneficial_count", 0),
         "apf_max_group_delay_ms": observations.get("apf_max_group_delay_ms", 0.0),
+        "comb_filter_active": bool(observations.get("comb_filter_active", False)),
+        "sub_mode_notch_active": bool(observations.get("sub_mode_notch_active", False)),
+        "apf_fixable_active": bool(observations.get("apf_fixable_active", False)),
+        "asymmetric_null_active": bool(observations.get("asymmetric_null_active", False)),
         "trigger_methods": sorted(set(observations.get("trigger_methods", []))),
     }
 
