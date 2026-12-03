@@ -108,10 +108,24 @@ export function Step9ApfOptional({ session, onSessionUpdate, onNext }: Props) {
                 <strong>
                   {r.pair_key} → {r.target_channel_id}
                 </strong>
-                <span className="badge ok">
-                  RMS {r.rms_phase_error_before_deg}° → {r.rms_phase_error_after_deg}°
-                </span>
+                {r.rejected_crossover_collateral_damage ? (
+                  <span className="badge warn">Bypassed — Crossover Protection</span>
+                ) : r.beneficial === false ? (
+                  <span className="badge muted">Bypassed (No APF Needed)</span>
+                ) : (
+                  <span className="badge ok">
+                    RMS {r.rms_phase_error_before_deg}° → {r.rms_phase_error_after_deg}°
+                  </span>
+                )}
               </div>
+              {r.rejected_crossover_collateral_damage && r.collateral_damage_detail && (
+                <div className="banner warn" style={{ marginBottom: "0.55rem", fontSize: "0.8rem" }}>
+                  <div>
+                    <strong>Crossover Summation Protection:</strong>{" "}
+                    {r.collateral_damage_detail.replace(/^rejected_crossover_collateral_damage:\s*/i, "")}
+                  </div>
+                </div>
+              )}
               <p className="muted" style={{ margin: "0 0 0.55rem", fontSize: "0.82rem" }}>
                 {r.guidance}
               </p>

@@ -15,7 +15,7 @@ import numpy as np
 from pydantic import BaseModel, Field
 
 from backend.acoustic.eq_engine import compute_system_headroom_plan, fractional_octave_smooth
-from backend.acoustic.phase import ApfRecommendation, optimize_lr_apf
+from backend.acoustic.phase import AdjacentDriverMeasurement, ApfRecommendation, optimize_lr_apf
 from backend.acoustic.snr import SnrCheckResult
 from backend.acoustic.targets import evaluate_target_curve
 from backend.audio.generator import SignalType
@@ -117,6 +117,8 @@ class ApfRecommendationDto(BaseModel):
     linear_delay_stripped_ms: float
     beneficial: bool = True
     peak_group_delay_ms: float = 0.0
+    rejected_crossover_collateral_damage: bool = False
+    collateral_damage_detail: Optional[str] = None
     frequencies_hz: list[float]
     phase_diff_before_deg: list[float]
     phase_diff_after_deg: list[float]
@@ -291,19 +293,61 @@ async def solve_optional_apf(
     recs: list[ApfRecommendation] = []
     dsp_rows: list[DspInstructionRow] = []
 
+    band_order = {
+        DriverType.SUBWOOFER: 0,
+        DriverType.MIDBASS: 1,
+        DriverType.MIDRANGE: 2,
+        DriverType.FULL_RANGE: 2,
+        DriverType.TWEETER: 3,
+    }
+    arrays_by_ch: dict[str, dict[str, np.ndarray]] = {}
+    for ch in session.channels:
+        tr = latest_by_ch.get(ch.id)
+        if tr is not None:
+            arrays_by_ch[ch.id] = store.load_trace_arrays(tr.trace_id)
+
     for pk, pchs in pairs.items():
         left = next((c for c in pchs if c.side == SpeakerSide.LEFT), None)
         right = next((c for c in pchs if c.side == SpeakerSide.RIGHT), None)
         if not left or not right:
             continue
-        tr_l = latest_by_ch.get(left.id)
-        tr_r = latest_by_ch.get(right.id)
-        if not tr_l or not tr_r:
+        arr_l = arrays_by_ch.get(left.id)
+        arr_r = arrays_by_ch.get(right.id)
+        if not arr_l or not arr_r:
             continue
-        arr_l = store.load_trace_arrays(tr_l.trace_id)
-        arr_r = store.load_trace_arrays(tr_r.trace_id)
         if "fr_phase" not in arr_l or "fr_phase" not in arr_r or len(arr_l["fr_phase"]) == 0 or len(arr_r["fr_phase"]) == 0:
             continue
+
+        adjacent_by_channel: dict[str, list[AdjacentDriverMeasurement]] = {}
+        for side_ch in (left, right):
+            adj_list: list[AdjacentDriverMeasurement] = []
+            ord_cur = band_order.get(side_ch.driver_type, 1)
+            for other in session.channels:
+                if other.id == side_ch.id:
+                    continue
+                if other.side not in (side_ch.side, SpeakerSide.MONO):
+                    continue
+                ord_other = band_order.get(other.driver_type, 1)
+                if abs(ord_cur - ord_other) != 1:
+                    continue
+                other_arr = arrays_by_ch.get(other.id)
+                if not other_arr or "fr_phase" not in other_arr or len(other_arr["fr_phase"]) == 0:
+                    continue
+                lower_c, upper_c = (side_ch, other) if ord_cur < ord_other else (other, side_ch)
+                xo_hz = upper_c.dsp_state.hpf_hz or lower_c.dsp_state.lpf_hz
+                if not xo_hz or xo_hz <= 20.0:
+                    continue
+                adj_list.append(
+                    AdjacentDriverMeasurement(
+                        channel_id=other.id,
+                        crossover_hz=float(xo_hz),
+                        frequencies_hz=other_arr["fr_freqs"].tolist(),
+                        magnitude_db=other_arr["fr_mag"].tolist(),
+                        phase_deg=other_arr["fr_phase"].tolist(),
+                    )
+                )
+            if adj_list:
+                adjacent_by_channel[side_ch.id] = adj_list
 
         rec = optimize_lr_apf(
             pair_key=pk,
@@ -315,6 +359,9 @@ async def solve_optional_apf(
             right_phase_deg=arr_r["fr_phase"].tolist(),
             passband_lo_hz=left.dsp_state.hpf_hz or left.min_safe_hz,
             passband_hi_hz=left.dsp_state.lpf_hz or 16000.0,
+            left_mag_db=arr_l["fr_mag"].tolist(),
+            right_mag_db=arr_r["fr_mag"].tolist(),
+            adjacent_by_channel=adjacent_by_channel,
         )
         if rec is None:
             continue
@@ -390,6 +437,8 @@ async def solve_optional_apf(
                 linear_delay_stripped_ms=r.linear_delay_stripped_ms,
                 beneficial=r.beneficial,
                 peak_group_delay_ms=r.peak_group_delay_ms,
+                rejected_crossover_collateral_damage=r.rejected_crossover_collateral_damage,
+                collateral_damage_detail=r.collateral_damage_detail,
                 frequencies_hz=r.frequencies_hz,
                 phase_diff_before_deg=r.phase_diff_before_deg,
                 phase_diff_after_deg=r.phase_diff_after_deg,

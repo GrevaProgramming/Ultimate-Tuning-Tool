@@ -356,6 +356,9 @@ class VirtualCar:
                 continue
             cabin_db += spike.gain_db * np.exp(-0.5 * ((freqs - spike.freq_hz) / max(spike.bandwidth_hz, 2.0)) ** 2)
 
+        if driver.channel_id in self.cabin.hf_reflection_bump_channels:
+            cabin_db += 5.5 * np.exp(-0.5 * ((freqs - 4500.0) / 280.0) ** 2)
+
         if driver.driver_type == "subwoofer" and self.cabin.sub_cabin_mode_hz:
             m_hz = float(self.cabin.sub_cabin_mode_hz)
             m_bw = max(3.5, m_hz * 0.10)
@@ -526,6 +529,7 @@ class VirtualCar:
 
         blurred = channel_id in self.cabin.blurred_impulse_channels or any(ov.blur_impulse for ov in ovs)
         double_peak = channel_id in self.cabin.double_peak_impulse_channels or any(ov.double_peak_impulse for ov in ovs)
+        louder_reflection = channel_id in self.cabin.louder_early_reflection_channels
 
         if any(ov.dead_silent for ov in ovs):
             impulse = np.zeros(IR_NUM_SAMPLES, dtype=np.float64)
@@ -541,12 +545,13 @@ class VirtualCar:
                 95.0 * np.exp(-t_rel / 14.0) * np.cos(t_rel * 0.45),
                 0.04 * np.sin(t_rel),
             )
-            if double_peak:
+            if double_peak or louder_reflection:
                 sec_offset = int(round(0.0012 * SAMPLE_RATE_HZ))
+                sec_amp = 95.0 * (10.0 ** (3.0 / 20.0)) if louder_reflection else 76.0
                 t_sec = np.arange(IR_NUM_SAMPLES, dtype=np.float64) - (peak_sample + sec_offset)
                 impulse += pol_sign * np.where(
                     t_sec >= 0,
-                    76.0 * np.exp(-t_sec / 14.0) * np.cos(t_sec * 0.45),
+                    sec_amp * np.exp(-t_sec / 14.0) * np.cos(t_sec * 0.45),
                     0.0,
                 )
 

@@ -9,6 +9,7 @@ from typing import Any, Optional
 import httpx
 import numpy as np
 
+from backend.acoustic.timing import detect_first_arrival_ms
 from backend.diagnostics import record_event
 from backend.rew_bridge.codec import (
     build_frequency_axis,
@@ -384,9 +385,25 @@ class RewApiClient:
         sample_rate = data.get("sampleRate")
 
         peak_time_ms: Optional[float] = None
+        arrival_method = "global_peak"
         if samples:
-            peak_idx = int(np.argmax(np.abs(np.asarray(samples, dtype=np.float64))))
-            peak_time_ms = (start_time + peak_idx * sample_interval) * 1000.0
+            peak_time_ms, arrival_method = detect_first_arrival_ms(samples, sample_interval, start_time)
+            global_idx = int(np.argmax(np.abs(np.asarray(samples, dtype=np.float64))))
+            global_peak_ms = (start_time + global_idx * sample_interval) * 1000.0
+            if (
+                arrival_method == "first_arrival"
+                and peak_time_ms is not None
+                and abs(global_peak_ms - peak_time_ms) > 0.15
+            ):
+                record_event(
+                    "rew_bridge",
+                    "ir_first_arrival_differs_from_peak",
+                    {
+                        "measurement_id": measurement_id,
+                        "first_arrival_ms": round(peak_time_ms, 3),
+                        "global_peak_ms": round(global_peak_ms, 3),
+                    },
+                )
 
         timing_offset_ms = data.get("timingOffset")
         if timing_offset_ms is None:
@@ -399,6 +416,7 @@ class RewApiClient:
             start_time_s=start_time,
             sample_rate_hz=int(sample_rate) if sample_rate is not None else None,
             peak_time_ms=peak_time_ms,
+            arrival_method=arrival_method,
             timing_offset_ms=float(timing_offset_ms) if timing_offset_ms is not None else None,
             timing_reference=data.get("timingReference"),
             unit=str(data.get("unit") or unit),
@@ -616,6 +634,7 @@ class RewApiClient:
                 "measurement_id": measurement_id,
                 "fr_points": len(fr.frequencies_hz),
                 "has_impulse": impulse is not None,
+                "arrival_method": impulse.arrival_method if impulse is not None else None,
                 "has_distortion": distortion is not None,
                 "duration_ms": duration_ms,
             },

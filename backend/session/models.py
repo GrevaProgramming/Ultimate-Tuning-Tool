@@ -112,6 +112,7 @@ class CalibrationFileInfo(BaseModel):
     min_freq_hz: float
     max_freq_hz: float
     sensitivity_offset_db: Optional[float] = None
+    cal_orientation: str = "unknown"  # "0deg" | "90deg" | "unknown"
     raw_content: str = ""
     saved_path: Optional[str] = None
     rew_cal_status: str = "unknown"  # "loaded_in_rew" | "not_loaded_in_rew" | "unknown"

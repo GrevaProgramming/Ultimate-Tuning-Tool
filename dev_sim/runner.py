@@ -258,12 +258,30 @@ def generate_fuzz_scenarios(count: int, seed: int = 42) -> list[SimScenarioConfi
                     )
                 )
 
-        # Windshield/dash comb filtering (~20%)
+        # Comb filtering (~20%), HF reflection bump (~20%), & louder early reflection (~20%)
         comb_ms: Optional[float] = None
         comb_chs: list[str] = []
         if rng.random() < 0.20:
             comb_ms = round(rng.uniform(0.75, 1.35), 2)
             comb_chs = [d.channel_id for d in drivers if d.driver_type in ("tweeter", "midrange")]
+
+        hf_bump_chs: list[str] = []
+        if rng.random() < 0.20:
+            hf_bump_chs = [d.channel_id for d in drivers if d.driver_type == "tweeter"][:1]
+
+        louder_refl_chs: list[str] = []
+        if rng.random() < 0.20:
+            cand_refl = next((d for d in drivers if d.driver_type in ("tweeter", "midrange")), None)
+            if cand_refl is not None:
+                louder_refl_chs.append(cand_refl.channel_id)
+
+        apf_collat_chs: list[str] = []
+        if not apf_chaos_chs and apf_fix_ch is None and rng.random() < 0.15:
+            col_mb = next((d for d in drivers if d.driver_type == "midbass" and d.side == "right"), None)
+            if col_mb is not None:
+                apf_fix_ch = col_mb.channel_id
+                apf_fix_fc = 240.0
+                apf_collat_chs = [col_mb.channel_id]
 
         # Subwoofer cabin mode + adjacent trunk cancellation (~25% of sub scenarios)
         sub_mode_hz: Optional[float] = None
@@ -335,6 +353,8 @@ def generate_fuzz_scenarios(count: int, seed: int = 42) -> list[SimScenarioConfi
                     ambient_noise_floor_db=noise_floor,
                     nulls=nulls,
                     reflection_spikes=spikes,
+                    louder_early_reflection_channels=louder_refl_chs,
+                    hf_reflection_bump_channels=hf_bump_chs,
                     apf_phase_chaos_channels=apf_chaos_chs,
                     comb_filter_delay_ms=comb_ms,
                     comb_filter_channels=comb_chs,
@@ -342,6 +362,7 @@ def generate_fuzz_scenarios(count: int, seed: int = 42) -> list[SimScenarioConfi
                     sub_cabin_mode_gain_db=sub_mode_gain,
                     apf_fixable_shift_channel=apf_fix_ch,
                     apf_fixable_shift_fc_hz=apf_fix_fc,
+                    apf_collateral_risk_channels=apf_collat_chs,
                 ),
                 dsp_constraints=quant,
                 trace_overrides=overrides,

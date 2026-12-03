@@ -17,10 +17,16 @@ from backend.acoustic.crossovers import (
     solve_upper_crossover,
 )
 from backend.acoustic.eq_engine import (
+    EqEngineResult,
+    PeqBand,
+    _detect_nulls_and_spikes,
+    apply_peq_cascade,
     average_fr_traces,
     compute_system_headroom_plan,
     compute_weakest_speaker_target_shift,
+    enforce_lr_eq_divergence_guardrail,
     evaluate_channel_electrical_peak,
+    fractional_octave_smooth,
     parse_rew_peq_txt,
     run_unsmoothed_eq_engine,
 )
@@ -196,6 +202,7 @@ class SolveEqResponse(BaseModel):
     pair_target_db: list[float] = Field(default_factory=list)
     unshifted_target_db: list[float] = Field(default_factory=list)
     headroom: Optional[SystemHeadroomDto] = None
+    lr_divergence_warning: Optional[str] = None
     warnings: list[str] = Field(default_factory=list)
 
 
@@ -772,6 +779,94 @@ async def solve_unsmoothed_eq(
         existing_peq_bands=existing_peq,
     )
 
+    lr_div_warn: Optional[str] = None
+    if channel.side in (SpeakerSide.LEFT, SpeakerSide.RIGHT):
+        peer_ch = next(
+            (
+                c
+                for c in session.channels
+                if c.pair_key == channel.pair_key
+                and c.id != channel.id
+                and c.side in (SpeakerSide.LEFT, SpeakerSide.RIGHT)
+            ),
+            None,
+        )
+        if peer_ch is not None:
+            all_traces_solo = store.list_traces(session_id)
+            peer_chosen = None
+            for st in (TraceStage.MMM_EQ, TraceStage.LP_TA_PASS2, TraceStage.LP_TA_PASS1, TraceStage.RAW):
+                m_st = [t for t in all_traces_solo if t.channel_id == peer_ch.id and t.has_fr and t.stage == st]
+                if m_st:
+                    peer_chosen = m_st[-1]
+                    break
+            peer_saved = session.peq_bands_by_channel.get(peer_ch.id)
+            if peer_chosen is not None or peer_saved is not None:
+                peer_bands = [
+                    PeqBand(
+                        freq_hz=float(b["freq_hz"]),
+                        gain_db=float(b["gain_db"]),
+                        q=float(b["q"]),
+                        role=str(b.get("role", "tonal_shape")),
+                        notes=str(b.get("notes", "")),
+                    )
+                    for b in (peer_saved or [])
+                ]
+                if peer_chosen is not None:
+                    p_arrs = store.load_trace_arrays(peer_chosen.trace_id)
+                    pf = np.asarray(p_arrs["fr_freqs"], dtype=np.float64)
+                    pm = np.asarray(p_arrs["fr_mag"], dtype=np.float64)
+                    order_p = np.argsort(pf)
+                    pf, pm = pf[order_p], pm[order_p]
+                    p_grid = np.geomspace(max(20.0, float(pf[0])), min(20000.0, float(pf[-1])), 288)
+                    p_raw = np.interp(p_grid, pf, pm)
+                    p_smooth = fractional_octave_smooth(p_grid, p_raw, fraction_oct=1.0 / 3.0)
+                    p_lo = float(peer_ch.dsp_state.hpf_hz or peer_ch.min_safe_hz)
+                    p_hi = float(peer_ch.dsp_state.lpf_hz or 16000.0)
+                    p_nulls, _ = _detect_nulls_and_spikes(p_grid, p_raw, p_smooth, None, p_lo, p_hi)
+                    p_freqs_list = np.round(p_grid, 2).tolist()
+                    p_raw_list = np.round(p_raw, 2).tolist()
+                    p_pred_list = np.round(apply_peq_cascade(p_grid, p_raw, peer_bands), 2).tolist()
+                else:
+                    p_grid = np.asarray(eq_res.frequencies_hz, dtype=np.float64)
+                    p_raw = np.asarray(eq_res.target_db, dtype=np.float64)
+                    p_nulls = []
+                    p_freqs_list = eq_res.frequencies_hz
+                    p_raw_list = np.round(p_raw, 2).tolist()
+                    p_pred_list = np.round(apply_peq_cascade(p_grid, p_raw, peer_bands), 2).tolist()
+
+                peer_res = EqEngineResult(
+                    target_curve_id=curve_id,
+                    max_boost_db=max_boost,
+                    frequencies_hz=p_freqs_list,
+                    raw_db=p_raw_list,
+                    smoothed_db=p_raw_list,
+                    target_db=p_raw_list,
+                    predicted_db=p_pred_list,
+                    null_masks=p_nulls,
+                    bands=peer_bands,
+                )
+                lo_shared = max(
+                    float(channel.dsp_state.hpf_hz or channel.min_safe_hz),
+                    float(peer_ch.dsp_state.hpf_hz or peer_ch.min_safe_hz),
+                )
+                hi_shared = min(
+                    float(channel.dsp_state.lpf_hz or 16000.0),
+                    float(peer_ch.dsp_state.lpf_hz or 16000.0),
+                )
+                left_res, right_res = (eq_res, peer_res) if channel.side == SpeakerSide.LEFT else (peer_res, eq_res)
+                lr_div_warn = enforce_lr_eq_divergence_guardrail(
+                    left_res,
+                    right_res,
+                    passband_lo_hz=lo_shared,
+                    passband_hi_hz=hi_shared,
+                    max_divergence_db=6.0,
+                )
+                if peer_saved is not None:
+                    session.peq_bands_by_channel[peer_ch.id] = [
+                        {"freq_hz": b.freq_hz, "gain_db": b.gain_db, "q": b.q, "role": b.role, "notes": b.notes}
+                        for b in peer_res.bands
+                    ]
+
     band_dicts = [
         {
             "freq_hz": b.freq_hz,
@@ -857,6 +952,9 @@ async def solve_unsmoothed_eq(
         check_active_crossovers=True,
         ambient_noise_floor_db=session.ambient_noise_floor_db,
     )
+    solo_warnings = list(xo_rep.warnings)
+    if lr_div_warn:
+        solo_warnings.append(lr_div_warn)
     record_event(
         "solver",
         "solve_eq",
@@ -872,7 +970,7 @@ async def solve_unsmoothed_eq(
             "rms_improvement_db": round(rms_before_db - rms_after_db, 2),
             "peak_dbfs": ch_net_pk,
             "headroom_safe": hr_dto.safe,
-            "warnings": list(xo_rep.warnings),
+            "warnings": solo_warnings,
         },
     )
     return SolveEqResponse(
@@ -918,7 +1016,8 @@ async def solve_unsmoothed_eq(
         pair_target_db=pair_target_db,
         unshifted_target_db=unshifted_target_db,
         headroom=hr_dto,
-        warnings=list(xo_rep.warnings),
+        lr_divergence_warning=lr_div_warn,
+        warnings=solo_warnings,
     )
 
 
@@ -939,6 +1038,7 @@ class SolveAllEqResponse(BaseModel):
     limiting_channel_label: Optional[str] = None
     target_shift_db: float = 0.0
     headroom: Optional[SystemHeadroomDto] = None
+    lr_divergence_warnings: dict[str, str] = Field(default_factory=dict)
     warnings: list[str] = Field(default_factory=list)
     session: TuningSession
 
@@ -1025,6 +1125,7 @@ async def solve_all_eq(
             target_shift_db = plan.downward_shift_db
 
     results: list[SolveEqResponse] = []
+    eq_results_by_id: dict[str, EqEngineResult] = {}
     solved_ids: list[str] = []
     session.selected_target_curve_id = curve_id
     adapter = ManualDspAdapter()
@@ -1051,6 +1152,7 @@ async def solve_all_eq(
             custom_target_curve=session.custom_target_curve,
             existing_peq_bands=existing_peq,
         )
+        eq_results_by_id[ch.id] = eq_res
         session.max_boost_db = eq_res.max_boost_db
         band_dicts = [
             {"freq_hz": b.freq_hz, "gain_db": b.gain_db, "q": b.q, "role": b.role, "notes": b.notes}
@@ -1111,6 +1213,51 @@ async def solve_all_eq(
                 unshifted_target_db=unshifted_tgt,
             )
         )
+
+    # Apply L/R asymmetric EQ divergence guardrail per stereo pair before saving & headroom calculation
+    lr_divergence_warnings: dict[str, str] = {}
+    pairs_map: dict[str, list[ChannelConfig]] = {}
+    for ch in session.channels:
+        if ch.id in eq_results_by_id:
+            pairs_map.setdefault(ch.pair_key, []).append(ch)
+    res_by_id = {r.channel_id: r for r in results}
+    for pk, pchs in pairs_map.items():
+        left_ch = next((c for c in pchs if c.side == SpeakerSide.LEFT), None)
+        right_ch = next((c for c in pchs if c.side == SpeakerSide.RIGHT), None)
+        if not left_ch or not right_ch:
+            continue
+        eq_l = eq_results_by_id[left_ch.id]
+        eq_r = eq_results_by_id[right_ch.id]
+        lo_shared = max(
+            float(left_ch.dsp_state.hpf_hz or left_ch.min_safe_hz),
+            float(right_ch.dsp_state.hpf_hz or right_ch.min_safe_hz),
+        )
+        hi_shared = min(
+            float(left_ch.dsp_state.lpf_hz or 16000.0),
+            float(right_ch.dsp_state.lpf_hz or 16000.0),
+        )
+        div_warn = enforce_lr_eq_divergence_guardrail(
+            eq_l,
+            eq_r,
+            passband_lo_hz=lo_shared,
+            passband_hi_hz=hi_shared,
+            max_divergence_db=6.0,
+        )
+        for ch_pair, eq_pair in ((left_ch, eq_l), (right_ch, eq_r)):
+            new_dicts = [
+                {"freq_hz": b.freq_hz, "gain_db": b.gain_db, "q": b.q, "role": b.role, "notes": b.notes}
+                for b in eq_pair.bands
+            ]
+            session.peq_bands_by_channel[ch_pair.id] = new_dicts
+            r_dto = res_by_id[ch_pair.id]
+            r_dto.bands = [PeqBandDto(**bd) for bd in new_dicts]
+            r_dto.predicted_db = eq_pair.predicted_db
+            r_dto.dsp_card = adapter.format_peq_bands(ch_pair.label, ch_pair.id, new_dicts, max_boost_db=eq_pair.max_boost_db)
+            if div_warn:
+                r_dto.lr_divergence_warning = div_warn
+                r_dto.warnings.append(div_warn)
+        if div_warn:
+            lr_divergence_warnings[pk] = div_warn
 
     if 7 not in session.completed_steps:
         session.completed_steps.append(7)
@@ -1179,7 +1326,7 @@ async def solve_all_eq(
             "headroom_safe": hr_dto.safe,
         },
     )
-    batch_warnings: list[str] = []
+    batch_warnings: list[str] = list(lr_divergence_warnings.values())
     for res_item in results:
         ch_cfg = next((c for c in session.channels if c.id == res_item.channel_id), None)
         if ch_cfg is not None:
@@ -1201,6 +1348,7 @@ async def solve_all_eq(
         limiting_channel_label=limiting_label,
         target_shift_db=target_shift_db,
         headroom=hr_dto,
+        lr_divergence_warnings=lr_divergence_warnings,
         warnings=batch_warnings,
         session=session,
     )

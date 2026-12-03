@@ -360,6 +360,12 @@ export function Step1HardwareSetup({
             {session.calibration_file?.rew_cal_status === "not_loaded_in_rew" && (
               <span className="badge info">Software Cal</span>
             )}
+            {session.calibration_file?.cal_orientation === "90deg" && (
+              <span className="badge ok">90° cal loaded — point mic straight UP at the ceiling.</span>
+            )}
+            {session.calibration_file?.cal_orientation === "0deg" && (
+              <span className="badge info">0° cal loaded — point mic straight FORWARD toward the windshield/center.</span>
+            )}
           </div>
           <div className="muted" style={{ fontSize: "0.76rem", marginTop: "0.2rem" }}>
             Download your serial-specific <code>.cal</code> / <code>.txt</code> file from your mic manufacturer&apos;s

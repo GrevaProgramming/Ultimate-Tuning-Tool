@@ -9,6 +9,7 @@ from fastapi import APIRouter, FastAPI, HTTPException, Query, Request
 import httpx
 from pydantic import BaseModel, Field
 
+from backend.acoustic.timing import detect_first_arrival_ms
 from backend.diagnostics import record_event
 from backend.rew_bridge.automation import SweepTriggerBackend
 from backend.rew_bridge.codec import encode_base64_float32
@@ -304,13 +305,16 @@ def create_sim_rew_app(state: SimRewState) -> FastAPI:
                 "timingOffset": rec.payload.get("peak_time_ms", 3.2),
                 "data": "BAD_IR_B64!",
             }
+        arrival_ms, arrival_method = detect_first_arrival_ms(rec.payload["impulse_samples"], 1.0 / 48000.0, 0.0)
+        timing_ms = round(arrival_ms, 3) if arrival_ms is not None else rec.payload.get("peak_time_ms", 3.2)
         return {
             "unit": unit,
             "sampleInterval": 1.0 / 48000.0,
             "sampleRate": 48000,
             "startTime": 0.0,
             "timingReference": "Acoustic timing ref",
-            "timingOffset": rec.payload.get("peak_time_ms", 3.2),
+            "timingOffset": timing_ms,
+            "arrivalMethod": arrival_method,
             "data": encode_base64_float32(rec.payload["impulse_samples"]),
         }
 

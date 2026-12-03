@@ -62,6 +62,7 @@ class ImpulseResponseData:
     start_time_s: float
     sample_rate_hz: Optional[int] = None
     peak_time_ms: Optional[float] = None
+    arrival_method: str = "global_peak"
     timing_offset_ms: Optional[float] = None
     timing_reference: Optional[str] = None
     unit: str = "percent"

@@ -9,6 +9,7 @@ import numpy as np
 from fastapi import FastAPI, HTTPException, Query
 from pydantic import BaseModel
 
+from backend.acoustic.timing import detect_first_arrival_ms
 from backend.rew_bridge.codec import encode_base64_float32
 
 
@@ -185,13 +186,15 @@ def create_mock_rew_app(pro_licensed: bool = False) -> FastAPI:
     ) -> dict[str, Any]:
         _, rec = _find(measurement_id)
         _, _, impulse, _ = _synthesize_car_driver_response(rec.point_count, rec.start_freq, rec.ppo)
+        arrival_ms, arrival_method = detect_first_arrival_ms(impulse, 1.0 / 48000.0, 0.0)
         return {
             "unit": unit,
             "sampleInterval": 1.0 / 48000.0,
             "sampleRate": 48000,
             "startTime": 0.0,
             "timingReference": "No timing ref",
-            "timingOffset": 3.2,
+            "timingOffset": round(arrival_ms, 3) if arrival_ms is not None else 3.2,
+            "arrivalMethod": arrival_method,
             "data": encode_base64_float32(impulse),
         }
 

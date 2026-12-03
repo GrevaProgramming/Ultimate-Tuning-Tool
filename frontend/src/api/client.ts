@@ -44,6 +44,7 @@ export interface CalibrationFileInfo {
   min_freq_hz: number;
   max_freq_hz: number;
   sensitivity_offset_db: number | null;
+  cal_orientation?: "0deg" | "90deg" | "unknown" | string;
   saved_path?: string | null;
   rew_cal_status?: "loaded_in_rew" | "not_loaded_in_rew" | "unknown";
   user_confirmed_loaded_in_rew?: boolean | null;
@@ -317,6 +318,7 @@ export interface SolveEqResponse {
   pair_target_db?: number[];
   unshifted_target_db?: number[];
   headroom?: SystemHeadroomPlan | null;
+  lr_divergence_warning?: string | null;
   warnings?: string[];
 }
 
@@ -384,6 +386,7 @@ export interface SolveAllEqResponse {
   limiting_channel_label?: string | null;
   target_shift_db: number;
   headroom?: SystemHeadroomPlan | null;
+  lr_divergence_warnings?: Record<string, string>;
   session: TuningSession;
   warnings?: string[];
 }
@@ -485,6 +488,10 @@ export interface SolveApfResponse {
     rms_phase_error_before_deg: number;
     rms_phase_error_after_deg: number;
     linear_delay_stripped_ms: number;
+    beneficial?: boolean;
+    peak_group_delay_ms?: number;
+    rejected_crossover_collateral_damage?: boolean;
+    collateral_damage_detail?: string | null;
     frequencies_hz: number[];
     phase_diff_before_deg: number[];
     phase_diff_after_deg: number[];
@@ -559,25 +566,6 @@ export interface CompareTracesResponse {
   after_peak_ms: number | null;
   peak_shift_ms: number | null;
   warnings?: string[];
-}
-
-export interface SolveApfResponse {
-  recommendations: Array<{
-    pair_key: string;
-    target_channel_id: string;
-    order: number;
-    freq_hz: number;
-    q: number | null;
-    rms_phase_error_before_deg: number;
-    rms_phase_error_after_deg: number;
-    linear_delay_stripped_ms: number;
-    frequencies_hz: number[];
-    phase_diff_before_deg: number[];
-    phase_diff_after_deg: number[];
-    guidance: string;
-  }>;
-  dsp_card: DspInstructionCard;
-  session: TuningSession;
 }
 
 type ApiFetchInit = RequestInit & {

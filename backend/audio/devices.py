@@ -284,6 +284,33 @@ def parse_calibration_points(content: str) -> tuple[list[float], list[float], Op
     return [p[0] for p in pts], [p[1] for p in pts], sens_offset
 
 
+_CAL_90DEG_RE = re.compile(r"(?<![a-z0-9])90[_\s-]*(?:deg|°|degree)", re.IGNORECASE)
+_CAL_0DEG_RE = re.compile(r"(?<![0-9])0[_\s-]*(?:deg|°|degree)", re.IGNORECASE)
+
+
+def detect_cal_orientation(filename: str, content: str) -> str:
+    """Detect '90deg', '0deg', or 'unknown' mic calibration orientation from filename & header comments."""
+    fname = filename or ""
+    if _CAL_90DEG_RE.search(fname) or "90deg" in fname.lower() or "90_deg" in fname.lower():
+        return "90deg"
+    if _CAL_0DEG_RE.search(fname) or "_0deg" in fname.lower() or "-0deg" in fname.lower() or fname.lower().startswith("0deg"):
+        return "0deg"
+
+    header_lines: list[str] = []
+    for raw_line in (content or "").splitlines()[:20]:
+        line = raw_line.strip()
+        if not line:
+            continue
+        if line.startswith(("*", "#", ";", '"', "//")) or not re.match(r"^\d", line):
+            header_lines.append(line)
+    header_text = "\n".join(header_lines)
+    if _CAL_90DEG_RE.search(header_text):
+        return "90deg"
+    if _CAL_0DEG_RE.search(header_text):
+        return "0deg"
+    return "unknown"
+
+
 def parse_calibration_file(content: str, filename: str = "mic.cal") -> CalibrationFileInfo:
     """Parse and validate a REW / UMIK / Dayton microphone calibration file (.txt/.cal)."""
     freqs, _offsets, sens_offset = parse_calibration_points(content)
@@ -306,6 +333,7 @@ def parse_calibration_file(content: str, filename: str = "mic.cal") -> Calibrati
         min_freq_hz=min_f,
         max_freq_hz=max_f,
         sensitivity_offset_db=sens_offset,
+        cal_orientation=detect_cal_orientation(filename, content),
         raw_content=content,
     )
 

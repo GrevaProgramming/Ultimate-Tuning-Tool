@@ -6,7 +6,7 @@ Uses $env:TEMP\utt_installer_test cleanly without altering existing user tunes.
 $ErrorActionPreference = "Stop"
 
 $Root = Split-Path -Parent $PSScriptRoot
-$ExpectedVersion = "1.4.0"
+$ExpectedVersion = "1.4.1"
 $InstallerPath = Join-Path $Root "dist\installer\UTT-Setup-$ExpectedVersion.exe"
 if (-not (Test-Path $InstallerPath)) {
     $Fallback = Get-ChildItem (Join-Path $Root "dist\installer\UTT-Setup-*.exe") -ErrorAction SilentlyContinue |

@@ -234,7 +234,11 @@ export function Step7UnsmoothedEq({ session, useMock, onSessionUpdate, onNext }:
         use_weakest_speaker_leveling: true,
       });
       setResultsByCh((prev) => ({ ...prev, [cid]: res }));
-      setEqWarnings(res.warnings || []);
+      const soloWarnings = [...(res.warnings || [])];
+      if (res.lr_divergence_warning && !soloWarnings.includes(res.lr_divergence_warning)) {
+        soloWarnings.push(res.lr_divergence_warning);
+      }
+      setEqWarnings(soloWarnings);
       if (res.headroom) setHeadroom(res.headroom);
       onSessionUpdate(res.session);
       api.getPairTargets(session.session_id).then(setPairTargets).catch(() => {});
@@ -271,13 +275,16 @@ export function Step7UnsmoothedEq({ session, useMock, onSessionUpdate, onNext }:
         shiftDb: res.target_shift_db,
       });
       if (res.headroom) setHeadroom(res.headroom);
-      const combinedWarnings = [...(res.warnings || [])];
+      const combinedWarnings = [...(res.warnings || []), ...Object.values(res.lr_divergence_warnings || {})];
       for (const item of res.results) {
+        if (item.lr_divergence_warning && !combinedWarnings.includes(item.lr_divergence_warning)) {
+          combinedWarnings.push(item.lr_divergence_warning);
+        }
         for (const w of item.warnings || []) {
           if (!combinedWarnings.includes(w)) combinedWarnings.push(w);
         }
       }
-      setEqWarnings(combinedWarnings);
+      setEqWarnings(Array.from(new Set(combinedWarnings)));
       onSessionUpdate(res.session);
       api.getPairTargets(session.session_id).then(setPairTargets).catch(() => {});
     } catch (ex) {
@@ -662,6 +669,15 @@ export function Step7UnsmoothedEq({ session, useMock, onSessionUpdate, onNext }:
             {batchSummary.limiting
               ? ` — Target anchored to weakest speaker (${batchSummary.limiting}, -${batchSummary.shiftDb.toFixed(1)} dB).`
               : "."}
+          </div>
+        )}
+
+        {result?.lr_divergence_warning && (
+          <div className="banner warn" style={{ fontSize: "0.82rem" }}>
+            <div>
+              <strong>L/R Center Focus Advisory:</strong>{" "}
+              {result.lr_divergence_warning.replace(/^lr_divergence_warning:\s*/i, "")}
+            </div>
           </div>
         )}
 

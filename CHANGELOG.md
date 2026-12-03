@@ -5,6 +5,18 @@ All notable changes to **Ultimate Tuning Tool (UTT)** are documented in this fil
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [1.4.1] - 2026-12-02
+
+### Psychoacoustic Guardrails (EQ, Phase & Timing)
+- **APF Crossover Collateral-Damage Guard (`phase.py`, `routes_phase4.py`, `Step9ApfOptional.tsx`):** Step 9 now simulates complex summation with adjacent drivers across each crossover window and rejects all-pass filters that degrade it, shown with dedicated *Bypassed — Crossover Protection* / *Bypassed (No APF Needed)* badges.
+- **High-Frequency & Crossover-Skirt EQ Restraint (`eq_engine.py`):** Added above-Schroeder (`> 2 kHz`) boost and Q limits, active crossover-skirt EQ tapering, and single-band modal cut sizing below `250 Hz`.
+- **L/R Asymmetric EQ Divergence Cap (`eq_engine.py`, `routes_phase3.py`, `Step7UnsmoothedEq.tsx`):** Left/right EQ difference is capped at `<= 6.0 dB` across both batch and single-channel Step 7 solves, with an **L/R Center Focus Advisory** banner for unfixable single-side nulls.
+- **First-Arrival Impulse Detection (`timing.py`, `client.py`, `sim_bridge.py`, `mock_rew.py`):** Replaced raw impulse peak picking with leading-edge onset detection so louder early reflections cannot hijack time alignment.
+- **Mic Calibration Orientation (`devices.py`, `Step1HardwareSetup.tsx`):** Detects `0°` vs. `90°` `.cal` files and shows a physical mic placement badge in Step 1.
+
+### Testing & `dev_sim/`
+- Added `tests/test_psychoacoustic_guardrails.py` and matching `dev_sim/` fault mutations (`105/105` pytest, `9/9` scenarios, `30/30` `seed=2027` fuzz, `3/3` Playwright E2E).
+
 ## [1.4.0] - 2026-12-02
 
 ### Added

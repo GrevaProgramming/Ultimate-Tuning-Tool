@@ -81,7 +81,7 @@ class WeakestSpeakerTargetPlan:
 
 
 def _max_boost_for_freq(freq_hz: float, user_max_boost_db: float) -> float:
-    """Apply conservative frequency-weighted low-end boost ceiling."""
+    """Apply conservative frequency-weighted low-end & above-Schroeder HF boost ceiling."""
     if freq_hz < 60.0:
         return min(user_max_boost_db, 1.5)
     if freq_hz < 120.0:
@@ -92,7 +92,46 @@ def _max_boost_for_freq(freq_hz: float, user_max_boost_db: float) -> float:
         t = (freq_hz - 120.0) / 130.0
         cap = 3.0 + t * max(0.0, user_max_boost_db - 3.0)
         return min(user_max_boost_db, cap)
+    if freq_hz > 2000.0:
+        hf_cap = min(user_max_boost_db, 2.0)
+        if freq_hz >= 4000.0:
+            return hf_cap
+        t = (freq_hz - 2000.0) / 2000.0
+        return user_max_boost_db - t * max(0.0, user_max_boost_db - hf_cap)
     return user_max_boost_db
+
+
+def _max_q_for_freq(freq_hz: float) -> float:
+    """Cap high-frequency tonal filter Q above Schroeder/glass-reflection region."""
+    if freq_hz > 5000.0:
+        return 2.0
+    if freq_hz > 2500.0:
+        return 3.0
+    return 10.0
+
+
+def _crossover_skirt_scale(
+    freq_hz: float,
+    lo_band: float,
+    hi_band: float,
+) -> float:
+    """Taper EQ authority within 0.25-0.50 octaves of active HPF/LPF crossover skirts."""
+    if hi_band <= lo_band * 2.2:
+        return 1.0
+    scale = 1.0
+    if lo_band > 35.0:
+        dist_lo = math.log2(max(freq_hz, 1.0) / lo_band)
+        if dist_lo < 0.25:
+            return 0.0
+        if dist_lo < 0.50:
+            scale = min(scale, (dist_lo - 0.25) / 0.25)
+    if hi_band < 16000.0:
+        dist_hi = math.log2(hi_band / max(freq_hz, 1.0))
+        if dist_hi < 0.25:
+            return 0.0
+        if dist_hi < 0.50:
+            scale = min(scale, (dist_hi - 0.25) / 0.25)
+    return max(0.0, min(1.0, scale))
 
 
 def average_fr_traces(
@@ -313,9 +352,18 @@ def _detect_nulls_and_spikes(
             continue
         if delta[i] >= 3.0 and delta[i] >= delta[i - 1] and delta[i] >= delta[i + 1]:
             f = float(grid[i])
+            # Protect active crossover skirts (~0.35 oct) from steep surgical PEQ cuts
+            if hi_hz > lo_hz * 2.2:
+                if lo_hz > 35.0 and math.log2(f / lo_hz) < 0.35:
+                    continue
+                if hi_hz < 16000.0 and math.log2(hi_hz / f) < 0.35:
+                    continue
+            prom = float(delta[i])
+            # Above 2.5 kHz, ignore moderate cabin-reflection bumps; cut only extreme breakup spikes >= 8 dB
+            if f > 2500.0 and prom < 8.0:
+                continue
             if any(abs(np.log2(f / s.freq_hz)) < 0.22 for s in spikes):
                 continue
-            prom = float(delta[i])
             # Estimate narrow Q from half-prominence width
             left_idx = i
             while left_idx > 0 and delta[left_idx] > prom * 0.45:
@@ -489,10 +537,16 @@ def run_unsmoothed_eq_engine(
     # 1. Add surgical high-Q cuts on detected reflection spikes first
     bands: list[PeqBand] = []
     for sp in spikes[: min(4, max_bands // 2)]:
+        cut_db = sp.cut_db
+        if sp.freq_hz < 250.0:
+            idx_sp = int(np.argmin(np.abs(grid - sp.freq_hz)))
+            raw_excess = float(raw_db[idx_sp] - target_db[idx_sp])
+            if raw_excess > sp.prominence_db + 2.0:
+                cut_db = round(-min(10.0, max(abs(sp.cut_db), raw_excess * 0.55)), 1)
         bands.append(
             PeqBand(
                 freq_hz=sp.freq_hz,
-                gain_db=sp.cut_db,
+                gain_db=cut_db,
                 q=sp.q,
                 role="surgical_cut",
                 notes=sp.reason,
@@ -529,14 +583,20 @@ def run_unsmoothed_eq_engine(
             if any(abs(np.log2(fc / b.freq_hz)) < 0.25 for b in bands if b.role == "tonal_shape"):
                 continue
 
-            local_max_boost = _max_boost_for_freq(float(fc), capped_boost)
-            gain = float(np.clip(err * 0.75, -9.0, local_max_boost))
+            skirt_scale = _crossover_skirt_scale(float(fc), lo_band, hi_band)
+            if skirt_scale <= 0.05:
+                continue
+
+            local_max_boost = _max_boost_for_freq(float(fc), capped_boost) * skirt_scale
+            local_max_cut = 9.0 * skirt_scale
+            gain = float(np.clip(err * 0.75 * skirt_scale, -local_max_cut, local_max_boost))
             if abs(gain) < 0.8:
                 continue
             if gain > 0 and forbidden:
                 continue
 
-            q_val = 1.4 if gain > 0 else 2.2
+            base_q = 1.4 if gain > 0 else 2.2
+            q_val = min(base_q, _max_q_for_freq(float(fc)))
             trial_curve = current_smooth + rbj_peaking_eq_mag_db(grid, float(fc), gain, q_val)
 
             # Penalize pouring energy into masked null regions
@@ -575,6 +635,112 @@ def run_unsmoothed_eq_engine(
         target_offset_db=round(level_offset, 2),
         low_end_capped=True,
     )
+
+
+def enforce_lr_eq_divergence_guardrail(
+    left_res: EqEngineResult,
+    right_res: EqEngineResult,
+    passband_lo_hz: float,
+    passband_hi_hz: float,
+    max_divergence_db: float = 6.0,
+) -> Optional[str]:
+    """Constrain opposing L/R EQ divergence across shared passband and advise on unfixable null asymmetry."""
+    lo = max(150.0, float(passband_lo_hz))
+    hi = min(6000.0, float(passband_hi_hz))
+    if hi <= lo * 1.15 or not left_res.frequencies_hz or not right_res.frequencies_hz:
+        return None
+
+    eval_grid = np.geomspace(lo, hi, 160)
+    non_null_mask = np.ones_like(eval_grid, dtype=bool)
+    for n in left_res.null_masks + right_res.null_masks:
+        non_null_mask &= ~((eval_grid >= n.low_hz) & (eval_grid <= n.high_hz))
+
+    def _peq_gain(bands: list[PeqBand]) -> np.ndarray:
+        if not bands:
+            return np.zeros_like(eval_grid)
+        return apply_peq_cascade(eval_grid, np.zeros_like(eval_grid), bands)
+
+    if np.any(non_null_mask):
+        for _ in range(24):
+            eq_l = _peq_gain(left_res.bands)
+            eq_r = _peq_gain(right_res.bands)
+            diff = eq_l - eq_r
+            masked_abs = np.where(non_null_mask, np.abs(diff), 0.0)
+            peak_idx = int(np.argmax(masked_abs))
+            peak_div = float(masked_abs[peak_idx])
+            if peak_div <= max_divergence_db + 0.05:
+                break
+            f_peak = float(eval_grid[peak_idx])
+            sign_diff = float(diff[peak_idx])
+
+            candidates: list[tuple[float, list[PeqBand], int]] = []
+            for side_sign, blist in ((1.0, left_res.bands), (-1.0, right_res.bands)):
+                for b_idx, b in enumerate(blist):
+                    # Prefer damping bands pushing L and R in opposite directions around f_peak
+                    dir_score = side_sign * b.gain_db * (1.0 if sign_diff > 0 else -1.0)
+                    if dir_score <= 0:
+                        continue
+                    oct_dist = abs(math.log2(max(b.freq_hz, 1.0) / f_peak))
+                    if oct_dist <= 0.65:
+                        score = abs(b.gain_db) / (1.0 + 3.0 * oct_dist)
+                        candidates.append((score, blist, b_idx))
+            if not candidates:
+                for blist in (left_res.bands, right_res.bands):
+                    for b_idx, b in enumerate(blist):
+                        oct_dist = abs(math.log2(max(b.freq_hz, 1.0) / f_peak))
+                        if oct_dist <= 0.65 and abs(b.gain_db) >= 0.4:
+                            candidates.append((abs(b.gain_db) / (1.0 + 3.0 * oct_dist), blist, b_idx))
+            if not candidates:
+                break
+
+            candidates.sort(key=lambda item: -item[0])
+            damped_any = False
+            for _sc, blist, b_idx in candidates[:2]:
+                old_g = blist[b_idx].gain_db
+                new_g = round(old_g * 0.85, 1)
+                if new_g == old_g:
+                    new_g = round(old_g - (0.1 if old_g > 0 else -0.1), 1)
+                if abs(new_g) < 0.3:
+                    new_g = 0.0
+                blist[b_idx].gain_db = new_g
+                damped_any = True
+            if not damped_any:
+                break
+
+        # Prune zeroed bands and recompute predicted FR curves
+        left_res.bands = [b for b in left_res.bands if abs(b.gain_db) >= 0.3]
+        right_res.bands = [b for b in right_res.bands if abs(b.gain_db) >= 0.3]
+        lf_grid = np.asarray(left_res.frequencies_hz, dtype=np.float64)
+        rf_grid = np.asarray(right_res.frequencies_hz, dtype=np.float64)
+        left_res.predicted_db = np.round(
+            apply_peq_cascade(lf_grid, np.asarray(left_res.raw_db, dtype=np.float64), left_res.bands),
+            2,
+        ).tolist()
+        right_res.predicted_db = np.round(
+            apply_peq_cascade(rf_grid, np.asarray(right_res.raw_db, dtype=np.float64), right_res.bands),
+            2,
+        ).tolist()
+
+    # Check whether an unfixable single-side null still leaves > 5 dB L/R asymmetry
+    pred_l = np.interp(eval_grid, np.asarray(left_res.frequencies_hz, dtype=np.float64), np.asarray(left_res.predicted_db, dtype=np.float64))
+    pred_r = np.interp(eval_grid, np.asarray(right_res.frequencies_hz, dtype=np.float64), np.asarray(right_res.predicted_db, dtype=np.float64))
+    asym_abs = np.abs(pred_l - pred_r)
+    max_asym_idx = int(np.argmax(asym_abs))
+    max_asym_db = float(asym_abs[max_asym_idx])
+    asym_freq_hz = float(eval_grid[max_asym_idx])
+    if max_asym_db > 5.0 and not non_null_mask[max_asym_idx]:
+        return (
+            f"lr_divergence_warning: Unfixable single-side null near {asym_freq_hz:.0f} Hz leaves "
+            f"{max_asym_db:.1f} dB predicted L/R asymmetry — gently mirroring a cut on the stronger side can lock center focus."
+        )
+    if max_asym_db > 5.0:
+        has_any_null = any((n.low_hz <= asym_freq_hz <= n.high_hz) for n in left_res.null_masks + right_res.null_masks)
+        if has_any_null:
+            return (
+                f"lr_divergence_warning: Asymmetric null near {asym_freq_hz:.0f} Hz leaves "
+                f"{max_asym_db:.1f} dB predicted L/R asymmetry — gently mirroring a cut on the stronger side can lock center focus."
+            )
+    return None
 
 
 @dataclass(slots=True)

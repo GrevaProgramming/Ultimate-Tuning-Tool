@@ -57,6 +57,17 @@ class PhaseAlignmentReport:
 
 
 @dataclass(slots=True)
+class AdjacentDriverMeasurement:
+    """Neighboring driver measurement on the same side for APF crossover collateral check."""
+
+    channel_id: str
+    crossover_hz: float
+    frequencies_hz: list[float]
+    magnitude_db: list[float]
+    phase_deg: list[float]
+
+
+@dataclass(slots=True)
 class ApfRecommendation:
     """Step 9 Optional Advanced All-Pass Filter (APF) recommendation for L vs R."""
 
@@ -70,6 +81,8 @@ class ApfRecommendation:
     linear_delay_stripped_ms: float
     beneficial: bool = True
     peak_group_delay_ms: float = 0.0
+    rejected_crossover_collateral_damage: bool = False
+    collateral_damage_detail: Optional[str] = None
     frequencies_hz: list[float] = field(default_factory=list)
     phase_diff_before_deg: list[float] = field(default_factory=list)
     phase_diff_after_deg: list[float] = field(default_factory=list)
@@ -424,6 +437,9 @@ def optimize_lr_apf(
     right_phase_deg: list[float],
     passband_lo_hz: float,
     passband_hi_hz: float,
+    left_mag_db: Optional[list[float]] = None,
+    right_mag_db: Optional[list[float]] = None,
+    adjacent_by_channel: Optional[dict[str, list[AdjacentDriverMeasurement]]] = None,
 ) -> Optional[ApfRecommendation]:
     """Strip linear delay phase slope, compute Phase L - Phase R, and fit 1st/2nd-order APF."""
     if not left_freqs_hz or not left_phase_deg or not right_freqs_hz or not right_phase_deg:
@@ -433,6 +449,8 @@ def optimize_lr_apf(
     lp = np.unwrap(np.deg2rad(np.asarray(left_phase_deg, dtype=np.float64)))
     rf = np.asarray(right_freqs_hz, dtype=np.float64)
     rp = np.unwrap(np.deg2rad(np.asarray(right_phase_deg, dtype=np.float64)))
+    lm = np.asarray(left_mag_db, dtype=np.float64) if left_mag_db and len(left_mag_db) == len(lf) else None
+    rm = np.asarray(right_mag_db, dtype=np.float64) if right_mag_db and len(right_mag_db) == len(rf) else None
 
     lo = max(25.0, passband_lo_hz, float(lf[0]), float(rf[0]))
     hi = min(16000.0, passband_hi_hz, float(lf[-1]), float(rf[-1]))
@@ -461,6 +479,61 @@ def optimize_lr_apf(
 
     best_rms = rms_before
     best_cfg: Optional[tuple[str, int, float, Optional[float], float, float, np.ndarray, np.ndarray]] = None
+    collateral_rejections: list[str] = []
+
+    def _check_crossover_collateral(
+        target_id: str,
+        order: int,
+        fc: float,
+        q_val: Optional[float],
+    ) -> Optional[str]:
+        if not adjacent_by_channel:
+            return None
+        adj_list = adjacent_by_channel.get(target_id)
+        if not adj_list:
+            return None
+        is_left = target_id == left_channel_id
+        t_freqs = lf if is_left else rf
+        t_phase = lp if is_left else rp
+        t_mag = lm if is_left else rm
+        if t_mag is None or len(t_mag) != len(t_freqs):
+            return None
+
+        for adj in adj_list:
+            if not adj.frequencies_hz or len(adj.magnitude_db) != len(adj.frequencies_hz) or len(adj.phase_deg) != len(adj.frequencies_hz):
+                continue
+            af = np.asarray(adj.frequencies_hz, dtype=np.float64)
+            am = np.asarray(adj.magnitude_db, dtype=np.float64)
+            ap = np.unwrap(np.deg2rad(np.asarray(adj.phase_deg, dtype=np.float64)))
+            w_lo = max(float(t_freqs[0]), float(af[0]), 0.65 * float(adj.crossover_hz))
+            w_hi = min(float(t_freqs[-1]), float(af[-1]), 1.5 * float(adj.crossover_hz))
+            if w_hi <= w_lo * 1.05:
+                continue
+            xo_grid = np.geomspace(w_lo, w_hi, 48)
+            h_t = np.power(10.0, np.interp(xo_grid, t_freqs, t_mag) / 20.0) * np.exp(
+                1j * np.interp(xo_grid, t_freqs, t_phase)
+            )
+            h_adj = np.power(10.0, np.interp(xo_grid, af, am) / 20.0) * np.exp(
+                1j * np.interp(xo_grid, af, ap)
+            )
+            phi_apf = (
+                first_order_apf_phase_deg(xo_grid, fc)
+                if order == 1
+                else second_order_apf_phase_deg(xo_grid, fc, float(q_val or 0.71))
+            )
+            h_apf = np.exp(1j * np.deg2rad(phi_apf))
+            sum_before_db = 20.0 * np.log10(np.abs(h_t + h_adj) + 1e-9)
+            sum_after_db = 20.0 * np.log10(np.abs(h_t * h_apf + h_adj) + 1e-9)
+            delta_db = sum_after_db - sum_before_db
+            mean_delta = float(np.mean(delta_db))
+            worst_dip = float(np.min(delta_db))
+            if mean_delta < -1.5 or worst_dip < -2.5:
+                return (
+                    f"rejected_crossover_collateral_damage: APF on {target_id} ({fc:.0f} Hz) "
+                    f"degrades {target_id} + {adj.channel_id} summation around {adj.crossover_hz:.0f} Hz "
+                    f"(mean {mean_delta:+.2f} dB, worst {worst_dip:+.2f} dB)"
+                )
+        return None
 
     def _eval_candidate(
         target_id: str,
@@ -491,6 +564,10 @@ def optimize_lr_apf(
         rms = float(np.sqrt(np.mean(cand_after**2)))
         if rms >= 75.0 or (rms_true_before - rms) < 5.0:
             return
+        collateral_reason = _check_crossover_collateral(target_id, order, fc, q_val)
+        if collateral_reason is not None:
+            collateral_rejections.append(collateral_reason)
+            return
         if rms < best_rms:
             best_rms = rms
             best_cfg = (target_id, order, fc, q_val, round(delay_ms, 3), round(peak_gd_ms, 2), cand_before, cand_after)
@@ -506,6 +583,16 @@ def optimize_lr_apf(
                 _eval_candidate(target_id, 2, float(fc), q_val, raw_diff + sign * phi2)
 
     if best_cfg is None or (rms_before - best_rms) < 5.0:
+        rejected_collateral = best_cfg is None and len(collateral_rejections) > 0
+        detail = collateral_rejections[0] if rejected_collateral else None
+        guidance = (
+            f"Bypassed APF ({detail}) — L/R phase alignment cannot improve safely without hurting adjacent crossover summation."
+            if rejected_collateral
+            else (
+                f"No beneficial APF found — bypassed is better (residual L/R phase RMS {rms_before:.1f}° "
+                f"after stripping {base_delay_ms:+.2f} ms linear delay; an APF would not cleanly improve L/R coherence or group delay)."
+            )
+        )
         return ApfRecommendation(
             pair_key=pair_key,
             target_channel_id=right_channel_id,
@@ -517,13 +604,12 @@ def optimize_lr_apf(
             linear_delay_stripped_ms=base_delay_ms,
             beneficial=False,
             peak_group_delay_ms=0.0,
+            rejected_crossover_collateral_damage=rejected_collateral,
+            collateral_damage_detail=detail,
             frequencies_hz=np.round(grid, 2).tolist(),
             phase_diff_before_deg=np.round(residual_before, 2).tolist(),
             phase_diff_after_deg=np.round(residual_before, 2).tolist(),
-            guidance=(
-                f"No beneficial APF found — bypassed is better (residual L/R phase RMS {rms_before:.1f}° "
-                f"after stripping {base_delay_ms:+.2f} ms linear delay; an APF would not cleanly improve L/R coherence or group delay)."
-            ),
+            guidance=guidance,
         )
 
     target_id, order, fc_hz, q_opt, stripped_ms, peak_gd_ms, best_before, best_after = best_cfg
