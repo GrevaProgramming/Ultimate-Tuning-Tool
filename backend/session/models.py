@@ -264,6 +264,8 @@ class TuningSession(BaseModel):
     apf_recommendations: list[dict[str, Any]] = Field(default_factory=list)
     last_ta_solve_sig: dict[str, str] = Field(default_factory=dict)
     last_phase_solve_sig: Optional[str] = None
+    lr_dip_offers_by_pair: dict[str, dict[str, Any]] = Field(default_factory=dict)
+    lr_dip_resolution_by_pair: dict[str, dict[str, Any]] = Field(default_factory=dict)
     notes: str = ""
     created_at: str = Field(default_factory=lambda: datetime.now(timezone.utc).isoformat())
     updated_at: str = Field(default_factory=lambda: datetime.now(timezone.utc).isoformat())

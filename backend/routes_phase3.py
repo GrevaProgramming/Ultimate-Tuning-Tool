@@ -18,16 +18,20 @@ from backend.acoustic.crossovers import (
 )
 from backend.acoustic.eq_engine import (
     EqEngineResult,
+    LrDipCompensationOffer,
     PeqBand,
     _detect_nulls_and_spikes,
+    apply_lr_mirror_cut,
     apply_peq_cascade,
     average_fr_traces,
     compute_system_headroom_plan,
     compute_weakest_speaker_target_shift,
+    detect_lr_dip_compensation_offer,
     enforce_lr_eq_divergence_guardrail,
     evaluate_channel_electrical_peak,
     fractional_octave_smooth,
     parse_rew_peq_txt,
+    recompute_predicted_eq_curve,
     run_unsmoothed_eq_engine,
 )
 from backend.acoustic.phase import (
@@ -177,6 +181,38 @@ class SystemHeadroomDto(BaseModel):
     channels: list[ChannelHeadroomDto] = Field(default_factory=list)
 
 
+class LrDipCompensationOfferDto(BaseModel):
+    pair_key: str
+    weaker_channel_id: str
+    weaker_channel_label: str
+    stronger_channel_id: str
+    stronger_channel_label: str
+    center_hz: float
+    asymmetry_db: float
+    proposed_cut_db: float
+    proposed_q: float
+    summary: str
+
+
+class MirrorDipRequest(BaseModel):
+    pair_key: str
+    apply: bool
+    undo: bool = False
+    max_bands: int = 10
+
+
+class MirrorDipResponse(BaseModel):
+    pair_key: str
+    status: str  # "applied" | "dismissed" | "undone"
+    stronger_channel_id: Optional[str] = None
+    bands: list[PeqBandDto] = Field(default_factory=list)
+    frequencies_hz: list[float] = Field(default_factory=list)
+    predicted_db: list[float] = Field(default_factory=list)
+    dsp_card: Optional[DspInstructionCard] = None
+    headroom: Optional[SystemHeadroomDto] = None
+    session: TuningSession
+
+
 class SolveEqResponse(BaseModel):
     channel_id: str
     target_curve_id: str
@@ -203,6 +239,7 @@ class SolveEqResponse(BaseModel):
     unshifted_target_db: list[float] = Field(default_factory=list)
     headroom: Optional[SystemHeadroomDto] = None
     lr_divergence_warning: Optional[str] = None
+    lr_dip_compensation_offer: Optional[LrDipCompensationOfferDto] = None
     warnings: list[str] = Field(default_factory=list)
 
 
@@ -624,6 +661,10 @@ async def measure_mmm(
         trigger_method=trigger_method,
         pass_number=pass_num,
     )
+    if channel.pair_key in session.lr_dip_resolution_by_pair or channel.pair_key in session.lr_dip_offers_by_pair:
+        session.lr_dip_resolution_by_pair.pop(channel.pair_key, None)
+        session.lr_dip_offers_by_pair.pop(channel.pair_key, None)
+        store.save_session(session)
     snr_check = _check_trace_snr(store, session, bundle, channel)
     safety_rep = (
         detect_sweep_safety_issues(
@@ -661,8 +702,83 @@ async def reset_channel_mmm_traces(
     ch = _require_channel(session, channel_id)
     deleted = store.delete_channel_traces(session_id, ch.id, TraceStage.MMM_EQ)
     session.peq_bands_by_channel.pop(ch.id, None)
+    session.lr_dip_resolution_by_pair.pop(ch.pair_key, None)
+    session.lr_dip_offers_by_pair.pop(ch.pair_key, None)
     store.save_session(session)
     return {"deleted_count": deleted, "channel_id": ch.id, "session": session}
+
+
+def _channel_fr_trace_sig(all_traces: list[TraceRecord], channel_id: str, avg_n: int = 12) -> str:
+    for st in (TraceStage.MMM_EQ, TraceStage.LP_TA_PASS2, TraceStage.LP_TA_PASS1, TraceStage.RAW):
+        matches = [t for t in all_traces if t.channel_id == channel_id and t.has_fr and t.stage == st]
+        if matches:
+            return ",".join(t.trace_id for t in matches[-avg_n:])
+    return ""
+
+
+def _pair_trace_sig(all_traces: list[TraceRecord], left_id: str, right_id: str) -> str:
+    return f"{_channel_fr_trace_sig(all_traces, left_id)}|{_channel_fr_trace_sig(all_traces, right_id)}"
+
+
+def _current_pair_trace_sig(store: Any, session: TuningSession, pair_key: str) -> str:
+    all_traces = store.list_traces(session.session_id)
+    pchs = [c for c in session.channels if c.pair_key == pair_key]
+    left_ch = next((c for c in pchs if c.side == SpeakerSide.LEFT), None)
+    right_ch = next((c for c in pchs if c.side == SpeakerSide.RIGHT), None)
+    if left_ch and right_ch:
+        return _pair_trace_sig(all_traces, left_ch.id, right_ch.id)
+    return ""
+
+
+def _build_headroom_dto(session: TuningSession) -> SystemHeadroomDto:
+    hr_plan = compute_system_headroom_plan(session.channels, session.peq_bands_by_channel)
+    return SystemHeadroomDto(
+        safe=hr_plan.safe,
+        max_net_peak_db=hr_plan.max_net_peak_db,
+        limiting_channel_id=hr_plan.limiting_channel_id,
+        limiting_channel_label=hr_plan.limiting_channel_label,
+        limiting_freq_hz=hr_plan.limiting_freq_hz,
+        recommended_uniform_trim_db=hr_plan.recommended_uniform_trim_db,
+        channels=[ChannelHeadroomDto(**asdict(a)) for a in hr_plan.channels],
+    )
+
+
+def _recompute_channel_predicted(
+    store: Any,
+    session: TuningSession,
+    ch: ChannelConfig,
+    bands: list[PeqBand],
+) -> tuple[list[float], list[float]]:
+    ch_traces = store.list_traces(session.session_id, channel_id=ch.id)
+    chosen_list: list[TraceRecord] = []
+    for st in (TraceStage.MMM_EQ, TraceStage.LP_TA_PASS2, TraceStage.LP_TA_PASS1, TraceStage.RAW):
+        matches = [t for t in ch_traces if t.stage == st and t.has_fr]
+        if matches:
+            chosen_list = matches[-12:]
+            break
+    if not chosen_list:
+        return [], []
+    loaded: list[tuple[list[float], list[float], Optional[list[float]]]] = []
+    for tr in chosen_list:
+        arrs = store.load_trace_arrays(tr.trace_id)
+        f_tr = arrs["fr_freqs"].tolist()
+        m_tr = arrs["fr_mag"].tolist()
+        p_tr = (
+            arrs["fr_phase"].tolist()
+            if "fr_phase" in arrs and len(arrs["fr_phase"]) == len(f_tr)
+            else None
+        )
+        loaded.append((f_tr, m_tr, p_tr))
+    if len(loaded) >= 2:
+        freqs, mags, _avg_p = average_fr_traces(loaded)
+    else:
+        freqs, mags, _p = loaded[0]
+    existing_peq = (
+        session.imported_peq_by_channel.get(ch.id)
+        if session.tuning_mode == TuningMode.ITERATE and session.iterate_eq_strategy == "subtract_imported"
+        else None
+    )
+    return recompute_predicted_eq_curve(freqs, mags, bands, existing_peq_bands=existing_peq)
 
 
 @router.post("/sessions/{session_id}/solve/eq", response_model=SolveEqResponse)
@@ -780,6 +896,7 @@ async def solve_unsmoothed_eq(
     )
 
     lr_div_warn: Optional[str] = None
+    lr_dip_offer_dto: Optional[LrDipCompensationOfferDto] = None
     if channel.side in (SpeakerSide.LEFT, SpeakerSide.RIGHT):
         peer_ch = next(
             (
@@ -866,6 +983,33 @@ async def solve_unsmoothed_eq(
                         {"freq_hz": b.freq_hz, "gain_db": b.gain_db, "q": b.q, "role": b.role, "notes": b.notes}
                         for b in peer_res.bands
                     ]
+                if peer_chosen is not None:
+                    left_ch = channel if channel.side == SpeakerSide.LEFT else peer_ch
+                    right_ch = peer_ch if channel.side == SpeakerSide.LEFT else channel
+                    trace_sig = _pair_trace_sig(all_traces_solo, left_ch.id, right_ch.id)
+                    existing_res = session.lr_dip_resolution_by_pair.get(channel.pair_key)
+                    is_resolved = (
+                        isinstance(existing_res, dict)
+                        and existing_res.get("trace_sig") == trace_sig
+                        and existing_res.get("status") in ("applied", "dismissed")
+                    )
+                    if not is_resolved:
+                        offer = detect_lr_dip_compensation_offer(
+                            pair_key=channel.pair_key,
+                            left_channel_id=left_ch.id,
+                            left_channel_label=left_ch.label,
+                            right_channel_id=right_ch.id,
+                            right_channel_label=right_ch.label,
+                            left_res=left_res,
+                            right_res=right_res,
+                            passband_lo_hz=lo_shared,
+                            passband_hi_hz=hi_shared,
+                        )
+                        if offer is not None:
+                            session.lr_dip_offers_by_pair[channel.pair_key] = {**asdict(offer), "trace_sig": trace_sig}
+                            lr_dip_offer_dto = LrDipCompensationOfferDto(**asdict(offer))
+                        else:
+                            session.lr_dip_offers_by_pair.pop(channel.pair_key, None)
 
     band_dicts = [
         {
@@ -1017,6 +1161,7 @@ async def solve_unsmoothed_eq(
         unshifted_target_db=unshifted_target_db,
         headroom=hr_dto,
         lr_divergence_warning=lr_div_warn,
+        lr_dip_compensation_offer=lr_dip_offer_dto,
         warnings=solo_warnings,
     )
 
@@ -1039,6 +1184,7 @@ class SolveAllEqResponse(BaseModel):
     target_shift_db: float = 0.0
     headroom: Optional[SystemHeadroomDto] = None
     lr_divergence_warnings: dict[str, str] = Field(default_factory=dict)
+    lr_dip_compensation_offers: dict[str, LrDipCompensationOfferDto] = Field(default_factory=dict)
     warnings: list[str] = Field(default_factory=list)
     session: TuningSession
 
@@ -1216,6 +1362,7 @@ async def solve_all_eq(
 
     # Apply L/R asymmetric EQ divergence guardrail per stereo pair before saving & headroom calculation
     lr_divergence_warnings: dict[str, str] = {}
+    lr_dip_compensation_offers: dict[str, LrDipCompensationOfferDto] = {}
     pairs_map: dict[str, list[ChannelConfig]] = {}
     for ch in session.channels:
         if ch.id in eq_results_by_id:
@@ -1258,6 +1405,34 @@ async def solve_all_eq(
                 r_dto.warnings.append(div_warn)
         if div_warn:
             lr_divergence_warnings[pk] = div_warn
+
+        trace_sig = _pair_trace_sig(all_traces, left_ch.id, right_ch.id)
+        existing_res = session.lr_dip_resolution_by_pair.get(pk)
+        is_resolved = (
+            isinstance(existing_res, dict)
+            and existing_res.get("trace_sig") == trace_sig
+            and existing_res.get("status") in ("applied", "dismissed")
+        )
+        if not is_resolved:
+            offer = detect_lr_dip_compensation_offer(
+                pair_key=pk,
+                left_channel_id=left_ch.id,
+                left_channel_label=left_ch.label,
+                right_channel_id=right_ch.id,
+                right_channel_label=right_ch.label,
+                left_res=eq_l,
+                right_res=eq_r,
+                passband_lo_hz=lo_shared,
+                passband_hi_hz=hi_shared,
+            )
+            if offer is not None:
+                session.lr_dip_offers_by_pair[pk] = {**asdict(offer), "trace_sig": trace_sig}
+                offer_dto = LrDipCompensationOfferDto(**asdict(offer))
+                lr_dip_compensation_offers[pk] = offer_dto
+                res_by_id[left_ch.id].lr_dip_compensation_offer = offer_dto
+                res_by_id[right_ch.id].lr_dip_compensation_offer = offer_dto
+            else:
+                session.lr_dip_offers_by_pair.pop(pk, None)
 
     if 7 not in session.completed_steps:
         session.completed_steps.append(7)
@@ -1349,7 +1524,155 @@ async def solve_all_eq(
         target_shift_db=target_shift_db,
         headroom=hr_dto,
         lr_divergence_warnings=lr_divergence_warnings,
+        lr_dip_compensation_offers=lr_dip_compensation_offers,
         warnings=batch_warnings,
+        session=session,
+    )
+
+
+@router.post("/sessions/{session_id}/eq/mirror-dip", response_model=MirrorDipResponse)
+async def apply_or_dismiss_lr_dip_mirror(
+    request: Request,
+    session_id: str,
+    payload: MirrorDipRequest,
+) -> MirrorDipResponse:
+    """Apply, dismiss, or undo a guided L/R dip-mirroring compensation cut for a stereo pair."""
+    store = _get_store(request)
+    session = _require_session(store, session_id)
+    offer_dict = session.lr_dip_offers_by_pair.get(payload.pair_key)
+    res_rec = session.lr_dip_resolution_by_pair.get(payload.pair_key)
+    trace_sig = (
+        str(offer_dict.get("trace_sig", ""))
+        if isinstance(offer_dict, dict) and offer_dict.get("trace_sig")
+        else (
+            str(res_rec.get("trace_sig", ""))
+            if isinstance(res_rec, dict) and res_rec.get("trace_sig")
+            else _current_pair_trace_sig(store, session, payload.pair_key)
+        )
+    )
+    adapter = ManualDspAdapter()
+
+    if payload.undo:
+        stronger_id = (
+            str(res_rec.get("stronger_channel_id"))
+            if isinstance(res_rec, dict) and res_rec.get("stronger_channel_id")
+            else (str(offer_dict.get("stronger_channel_id")) if isinstance(offer_dict, dict) and offer_dict.get("stronger_channel_id") else "")
+        )
+        if not stronger_id:
+            raise HTTPException(status_code=404, detail=f"No applied L/R mirror cut found for pair '{payload.pair_key}'.")
+        stronger_ch = _require_channel(session, stronger_id)
+        prior_bands = res_rec.get("prior_bands") if isinstance(res_rec, dict) else None
+        if isinstance(prior_bands, list):
+            restored_dicts = [dict(b) for b in prior_bands]
+        else:
+            restored_dicts = [
+                dict(b)
+                for b in session.peq_bands_by_channel.get(stronger_ch.id, [])
+                if b.get("role") != "lr_mirror_cut"
+            ]
+        session.peq_bands_by_channel[stronger_ch.id] = restored_dicts
+        session.lr_dip_resolution_by_pair[payload.pair_key] = {
+            "status": "dismissed",
+            "trace_sig": trace_sig,
+            "stronger_channel_id": stronger_ch.id,
+        }
+        session.lr_dip_offers_by_pair.pop(payload.pair_key, None)
+        record_change_and_flag_downstream(session, "eq", detail=f"Undid L/R mirror cut on {stronger_ch.id}")
+        store.save_session(session)
+
+        restored_peq = [
+            PeqBand(
+                freq_hz=float(b["freq_hz"]),
+                gain_db=float(b["gain_db"]),
+                q=float(b["q"]),
+                role=str(b.get("role", "tonal_shape")),
+                notes=str(b.get("notes", "")),
+            )
+            for b in restored_dicts
+        ]
+        freqs_list, pred_list = _recompute_channel_predicted(store, session, stronger_ch, restored_peq)
+        card = adapter.format_peq_bands(stronger_ch.label, stronger_ch.id, restored_dicts, max_boost_db=session.max_boost_db)
+        return MirrorDipResponse(
+            pair_key=payload.pair_key,
+            status="undone",
+            stronger_channel_id=stronger_ch.id,
+            bands=[PeqBandDto(**bd) for bd in restored_dicts],
+            frequencies_hz=freqs_list,
+            predicted_db=pred_list,
+            dsp_card=card,
+            headroom=_build_headroom_dto(session),
+            session=session,
+        )
+
+    if not payload.apply:
+        session.lr_dip_resolution_by_pair[payload.pair_key] = {
+            "status": "dismissed",
+            "trace_sig": trace_sig,
+        }
+        session.lr_dip_offers_by_pair.pop(payload.pair_key, None)
+        store.save_session(session)
+        return MirrorDipResponse(
+            pair_key=payload.pair_key,
+            status="dismissed",
+            headroom=_build_headroom_dto(session),
+            session=session,
+        )
+
+    if not isinstance(offer_dict, dict):
+        raise HTTPException(status_code=404, detail=f"No pending L/R dip compensation offer for '{payload.pair_key}'.")
+
+    offer = LrDipCompensationOffer(
+        pair_key=str(offer_dict["pair_key"]),
+        weaker_channel_id=str(offer_dict["weaker_channel_id"]),
+        weaker_channel_label=str(offer_dict["weaker_channel_label"]),
+        stronger_channel_id=str(offer_dict["stronger_channel_id"]),
+        stronger_channel_label=str(offer_dict["stronger_channel_label"]),
+        center_hz=float(offer_dict["center_hz"]),
+        asymmetry_db=float(offer_dict["asymmetry_db"]),
+        proposed_cut_db=float(offer_dict["proposed_cut_db"]),
+        proposed_q=float(offer_dict["proposed_q"]),
+        summary=str(offer_dict["summary"]),
+    )
+    stronger_ch = _require_channel(session, offer.stronger_channel_id)
+    prior_bands = [dict(b) for b in session.peq_bands_by_channel.get(stronger_ch.id, [])]
+    existing_peq = [
+        PeqBand(
+            freq_hz=float(b["freq_hz"]),
+            gain_db=float(b["gain_db"]),
+            q=float(b["q"]),
+            role=str(b.get("role", "tonal_shape")),
+            notes=str(b.get("notes", "")),
+        )
+        for b in prior_bands
+    ]
+    updated_peq = apply_lr_mirror_cut(existing_peq, offer, max_bands=payload.max_bands)
+    new_band_dicts = [
+        {"freq_hz": b.freq_hz, "gain_db": b.gain_db, "q": b.q, "role": b.role, "notes": b.notes}
+        for b in updated_peq
+    ]
+    session.peq_bands_by_channel[stronger_ch.id] = new_band_dicts
+    session.lr_dip_resolution_by_pair[payload.pair_key] = {
+        "status": "applied",
+        "trace_sig": trace_sig,
+        "stronger_channel_id": stronger_ch.id,
+        "prior_bands": prior_bands,
+        "offer": asdict(offer),
+    }
+    session.lr_dip_offers_by_pair.pop(payload.pair_key, None)
+    record_change_and_flag_downstream(session, "eq", detail=f"Applied L/R mirror cut on {stronger_ch.id}")
+    store.save_session(session)
+
+    freqs_list, pred_list = _recompute_channel_predicted(store, session, stronger_ch, updated_peq)
+    card = adapter.format_peq_bands(stronger_ch.label, stronger_ch.id, new_band_dicts, max_boost_db=session.max_boost_db)
+    return MirrorDipResponse(
+        pair_key=payload.pair_key,
+        status="applied",
+        stronger_channel_id=stronger_ch.id,
+        bands=[PeqBandDto(**bd) for bd in new_band_dicts],
+        frequencies_hz=freqs_list,
+        predicted_db=pred_list,
+        dsp_card=card,
+        headroom=_build_headroom_dto(session),
         session=session,
     )
 

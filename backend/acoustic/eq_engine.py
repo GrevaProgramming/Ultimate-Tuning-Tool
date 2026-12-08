@@ -744,6 +744,193 @@ def enforce_lr_eq_divergence_guardrail(
 
 
 @dataclass(slots=True)
+class LrDipCompensationOffer:
+    """Guided recommendation to gently cut the stronger side to match an unfixable cabin dip."""
+
+    pair_key: str
+    weaker_channel_id: str
+    weaker_channel_label: str
+    stronger_channel_id: str
+    stronger_channel_label: str
+    center_hz: float
+    asymmetry_db: float
+    proposed_cut_db: float
+    proposed_q: float
+    summary: str
+
+
+def detect_lr_dip_compensation_offer(
+    *,
+    pair_key: str,
+    left_channel_id: str,
+    left_channel_label: str,
+    right_channel_id: str,
+    right_channel_label: str,
+    left_res: EqEngineResult,
+    right_res: EqEngineResult,
+    passband_lo_hz: float,
+    passband_hi_hz: float,
+    threshold_db: float = 4.5,
+    min_width_oct: float = 0.25,
+) -> Optional[LrDipCompensationOffer]:
+    """Detect sustained 1/3-oct L/R asymmetry (>= 4.5 dB over >= 0.25 oct) in 200-4000 Hz."""
+    if not left_res.frequencies_hz or not right_res.frequencies_hz:
+        return None
+    if not left_res.predicted_db or not right_res.predicted_db:
+        return None
+
+    lo_hz = max(200.0, float(passband_lo_hz))
+    hi_hz = min(4000.0, float(passband_hi_hz))
+    if hi_hz <= lo_hz * (2.0 ** min_width_oct):
+        return None
+
+    lf = np.asarray(left_res.frequencies_hz, dtype=np.float64)
+    lp = np.asarray(left_res.predicted_db, dtype=np.float64)
+    rf = np.asarray(right_res.frequencies_hz, dtype=np.float64)
+    rp = np.asarray(right_res.predicted_db, dtype=np.float64)
+
+    grid_lo = max(20.0, float(min(lf[0], rf[0])))
+    grid_hi = min(20000.0, float(max(lf[-1], rf[-1])))
+    if grid_hi <= lo_hz or grid_lo >= hi_hz:
+        return None
+
+    eval_grid = np.geomspace(grid_lo, grid_hi, 288)
+    pred_l = np.interp(eval_grid, lf, lp)
+    pred_r = np.interp(eval_grid, rf, rp)
+    sm_l = fractional_octave_smooth(eval_grid, pred_l, fraction_oct=1.0 / 3.0)
+    sm_r = fractional_octave_smooth(eval_grid, pred_r, fraction_oct=1.0 / 3.0)
+    diff = sm_l - sm_r  # >0 => Left stronger (Right weaker); <0 => Right stronger (Left weaker)
+
+    in_band = (eval_grid >= lo_hz) & (eval_grid <= hi_hz)
+    band_indices = np.where(in_band)[0]
+    if len(band_indices) < 2:
+        return None
+
+    span_floor_db = min(float(threshold_db), 3.0)
+    qualifying_runs: list[tuple[float, int, int, int]] = []  # (score, start_idx, end_idx, sign)
+    run_start: Optional[int] = None
+    run_sign = 0
+
+    def _flush_run(start_i: Optional[int], end_i: Optional[int], sign_val: int) -> None:
+        if start_i is None or end_i is None or end_i <= start_i:
+            return
+        seg = np.abs(diff[start_i : end_i + 1])
+        peak_val = float(np.max(seg))
+        if peak_val < threshold_db:
+            return
+        width_oct = math.log2(float(eval_grid[end_i] / max(eval_grid[start_i], 1.0)))
+        if width_oct < min_width_oct:
+            return
+        qualifying_runs.append((peak_val * width_oct, start_i, end_i, sign_val))
+
+    prev_idx: Optional[int] = None
+    for idx_np in band_indices:
+        idx = int(idx_np)
+        d = float(diff[idx])
+        if abs(d) >= span_floor_db:
+            sgn = 1 if d > 0 else -1
+            if run_start is None:
+                run_start = idx
+                run_sign = sgn
+            elif sgn != run_sign or (prev_idx is not None and idx != prev_idx + 1):
+                _flush_run(run_start, prev_idx, run_sign)
+                run_start = idx
+                run_sign = sgn
+            prev_idx = idx
+        else:
+            if run_start is not None:
+                _flush_run(run_start, prev_idx, run_sign)
+                run_start = None
+                run_sign = 0
+                prev_idx = None
+    if run_start is not None:
+        _flush_run(run_start, prev_idx, run_sign)
+
+    if not qualifying_runs:
+        return None
+
+    qualifying_runs.sort(key=lambda item: -item[0])
+    _score, start_idx, end_idx, run_sign = qualifying_runs[0]
+    width_oct = math.log2(float(eval_grid[end_idx] / max(eval_grid[start_idx], 1.0)))
+    local_abs = np.abs(diff[start_idx : end_idx + 1])
+    idx_peak = start_idx + int(np.argmax(local_abs))
+
+    center_hz = round(float(eval_grid[idx_peak]), 1)
+    asymmetry_db = round(float(abs(diff[idx_peak])), 1)
+    if run_sign > 0:
+        weaker_id, weaker_label = right_channel_id, right_channel_label
+        stronger_id, stronger_label = left_channel_id, left_channel_label
+    else:
+        weaker_id, weaker_label = left_channel_id, left_channel_label
+        stronger_id, stronger_label = right_channel_id, right_channel_label
+
+    proposed_cut_db = round(float(max(-5.0, min(-1.5, -0.75 * asymmetry_db))), 1)
+    proposed_q = round(float(np.clip(1.414 / max(width_oct, 0.55), 1.2, 2.5)), 2)
+    summary = (
+        f"Your {weaker_label} has a -{asymmetry_db:.1f} dB cabin dip around {int(round(center_hz))} Hz "
+        f"that EQ can't safely boost. Gently cutting {stronger_label} by {proposed_cut_db:+.1f} dB here "
+        f"will keep vocals centered instead of pulling toward {stronger_label}."
+    )
+    return LrDipCompensationOffer(
+        pair_key=pair_key,
+        weaker_channel_id=weaker_id,
+        weaker_channel_label=weaker_label,
+        stronger_channel_id=stronger_id,
+        stronger_channel_label=stronger_label,
+        center_hz=center_hz,
+        asymmetry_db=asymmetry_db,
+        proposed_cut_db=proposed_cut_db,
+        proposed_q=proposed_q,
+        summary=summary,
+    )
+
+
+def apply_lr_mirror_cut(
+    bands: list[PeqBand],
+    offer: LrDipCompensationOffer,
+    max_bands: int = 10,
+) -> list[PeqBand]:
+    """Append a bounded gentle mirror cut band to the stronger channel without exceeding max_bands."""
+    cleaned = [b for b in bands if b.role != "lr_mirror_cut"]
+    limit = max(1, int(max_bands))
+    while len(cleaned) >= limit:
+        drop_idx = min(range(len(cleaned)), key=lambda i: abs(cleaned[i].gain_db))
+        cleaned.pop(drop_idx)
+
+    mirror_band = PeqBand(
+        freq_hz=round(float(offer.center_hz), 1),
+        gain_db=round(float(max(-5.0, min(0.0, offer.proposed_cut_db))), 1),
+        q=round(float(np.clip(offer.proposed_q, 1.2, 2.5)), 2),
+        role="lr_mirror_cut",
+        notes=f"Guided L/R mirror cut matching {offer.weaker_channel_label} cabin dip at {int(round(offer.center_hz))} Hz",
+    )
+    cleaned.append(mirror_band)
+    cleaned.sort(key=lambda b: b.freq_hz)
+    return cleaned
+
+
+def recompute_predicted_eq_curve(
+    frequencies_hz: list[float],
+    magnitude_db: list[float],
+    bands: list[PeqBand],
+    existing_peq_bands: Optional[list[dict[str, Any]]] = None,
+) -> tuple[list[float], list[float]]:
+    """Resample raw FR onto the 288-bin log grid and evaluate PEQ cascade."""
+    raw_f = np.asarray(frequencies_hz, dtype=np.float64)
+    raw_m = np.asarray(magnitude_db, dtype=np.float64)
+    finite = np.isfinite(raw_f) & np.isfinite(raw_m) & (raw_f > 0)
+    raw_f, raw_m = raw_f[finite], raw_m[finite]
+    order = np.argsort(raw_f)
+    raw_f, raw_m = raw_f[order], raw_m[order]
+    if existing_peq_bands:
+        raw_m = _subtract_existing_peq_mag(raw_f, raw_m, existing_peq_bands)
+    grid = np.geomspace(max(20.0, float(raw_f[0])), min(20000.0, float(raw_f[-1])), 288)
+    raw_db = np.interp(grid, raw_f, raw_m)
+    pred = apply_peq_cascade(grid, raw_db, bands)
+    return np.round(grid, 2).tolist(), np.round(pred, 2).tolist()
+
+
+@dataclass(slots=True)
 class ChannelHeadroomAudit:
     """Electrical digital headroom audit for one DSP channel."""
 

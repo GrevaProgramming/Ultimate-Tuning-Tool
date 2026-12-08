@@ -106,6 +106,16 @@ export interface TuningSession {
   selected_target_curve_id: string;
   max_boost_db: number;
   last_ta_solve_sig?: Record<string, string>;
+  lr_dip_offers_by_pair?: Record<string, LrDipCompensationOffer & { trace_sig?: string }>;
+  lr_dip_resolution_by_pair?: Record<
+    string,
+    {
+      status: string;
+      trace_sig?: string;
+      stronger_channel_id?: string;
+      offer?: LrDipCompensationOffer;
+    }
+  >;
   notes: string;
 }
 
@@ -319,7 +329,33 @@ export interface SolveEqResponse {
   unshifted_target_db?: number[];
   headroom?: SystemHeadroomPlan | null;
   lr_divergence_warning?: string | null;
+  lr_dip_compensation_offer?: LrDipCompensationOffer | null;
   warnings?: string[];
+}
+
+export interface LrDipCompensationOffer {
+  pair_key: string;
+  weaker_channel_id: string;
+  weaker_channel_label: string;
+  stronger_channel_id: string;
+  stronger_channel_label: string;
+  center_hz: number;
+  asymmetry_db: number;
+  proposed_cut_db: number;
+  proposed_q: number;
+  summary: string;
+}
+
+export interface MirrorDipResponse {
+  pair_key: string;
+  status: "applied" | "dismissed" | "undone";
+  stronger_channel_id?: string | null;
+  bands: PeqBand[];
+  frequencies_hz: number[];
+  predicted_db: number[];
+  dsp_card?: DspInstructionCard | null;
+  headroom?: SystemHeadroomPlan | null;
+  session: TuningSession;
 }
 
 export interface PairTargetCurveDto {
@@ -387,6 +423,7 @@ export interface SolveAllEqResponse {
   target_shift_db: number;
   headroom?: SystemHeadroomPlan | null;
   lr_divergence_warnings?: Record<string, string>;
+  lr_dip_compensation_offers?: Record<string, LrDipCompensationOffer>;
   session: TuningSession;
   warnings?: string[];
 }
@@ -1026,6 +1063,14 @@ export const api = {
     }
   ) =>
     apiFetch<SolveAllEqResponse>(`/api/sessions/${sessionId}/solve/eq-all`, {
+      method: "POST",
+      body: JSON.stringify(payload),
+    }),
+  applyMirrorDip: (
+    sessionId: string,
+    payload: { pair_key: string; apply: boolean; undo?: boolean; max_bands?: number }
+  ) =>
+    apiFetch<MirrorDipResponse>(`/api/sessions/${sessionId}/eq/mirror-dip`, {
       method: "POST",
       body: JSON.stringify(payload),
     }),

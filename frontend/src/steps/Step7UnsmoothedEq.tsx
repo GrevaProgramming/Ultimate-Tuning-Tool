@@ -1,6 +1,7 @@
 import { ChangeEvent, useCallback, useEffect, useMemo, useRef, useState } from "react";
 import {
   api,
+  LrDipCompensationOffer,
   PairTargetsResponse,
   SnrCheckResult,
   SolveEqResponse,
@@ -51,6 +52,18 @@ function median(vals: number[]): number {
   return s.length % 2 === 0 ? (s[mid - 1] + s[mid]) / 2 : s[mid];
 }
 
+function extractAppliedMirrors(session: TuningSession): Record<string, LrDipCompensationOffer> {
+  const out: Record<string, LrDipCompensationOffer> = {};
+  const resMap = session.lr_dip_resolution_by_pair;
+  if (!resMap) return out;
+  for (const [pairKey, rec] of Object.entries(resMap)) {
+    if (rec?.status === "applied" && rec.offer) {
+      out[pairKey] = rec.offer;
+    }
+  }
+  return out;
+}
+
 export function Step7UnsmoothedEq({ session, useMock, onSessionUpdate, onNext }: Props) {
   const [channelId, setChannelId] = useState(session.channels[0]?.id || "");
   const [maxBoost, setMaxBoost] = useState(session.max_boost_db || 4.5);
@@ -73,6 +86,11 @@ export function Step7UnsmoothedEq({ session, useMock, onSessionUpdate, onNext }:
   } | null>(null);
   const [headroom, setHeadroom] = useState<SystemHeadroomPlan | null>(null);
   const [mutePrompt, setMutePrompt] = useState<MutePromptTarget | null>(null);
+  const [pendingDipOffers, setPendingDipOffers] = useState<LrDipCompensationOffer[]>([]);
+  const [appliedMirrorByPair, setAppliedMirrorByPair] = useState<Record<string, LrDipCompensationOffer>>(() =>
+    extractAppliedMirrors(session)
+  );
+  const [mirrorBusy, setMirrorBusy] = useState(false);
   const [measuringId, setMeasuringId] = useState<string | null>(null);
   const [busy, setBusy] = useState(false);
   const [err, setErr] = useState<string | null>(null);
@@ -117,6 +135,31 @@ export function Step7UnsmoothedEq({ session, useMock, onSessionUpdate, onNext }:
   useEffect(() => {
     loadWorkspaceData();
   }, [loadWorkspaceData, session.selected_target_curve_id]);
+
+  useEffect(() => {
+    setAppliedMirrorByPair(extractAppliedMirrors(session));
+  }, [session.session_id]);
+
+  useEffect(() => {
+    const resMap = session.lr_dip_resolution_by_pair;
+    if (!resMap || Object.keys(resMap).length === 0) return;
+    setAppliedMirrorByPair((prev) => {
+      const next = { ...prev };
+      let changed = false;
+      for (const [pairKey, rec] of Object.entries(resMap)) {
+        if (rec?.status === "applied" && rec.offer) {
+          if (next[pairKey] !== rec.offer) {
+            next[pairKey] = rec.offer;
+            changed = true;
+          }
+        } else if (next[pairKey]) {
+          delete next[pairKey];
+          changed = true;
+        }
+      }
+      return changed ? next : prev;
+    });
+  }, [session.lr_dip_resolution_by_pair]);
 
   const handleStrategyChange = async (strategy: "bypass" | "subtract_imported") => {
     setErr(null);
@@ -171,6 +214,16 @@ export function Step7UnsmoothedEq({ session, useMock, onSessionUpdate, onNext }:
       ]);
       setPlotsByCh((prev) => ({ ...prev, [cid]: plot }));
       setMmmCountsByCh((prev) => ({ ...prev, [cid]: (prev[cid] || 0) + 1 }));
+      const capturedCh = session.channels.find((c) => c.id === cid);
+      if (capturedCh) {
+        setPendingDipOffers((prev) => prev.filter((o) => o.pair_key !== capturedCh.pair_key));
+        setAppliedMirrorByPair((prev) => {
+          if (!prev[capturedCh.pair_key]) return prev;
+          const next = { ...prev };
+          delete next[capturedCh.pair_key];
+          return next;
+        });
+      }
       if (updatedPairs) setPairTargets(updatedPairs);
     } catch (ex) {
       setErr(ex instanceof Error ? ex.message : String(ex));
@@ -194,6 +247,16 @@ export function Step7UnsmoothedEq({ session, useMock, onSessionUpdate, onNext }:
         delete next[cid];
         return next;
       });
+      const resetCh = session.channels.find((c) => c.id === cid);
+      if (resetCh) {
+        setPendingDipOffers((prev) => prev.filter((o) => o.pair_key !== resetCh.pair_key));
+        setAppliedMirrorByPair((prev) => {
+          if (!prev[resetCh.pair_key]) return prev;
+          const next = { ...prev };
+          delete next[resetCh.pair_key];
+          return next;
+        });
+      }
       onSessionUpdate(res.session);
       api.getPairTargets(session.session_id).then(setPairTargets).catch(() => {});
     } catch (ex) {
@@ -240,6 +303,10 @@ export function Step7UnsmoothedEq({ session, useMock, onSessionUpdate, onNext }:
       }
       setEqWarnings(soloWarnings);
       if (res.headroom) setHeadroom(res.headroom);
+      if (res.lr_dip_compensation_offer) {
+        const offer = res.lr_dip_compensation_offer;
+        setPendingDipOffers((prev) => [...prev.filter((o) => o.pair_key !== offer.pair_key), offer]);
+      }
       onSessionUpdate(res.session);
       api.getPairTargets(session.session_id).then(setPairTargets).catch(() => {});
     } catch (ex) {
@@ -285,12 +352,86 @@ export function Step7UnsmoothedEq({ session, useMock, onSessionUpdate, onNext }:
         }
       }
       setEqWarnings(Array.from(new Set(combinedWarnings)));
+      const batchOffers = Object.values(res.lr_dip_compensation_offers || {});
+      if (batchOffers.length > 0) {
+        setPendingDipOffers((prev) => {
+          const incomingKeys = new Set(batchOffers.map((o) => o.pair_key));
+          return [...prev.filter((o) => !incomingKeys.has(o.pair_key)), ...batchOffers];
+        });
+      }
       onSessionUpdate(res.session);
       api.getPairTargets(session.session_id).then(setPairTargets).catch(() => {});
     } catch (ex) {
       setErr(ex instanceof Error ? ex.message : String(ex));
     } finally {
       setBusy(false);
+    }
+  };
+
+  const applyMirrorUpdateToChannel = (res: Awaited<ReturnType<typeof api.applyMirrorDip>>) => {
+    const chId = res.stronger_channel_id;
+    if (chId) {
+      setResultsByCh((prev) => {
+        const cur = prev[chId];
+        if (!cur) return prev;
+        return {
+          ...prev,
+          [chId]: {
+            ...cur,
+            bands: res.bands,
+            frequencies_hz: res.frequencies_hz.length ? res.frequencies_hz : cur.frequencies_hz,
+            predicted_db: res.predicted_db.length ? res.predicted_db : cur.predicted_db,
+            dsp_card: res.dsp_card || cur.dsp_card,
+            headroom: res.headroom ?? cur.headroom,
+            lr_dip_compensation_offer: null,
+            session: res.session,
+          },
+        };
+      });
+    }
+    if (res.headroom) setHeadroom(res.headroom);
+    onSessionUpdate(res.session);
+  };
+
+  const handleMirrorDecision = async (offer: LrDipCompensationOffer, apply: boolean) => {
+    setMirrorBusy(true);
+    setErr(null);
+    try {
+      const res = await api.applyMirrorDip(session.session_id, {
+        pair_key: offer.pair_key,
+        apply,
+      });
+      applyMirrorUpdateToChannel(res);
+      if (apply) {
+        setAppliedMirrorByPair((prev) => ({ ...prev, [offer.pair_key]: offer }));
+      }
+      setPendingDipOffers((prev) => prev.filter((o) => o.pair_key !== offer.pair_key));
+    } catch (ex) {
+      setErr(ex instanceof Error ? ex.message : String(ex));
+    } finally {
+      setMirrorBusy(false);
+    }
+  };
+
+  const handleUndoMirror = async (pairKey: string) => {
+    setMirrorBusy(true);
+    setErr(null);
+    try {
+      const res = await api.applyMirrorDip(session.session_id, {
+        pair_key: pairKey,
+        apply: false,
+        undo: true,
+      });
+      applyMirrorUpdateToChannel(res);
+      setAppliedMirrorByPair((prev) => {
+        const next = { ...prev };
+        delete next[pairKey];
+        return next;
+      });
+    } catch (ex) {
+      setErr(ex instanceof Error ? ex.message : String(ex));
+    } finally {
+      setMirrorBusy(false);
     }
   };
 
@@ -345,6 +486,9 @@ export function Step7UnsmoothedEq({ session, useMock, onSessionUpdate, onNext }:
   const limitingLabel = result?.limiting_channel_label || batchSummary?.limiting || align?.limiting_channel_label || null;
   const shiftDb = result?.target_shift_db ?? batchSummary?.shiftDb ?? align?.downward_shift_db ?? 0;
 
+  const activeOffer = pendingDipOffers[0] || null;
+  const appliedMirrors = Object.values(appliedMirrorByPair);
+
   return (
     <>
       <ChannelMutePrompt
@@ -352,6 +496,63 @@ export function Step7UnsmoothedEq({ session, useMock, onSessionUpdate, onNext }:
         target={mutePrompt}
         onClose={() => setMutePrompt(null)}
       />
+
+      {activeOffer && (
+        <div
+          role="dialog"
+          aria-modal="true"
+          aria-label="Center Image Recommendation: Match Left & Right?"
+          className="utt-modal-backdrop"
+        >
+          <div className="utt-modal-card">
+            <div
+              className="utt-modal-header"
+              style={{ display: "flex", justifyContent: "space-between", alignItems: "center" }}
+            >
+              <span className="badge info">Center Image Assist</span>
+              {pendingDipOffers.length > 1 && (
+                <span className="badge muted">1 of {pendingDipOffers.length}</span>
+              )}
+            </div>
+            <h3 style={{ margin: "0 0 0.5rem 0", fontSize: "1.05rem", color: "var(--text-heading)" }}>
+              Center Image Recommendation: Match Left &amp; Right?
+            </h3>
+            <p style={{ margin: "0 0 0.65rem 0", fontSize: "0.86rem", color: "#cfd6e2", lineHeight: 1.45 }}>
+              {activeOffer.summary}
+            </p>
+            <div
+              className="banner info"
+              style={{ marginBottom: "0.9rem", fontSize: "0.82rem", justifyContent: "space-between" }}
+            >
+              <span>
+                Proposed Cut on <strong>{activeOffer.stronger_channel_label}</strong>
+              </span>
+              <span className="mono">
+                {activeOffer.proposed_cut_db.toFixed(1)} dB @ {Math.round(activeOffer.center_hz)} Hz · Q{" "}
+                {activeOffer.proposed_q.toFixed(1)}
+              </span>
+            </div>
+            <div className="row" style={{ justifyContent: "flex-end", gap: "0.55rem", flexWrap: "wrap" }}>
+              <button
+                type="button"
+                className="btn"
+                disabled={mirrorBusy}
+                onClick={() => handleMirrorDecision(activeOffer, false)}
+              >
+                No, Don&apos;t Compensate
+              </button>
+              <button
+                type="button"
+                className="btn primary"
+                disabled={mirrorBusy}
+                onClick={() => handleMirrorDecision(activeOffer, true)}
+              >
+                {mirrorBusy ? "Applying..." : "Yes, Compensate (Recommended)"}
+              </button>
+            </div>
+          </div>
+        </div>
+      )}
 
       <StepShell
         step={7}
@@ -680,6 +881,28 @@ export function Step7UnsmoothedEq({ session, useMock, onSessionUpdate, onNext }:
             </div>
           </div>
         )}
+
+        {appliedMirrors.map((mirrorOffer) => (
+          <div
+            key={mirrorOffer.pair_key}
+            className="banner ok"
+            style={{ fontSize: "0.82rem", justifyContent: "space-between", alignItems: "center", gap: "0.5rem" }}
+          >
+            <span>
+              <strong>Center-Image Mirror Cut Active:</strong> {mirrorOffer.stronger_channel_label} gently matched (
+              {mirrorOffer.proposed_cut_db.toFixed(1)} dB @ {Math.round(mirrorOffer.center_hz)} Hz, Q{" "}
+              {mirrorOffer.proposed_q.toFixed(1)}).
+            </span>
+            <button
+              type="button"
+              className="btn sm"
+              disabled={mirrorBusy}
+              onClick={() => handleUndoMirror(mirrorOffer.pair_key)}
+            >
+              {mirrorBusy ? "Undoing..." : "Undo"}
+            </button>
+          </div>
+        ))}
 
         <HeadroomBar
           sessionId={session.session_id}

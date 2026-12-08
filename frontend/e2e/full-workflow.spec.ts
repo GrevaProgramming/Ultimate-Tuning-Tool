@@ -202,7 +202,13 @@ test.describe("Ultimate Tuning Tool E2E (Steps 00-10 + Resilience)", () => {
       await addAvgButtons.first().click();
       await expect(page.getByRole("button", { name: "Capturing..." })).toHaveCount(0);
     }
+
     await page.getByRole("button", { name: /Solve All Measured Channels/i }).click();
+    const dipDialog = page.getByRole("dialog", { name: "Center Image Recommendation: Match Left & Right?" });
+    if (await dipDialog.isVisible().catch(() => false)) {
+      await dipDialog.getByRole("button", { name: "No, Don't Compensate" }).click();
+      await expect(dipDialog).toBeHidden();
+    }
     await expect(page.getByText(/Solved EQ for/i)).toBeVisible();
     await expect(page.getByText("Helix .afpx")).toHaveCount(0);
     await expect(page.getByRole("link", { name: "Helix REQ .txt" })).toBeVisible();
@@ -249,5 +255,181 @@ test.describe("Ultimate Tuning Tool E2E (Steps 00-10 + Resilience)", () => {
 
     expect(pageErrors).toEqual([]);
     expect(consoleErrors).toEqual([]);
+  });
+
+  test("Step 7 L/R dip-mirroring modal renders and resolves on click", async ({ page }) => {
+    const pageErrors: string[] = [];
+    page.on("pageerror", (err) => pageErrors.push(err.message));
+
+    await page.goto("/");
+
+    const launchDialog = page.getByRole("dialog", { name: "Is this system already tuned?" });
+    await expect(launchDialog).toBeVisible();
+    await launchDialog.getByRole("button", { name: /No — Fresh Tune/i }).click();
+    await expect(launchDialog).toBeHidden();
+
+    // Jump to Step 07 via sidebar navigation
+    await page.locator("nav.step-nav button.step-btn", { hasText: /Unsmoothed EQ/i }).click();
+    const saveDialog = page.getByRole("dialog", { name: "Save Progress Check" });
+    if (await saveDialog.isVisible().catch(() => false)) {
+      await saveDialog.getByRole("button", { name: /Continue Without Saving/i }).click();
+    }
+    await expect(page.getByRole("heading", { name: /Unsmoothed-Aware EQ Engine/i })).toBeVisible();
+
+    let capturedApplyPayload: Record<string, unknown> | null = null;
+    const baseSession = await (await page.request.get("/api/sessions")).json().then((arr) => arr[0]);
+
+    const mockOffer = {
+      pair_key: "midbass",
+      weaker_channel_id: "FL_Midbass",
+      weaker_channel_label: "Front Left Midbass",
+      stronger_channel_id: "FR_Midbass",
+      stronger_channel_label: "Front Right Midbass",
+      center_hz: 300,
+      asymmetry_db: 6.8,
+      proposed_cut_db: -5.0,
+      proposed_q: 1.8,
+      summary:
+        "Your Front Left Midbass has a -6.8 dB cabin dip around 300 Hz that EQ can't safely boost. Gently cutting Front Right Midbass by -5.0 dB here will keep vocals centered instead of pulling toward Front Right Midbass.",
+    };
+
+    const dummyFreqs = [80, 150, 300, 600, 1200, 2400];
+    const dummyDb = [78, 79, 73, 80, 80, 79];
+
+    await page.route("**/api/sessions/*/solve/eq-all", async (route) => {
+      await route.fulfill({
+        status: 200,
+        contentType: "application/json",
+        body: JSON.stringify({
+          results: [
+            {
+              channel_id: "FL_Midbass",
+              target_curve_id: baseSession.selected_target_curve_id,
+              max_boost_db: 4.5,
+              frequencies_hz: dummyFreqs,
+              raw_db: dummyDb,
+              smoothed_db: dummyDb,
+              target_db: [80, 80, 80, 80, 80, 80],
+              predicted_db: dummyDb,
+              null_masks: [],
+              reflection_spikes: [],
+              bands: [],
+              dsp_card: {
+                title: "Front Left Midbass",
+                channel_id: "FL_Midbass",
+                warning_banner: null,
+                rows: [],
+                copy_text: "",
+              },
+              session: baseSession,
+              traces_averaged: 1,
+              target_shift_db: 0,
+              low_end_capped: true,
+              lr_dip_compensation_offer: mockOffer,
+              warnings: [],
+            },
+            {
+              channel_id: "FR_Midbass",
+              target_curve_id: baseSession.selected_target_curve_id,
+              max_boost_db: 4.5,
+              frequencies_hz: dummyFreqs,
+              raw_db: [80, 80, 80, 80, 80, 80],
+              smoothed_db: [80, 80, 80, 80, 80, 80],
+              target_db: [80, 80, 80, 80, 80, 80],
+              predicted_db: [80, 80, 80, 80, 80, 80],
+              null_masks: [],
+              reflection_spikes: [],
+              bands: [],
+              dsp_card: {
+                title: "Front Right Midbass",
+                channel_id: "FR_Midbass",
+                warning_banner: null,
+                rows: [],
+                copy_text: "",
+              },
+              session: baseSession,
+              traces_averaged: 1,
+              target_shift_db: 0,
+              low_end_capped: true,
+              lr_dip_compensation_offer: mockOffer,
+              warnings: [],
+            },
+          ],
+          solved_channel_ids: ["FL_Midbass", "FR_Midbass"],
+          skipped_channel_ids: [],
+          target_shift_db: 0,
+          lr_dip_compensation_offers: { midbass: mockOffer },
+          warnings: [],
+          session: baseSession,
+        }),
+      });
+    });
+
+    await page.route("**/api/sessions/*/eq/mirror-dip", async (route) => {
+      const reqBody = route.request().postDataJSON() as Record<string, unknown>;
+      capturedApplyPayload = reqBody;
+      const isUndo = Boolean(reqBody.undo);
+      const isApply = Boolean(reqBody.apply) && !isUndo;
+      await route.fulfill({
+        status: 200,
+        contentType: "application/json",
+        body: JSON.stringify({
+          pair_key: "midbass",
+          status: isUndo ? "undone" : isApply ? "applied" : "dismissed",
+          stronger_channel_id: "FR_Midbass",
+          bands: isApply
+            ? [
+                {
+                  freq_hz: 300,
+                  gain_db: -5.0,
+                  q: 1.8,
+                  role: "lr_mirror_cut",
+                  notes: "Guided L/R mirror cut",
+                },
+              ]
+            : [],
+          frequencies_hz: dummyFreqs,
+          predicted_db: isApply ? [80, 79.5, 75.0, 79.5, 80, 80] : [80, 80, 80, 80, 80, 80],
+          dsp_card: {
+            title: "Front Right Midbass",
+            channel_id: "FR_Midbass",
+            warning_banner: null,
+            rows: [],
+            copy_text: "",
+          },
+          headroom: null,
+          session: baseSession,
+        }),
+      });
+    });
+
+    const step2Accordion = page.locator("details.step-accordion").filter({
+      has: page.locator(":scope > summary", { hasText: /^2\./ }),
+    });
+    if ((await step2Accordion.getAttribute("open")) === null) {
+      await step2Accordion.locator(":scope > summary").click();
+    }
+
+    await page.getByRole("button", { name: /Solve All Measured Channels/i }).click();
+
+    const dipDialog = page.getByRole("dialog", {
+      name: "Center Image Recommendation: Match Left & Right?",
+    });
+    await expect(dipDialog).toBeVisible();
+    await expect(dipDialog.getByText(/-6\.8 dB cabin dip around 300 Hz/i)).toBeVisible();
+    await expect(dipDialog.getByRole("button", { name: "No, Don't Compensate" })).toBeVisible();
+
+    await dipDialog.getByRole("button", { name: "Yes, Compensate (Recommended)" }).click();
+    await expect(dipDialog).toBeHidden();
+    expect(capturedApplyPayload).toMatchObject({ pair_key: "midbass", apply: true });
+
+    await expect(page.getByText(/Center-Image Mirror Cut Active:/i)).toBeVisible();
+    const undoBtn = page.getByRole("button", { name: "Undo", exact: true });
+    await expect(undoBtn).toBeVisible();
+    await undoBtn.click();
+    await expect(page.getByText(/Center-Image Mirror Cut Active:/i)).toHaveCount(0);
+    expect(capturedApplyPayload).toMatchObject({ pair_key: "midbass", apply: false, undo: true });
+
+    expect(pageErrors).toEqual([]);
   });
 });

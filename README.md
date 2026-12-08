@@ -21,7 +21,7 @@
 
 ## Quick Start
 
-1. Download **`UTT-Setup-1.4.1.exe`** from **[Releases](https://github.com/GrevaProgramming/Ultimate-Tuning-Tool/releases/latest)** and run the installer.
+1. Download **`UTT-Setup-1.4.2.exe`** from **[Releases](https://github.com/GrevaProgramming/Ultimate-Tuning-Tool/releases/latest)** and run the installer.
 2. Open **UTT** — if you don't have Room EQ Wizard yet, click **Auto-Install REW (1-Click)** inside the app (works with both REW Free and Pro).
 3. Plug in your USB mic, load its 90° calibration file, and follow the steps. Built-in auto-updates keep you current.
 

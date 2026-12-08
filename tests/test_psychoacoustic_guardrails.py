@@ -13,8 +13,11 @@ import pytest
 
 from backend.acoustic.crossovers import _filter_response_db
 from backend.acoustic.eq_engine import (
+    EqEngineResult,
     apply_peq_cascade,
+    detect_lr_dip_compensation_offer,
     enforce_lr_eq_divergence_guardrail,
+    fractional_octave_smooth,
     run_unsmoothed_eq_engine,
 )
 from backend.acoustic.phase import (
@@ -454,3 +457,319 @@ def test_solo_solve_eq_enforces_lr_divergence_and_sim_bridge_first_arrival(monke
     mock_client = TestClient(mock_app)
     mock_ir = mock_client.get(f"/measurements/{mock_rec.index}/impulse-response").json()
     assert mock_ir["arrivalMethod"] == "first_arrival"
+
+
+# ---- 6. Guided Step 7 L/R Dip-Mirroring Compensation ----
+
+
+def _setup_broad_dip_session(monkeypatch, tmp_path: Path, subdir: str):
+    monkeypatch.setenv("UTT_DATA_DIR", str(tmp_path / subdir))
+    app = create_app(AppConfig())
+    client = TestClient(app)
+    sid = client.post("/api/sessions", json={"name": "Dip Mirror", "topology_preset": "2way_front_sub"}).json()[
+        "session_id"
+    ]
+    for cid in ("FL_Midbass", "FR_Midbass"):
+        client.patch(
+            f"/api/sessions/{sid}/channels/{cid}/dsp",
+            json={"hpf_hz": 80.0, "hpf_slope_db": 24, "lpf_hz": 2500.0, "lpf_slope_db": 24},
+        )
+    freqs = _log_freqs()
+    f_list = freqs.tolist()
+    # Broad -11.5 dB cabin dip centered at 300 Hz (~0.55 oct FWHM) on Left leaves ~-6.9 dB residual post-EQ
+    mags_l = (80.0 - 11.5 * np.exp(-0.5 * (np.log2(freqs / 300.0) / 0.28) ** 2)).tolist()
+    mags_r = np.full_like(freqs, 80.0).tolist()
+    for cid, mm in (("FL_Midbass", mags_l), ("FR_Midbass", mags_r)):
+        app.state.store.save_trace(
+            sid,
+            cid,
+            TraceStage.MMM_EQ,
+            MeasurementBundle(
+                summary=MeasurementSummary(id=cid, title=f"{cid}_MMM"),
+                frequency_response=FrequencyResponseData(
+                    frequencies_hz=f_list,
+                    magnitude_db=mm,
+                    phase_deg=np.zeros_like(freqs).tolist(),
+                    start_freq_hz=float(f_list[0]),
+                ),
+            ),
+        )
+    return app, client, sid
+
+
+def test_lr_dip_compensation_triggers_on_broad_300hz_dip_and_leaves_default_untouched(
+    monkeypatch, tmp_path: Path
+) -> None:
+    """Broad 300 Hz single-side dip emits an offer without mutating the stronger side by default."""
+    _app, client, sid = _setup_broad_dip_session(monkeypatch, tmp_path, "utt_dip_trigger")
+    res = client.post(
+        f"/api/sessions/{sid}/solve/eq-all",
+        json={"max_boost_db": 2.0, "use_weakest_speaker_leveling": True},
+    )
+    assert res.status_code == 200
+    body = res.json()
+
+    offers = body["lr_dip_compensation_offers"]
+    assert "midbass" in offers
+    offer = offers["midbass"]
+    assert offer["weaker_channel_id"] == "FL_Midbass"
+    assert offer["stronger_channel_id"] == "FR_Midbass"
+    assert 220.0 <= offer["center_hz"] <= 380.0
+    assert offer["asymmetry_db"] >= 4.5
+    assert -5.0 <= offer["proposed_cut_db"] < 0.0
+    assert 1.2 <= offer["proposed_q"] <= 2.5
+
+    # Default solve keeps stronger channel untouched (no auto mirror cut)
+    right_bands = body["session"]["peq_bands_by_channel"]["FR_Midbass"]
+    assert all(b["role"] != "lr_mirror_cut" for b in right_bands)
+    assert all(not (220.0 <= b["freq_hz"] <= 380.0 and b["gain_db"] <= -1.5) for b in right_bands)
+
+
+def test_lr_dip_compensation_apply_reduces_asymmetry_clears_offer_and_supports_undo(
+    monkeypatch, tmp_path: Path
+) -> None:
+    """Applying the offer adds a gentle bounded cut on the stronger channel, reduces asymmetry, and supports undo."""
+    _app, client, sid = _setup_broad_dip_session(monkeypatch, tmp_path, "utt_dip_apply")
+    solve_res = client.post(
+        f"/api/sessions/{sid}/solve/eq-all",
+        json={"max_boost_db": 2.0, "use_weakest_speaker_leveling": True},
+    )
+    assert solve_res.status_code == 200
+    solve_body = solve_res.json()
+    by_ch = {r["channel_id"]: r for r in solve_body["results"]}
+    prior_right_bands = list(solve_body["session"]["peq_bands_by_channel"]["FR_Midbass"])
+
+    grid = np.asarray(by_ch["FL_Midbass"]["frequencies_hz"], dtype=np.float64)
+    sm_l = fractional_octave_smooth(grid, np.asarray(by_ch["FL_Midbass"]["predicted_db"], dtype=np.float64), 1.0 / 3.0)
+    sm_r_before = fractional_octave_smooth(
+        grid, np.asarray(by_ch["FR_Midbass"]["predicted_db"], dtype=np.float64), 1.0 / 3.0
+    )
+    idx_300 = int(np.argmin(np.abs(grid - 300.0)))
+    asym_before = abs(float(sm_l[idx_300] - sm_r_before[idx_300]))
+
+    apply_res = client.post(
+        f"/api/sessions/{sid}/eq/mirror-dip",
+        json={"pair_key": "midbass", "apply": True},
+    )
+    assert apply_res.status_code == 200
+    apply_body = apply_res.json()
+    assert apply_body["status"] == "applied"
+    assert apply_body["stronger_channel_id"] == "FR_Midbass"
+
+    mirror_bands = [b for b in apply_body["bands"] if b["role"] == "lr_mirror_cut"]
+    assert len(mirror_bands) == 1
+    assert -5.0 <= mirror_bands[0]["gain_db"] < 0.0
+    assert 1.2 <= mirror_bands[0]["q"] <= 2.5
+
+    pred_grid = np.asarray(apply_body["frequencies_hz"], dtype=np.float64)
+    sm_r_after = fractional_octave_smooth(
+        pred_grid, np.asarray(apply_body["predicted_db"], dtype=np.float64), 1.0 / 3.0
+    )
+    sm_r_after_on_grid = np.interp(grid, pred_grid, sm_r_after)
+    asym_after = abs(float(sm_l[idx_300] - sm_r_after_on_grid[idx_300]))
+    assert asym_after < asym_before - 1.5
+
+    # Offer is resolved for these traces
+    re_solve = client.post(
+        f"/api/sessions/{sid}/solve/eq-all",
+        json={"max_boost_db": 2.0, "use_weakest_speaker_leveling": True},
+    ).json()
+    assert "midbass" not in re_solve["lr_dip_compensation_offers"]
+
+    # One-click undo restores prior stronger-channel bands cleanly
+    undo_res = client.post(
+        f"/api/sessions/{sid}/eq/mirror-dip",
+        json={"pair_key": "midbass", "apply": False, "undo": True},
+    )
+    assert undo_res.status_code == 200
+    undo_body = undo_res.json()
+    assert undo_body["status"] == "undone"
+    restored = undo_body["session"]["peq_bands_by_channel"]["FR_Midbass"]
+    assert all(b["role"] != "lr_mirror_cut" for b in restored)
+    assert restored == prior_right_bands
+
+
+def test_lr_dip_compensation_ignores_narrow_comb_notch_and_sub_bass_dip() -> None:
+    """Razor-thin Q>=8 comb teeth and <200 Hz sub-bass dips must never trigger the L/R pop-up."""
+    freqs = _log_freqs()
+    f_list = freqs.tolist()
+    flat = np.full_like(freqs, 80.0).tolist()
+
+    # Case A: Razor-thin Q=10 notch at 600 Hz
+    bw_narrow = 600.0 / (2.355 * 10.0)
+    narrow_l = (80.0 - 12.0 * np.exp(-0.5 * ((freqs - 600.0) / bw_narrow) ** 2)).tolist()
+    offer_narrow = detect_lr_dip_compensation_offer(
+        pair_key="midbass",
+        left_channel_id="FL_Midbass",
+        left_channel_label="Front Left Midbass",
+        right_channel_id="FR_Midbass",
+        right_channel_label="Front Right Midbass",
+        left_res=EqEngineResult("t", 4.5, f_list, narrow_l, narrow_l, flat, narrow_l),
+        right_res=EqEngineResult("t", 4.5, f_list, flat, flat, flat, flat),
+        passband_lo_hz=80.0,
+        passband_hi_hz=2500.0,
+    )
+    assert offer_narrow is None
+
+    # Case B: Broad sub-bass dip centered at 90 Hz (< 200 Hz)
+    sub_l = (80.0 - 9.0 * np.exp(-0.5 * (np.log2(freqs / 90.0) / 0.30) ** 2)).tolist()
+    offer_sub = detect_lr_dip_compensation_offer(
+        pair_key="midbass",
+        left_channel_id="FL_Midbass",
+        left_channel_label="Front Left Midbass",
+        right_channel_id="FR_Midbass",
+        right_channel_label="Front Right Midbass",
+        left_res=EqEngineResult("t", 4.5, f_list, sub_l, sub_l, flat, sub_l),
+        right_res=EqEngineResult("t", 4.5, f_list, flat, flat, flat, flat),
+        passband_lo_hz=40.0,
+        passband_hi_hz=2500.0,
+    )
+    assert offer_sub is None
+
+
+def test_lr_dip_compensation_dismiss_suppresses_retrigger_until_recapture(monkeypatch, tmp_path: Path) -> None:
+    """Dismissing with apply=False suppresses re-popping until the user re-captures MMM."""
+    _app, client, sid = _setup_broad_dip_session(monkeypatch, tmp_path, "utt_dip_dismiss")
+    first = client.post(
+        f"/api/sessions/{sid}/solve/eq-all",
+        json={"max_boost_db": 2.0, "use_weakest_speaker_leveling": True},
+    ).json()
+    assert "midbass" in first["lr_dip_compensation_offers"]
+
+    dismiss_res = client.post(
+        f"/api/sessions/{sid}/eq/mirror-dip",
+        json={"pair_key": "midbass", "apply": False},
+    )
+    assert dismiss_res.status_code == 200
+    assert dismiss_res.json()["status"] == "dismissed"
+
+    second = client.post(
+        f"/api/sessions/{sid}/solve/eq-all",
+        json={"max_boost_db": 2.0, "use_weakest_speaker_leveling": True},
+    ).json()
+    assert "midbass" not in second["lr_dip_compensation_offers"]
+
+    # Re-capturing via MMM clears the saved dismissal state on the session
+    recap = client.post(
+        f"/api/sessions/{sid}/measure/mmm",
+        json={"channel_id": "FL_Midbass", "duration_s": 0.1, "averages": 5, "use_mock": True},
+    )
+    assert recap.status_code == 200
+    sess_after = client.get(f"/api/sessions/{sid}").json()
+    assert "midbass" not in sess_after["lr_dip_resolution_by_pair"]
+
+
+def test_lr_dip_compensation_realistic_masked_null_and_legacy_deserialization_and_full_bank_undo(
+    monkeypatch, tmp_path: Path
+) -> None:
+    """Audit pass: masked Q=5 null at default boost, legacy v1.4.1 session load, max_bands=10 undo, schema parity."""
+    from backend.session.models import TuningSession
+
+    # 1) Legacy v1.4.1 TuningSession payload without lr_dip_* fields deserializes cleanly
+    legacy = TuningSession.model_validate({"name": "Legacy 1.4.1 Car"})
+    assert legacy.lr_dip_offers_by_pair == {}
+    assert legacy.lr_dip_resolution_by_pair == {}
+
+    # 2) Realistic null-masked -15 dB Q=5 (sigma=0.10 oct) door null at default max_boost_db=4.5 triggers offer,
+    #    and an unboostable -7.0 dB broad dip (max_boost_db=0.0) also triggers cleanly
+    freqs = _log_freqs()
+    f_list = freqs.tolist()
+    flat = np.full_like(freqs, 80.0).tolist()
+
+    masked_null_l = (80.0 - 15.0 * np.exp(-0.5 * (np.log2(freqs / 300.0) / 0.10) ** 2)).tolist()
+    rl_null = run_unsmoothed_eq_engine(f_list, masked_null_l, "audiofrog_wehmeyer", hpf_hz=80.0, lpf_hz=2500.0, max_boost_db=4.5)
+    rr_null = run_unsmoothed_eq_engine(f_list, flat, "audiofrog_wehmeyer", hpf_hz=80.0, lpf_hz=2500.0, max_boost_db=4.5)
+    assert len(rl_null.null_masks) >= 1
+    offer_masked = detect_lr_dip_compensation_offer(
+        pair_key="midbass",
+        left_channel_id="FL_Midbass",
+        left_channel_label="Front Left Midbass",
+        right_channel_id="FR_Midbass",
+        right_channel_label="Front Right Midbass",
+        left_res=rl_null,
+        right_res=rr_null,
+        passband_lo_hz=80.0,
+        passband_hi_hz=2500.0,
+    )
+    assert offer_masked is not None
+    assert 240.0 <= offer_masked.center_hz <= 360.0
+    assert offer_masked.asymmetry_db >= 4.5
+
+    broad_7db_l = (80.0 - 7.0 * np.exp(-0.5 * (np.log2(freqs / 300.0) / 0.28) ** 2)).tolist()
+    rl_7 = run_unsmoothed_eq_engine(f_list, broad_7db_l, "audiofrog_wehmeyer", hpf_hz=80.0, lpf_hz=2500.0, max_boost_db=0.0)
+    rr_7 = run_unsmoothed_eq_engine(f_list, flat, "audiofrog_wehmeyer", hpf_hz=80.0, lpf_hz=2500.0, max_boost_db=0.0)
+    offer_7db = detect_lr_dip_compensation_offer(
+        pair_key="midbass",
+        left_channel_id="FL_Midbass",
+        left_channel_label="Front Left Midbass",
+        right_channel_id="FR_Midbass",
+        right_channel_label="Front Right Midbass",
+        left_res=rl_7,
+        right_res=rr_7,
+        passband_lo_hz=80.0,
+        passband_hi_hz=2500.0,
+    )
+    assert offer_7db is not None
+    assert offer_7db.asymmetry_db >= 4.5
+
+    # 3) Full 10-band stronger channel: apply_lr_mirror_cut respects max_bands=10, persists offer,
+    #    returns full MirrorDipResponse schema, and undo=True restores exact prior 10-band list
+    app, client, sid = _setup_broad_dip_session(monkeypatch, tmp_path, "utt_audit_full_bank")
+    solve_res = client.post(
+        f"/api/sessions/{sid}/solve/eq-all",
+        json={"max_boost_db": 2.0, "use_weakest_speaker_leveling": True},
+    )
+    assert solve_res.status_code == 200
+    assert "midbass" in solve_res.json()["lr_dip_compensation_offers"]
+
+    full_10_bands = [
+        {
+            "freq_hz": float(100 + i * 180),
+            "gain_db": round((-1.0 if i % 2 else 1.0) * (0.4 if i == 3 else 1.5 + i * 0.2), 1),
+            "q": 1.6,
+            "role": "tonal_shape",
+            "notes": f"band_{i}",
+        }
+        for i in range(10)
+    ]
+    sess_obj = app.state.store.get_session(sid)
+    assert sess_obj is not None
+    sess_obj.peq_bands_by_channel["FR_Midbass"] = list(full_10_bands)
+    app.state.store.save_session(sess_obj)
+
+    apply_res = client.post(
+        f"/api/sessions/{sid}/eq/mirror-dip",
+        json={"pair_key": "midbass", "apply": True, "max_bands": 10},
+    )
+    assert apply_res.status_code == 200
+    body = apply_res.json()
+    expected_keys = {
+        "pair_key",
+        "status",
+        "stronger_channel_id",
+        "bands",
+        "frequencies_hz",
+        "predicted_db",
+        "dsp_card",
+        "headroom",
+        "session",
+    }
+    assert set(body.keys()) == expected_keys
+    assert len(body["bands"]) == 10
+    assert any(b["role"] == "lr_mirror_cut" for b in body["bands"])
+    # Smallest-abs-gain band (idx 3 => freq 640 Hz, |gain|=0.4) was evicted to honor max_bands=10
+    assert all(b["freq_hz"] != 640.0 for b in body["bands"])
+    # Persisted offer payload survives reload / navigation back to Step 7
+    res_rec = body["session"]["lr_dip_resolution_by_pair"]["midbass"]
+    assert res_rec["status"] == "applied"
+    assert res_rec["offer"]["stronger_channel_id"] == "FR_Midbass"
+
+    undo_res = client.post(
+        f"/api/sessions/{sid}/eq/mirror-dip",
+        json={"pair_key": "midbass", "apply": False, "undo": True},
+    )
+    assert undo_res.status_code == 200
+    undo_body = undo_res.json()
+    assert set(undo_body.keys()) == expected_keys
+    assert undo_body["status"] == "undone"
+    assert undo_body["session"]["peq_bands_by_channel"]["FR_Midbass"] == full_10_bands

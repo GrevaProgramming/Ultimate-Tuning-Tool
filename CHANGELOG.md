@@ -5,6 +5,16 @@ All notable changes to **Ultimate Tuning Tool (UTT)** are documented in this fil
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [1.4.2] - 2026-12-08
+
+### Guided L/R Dip-Mirroring Compensation (Step 7)
+- **Sustained Unfixable Dip Detection (`eq_engine.py`, `routes_phase3.py`):** Added automatic detection of sustained single-side cabin dips in the imaging band (`200 Hz – 4000 Hz`, `>= 4.5 dB` peak asymmetry spanning `>= 0.25 oct` at a `3.0 dB` sustained floor; ignores razor-thin `Q >= 8` comb notches and `< 200 Hz` sub-bass) while keeping dip-mirroring **off by default** with no extra settings clutter.
+- **Step 7 Recommendation Modal (`Step7UnsmoothedEq.tsx`, `client.ts`):** Added an accessible confirmation modal (`Center Image Recommendation: Match Left & Right?`) with a plain-English summary, `1 of N` multi-pair queueing, **"Yes, Compensate (Recommended)"** (bounded gentle cut `<= -5.0 dB`, `Q 1.2–2.5`), and **"No, Don't Compensate"** (trace-signature dismissal suppression until re-capture).
+- **Safe Band Budget & Persistent Undo (`models.py`, `routes_phase3.py`, `Step7UnsmoothedEq.tsx`):** Added `max_bands`-safe mirror insertion and one-click **Undo** persisted in `TuningSession.lr_dip_resolution_by_pair` so the active banner and Undo survive leaving/returning to Step 7, with clean backwards-compatible deserialization for `v1.4.1` sessions.
+
+### Testing
+- Added deterministic backend unit coverage (realistic masked door nulls, `max_bands=10` eviction + verbatim undo, and DTO schema parity) and Playwright Chromium E2E coverage for the Step 7 recommendation modal (`110/110` pytest, `9/9` `dev_sim`, `4/4` Playwright E2E).
+
 ## [1.4.1] - 2026-12-02
 
 ### Psychoacoustic Guardrails (EQ, Phase & Timing)
