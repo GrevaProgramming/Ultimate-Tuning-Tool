@@ -5,6 +5,17 @@ All notable changes to **Ultimate Tuning Tool (UTT)** are documented in this fil
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [1.4.3] - 2026-12-09
+
+### REW Integration, Acoustic Capture & Workflow Fixes
+- **Hybrid Linear-to-ISO-Log RTA Frequency Axis (`codec.py`, `client.py`):** Implemented REW `5.40 beta 152` `16k` FFT 1/48-octave frequency-grid decoding (`136` linear + `283` ISO log bins, verified `500–5000 Hz` against live REW) and sampled REW `/input-levels` while active pink noise plays so MMM SNR evaluates accurately across `20–20000 Hz`.
+- **Passband-Aware SNR & Persistent Step 2 State (`snr.py`, `safety.py`, `store.py`, `Step2RawSweeps.tsx`):** Scoped SNR evaluation to each driver's passband, persisted `snr_passed` / `snr_margin_db` / `snr_warning` / `current_hpf_hz` / `crossover_thd_pct` in SQLite, fixed Step 2 green completion tracking, and upgraded Step 2's graph with auto-scaled Y-axis, numeric dB gridlines, simultaneous multi-speaker overlay, and click-to-isolate controls.
+- **Pre-Launch REW Registry Hygiene, Offline Guard & Silent Sweeps (`launcher.py`, `automation.py`, `client.py`, `RewOfflineBanner.tsx`):** Disabled REW update popups (`checkforupdates = false`) and fixed `lastinputlevel < 0.8` before launching REW, added `RewOfflineError` (`503`) + in-place **`Launch REW`** banners in Steps 2/3/5/10, and unified silent background sweep triggering with non-stealing focus and immediate popup auto-dismissal + minimization.
+- **Live Step 1 Mic Meter & Pink-Noise Self-Test (`monitor.py`, `Step1HardwareSetup.tsx`):** Added real-time dBFS level meter bar beside the mic selector (auto-paused during REW sync/captures for WASAPI Exclusive safety) plus a 4-second `1 kHz` tone + pink-noise self-test to detect Windows AEC / audio enhancements.
+- **Near-Field HPF Curve Fit & Crossover Window (`distortion.py`, `HpfThdChart.tsx`, `Step3NearfieldCrossover.tsx`):** Replaced single-sweep distortion line chart with a per-speaker HPF vs. Crossover-Region THD chart and $\mathrm{THD}(f) = a \cdot f^{-b} + c$ non-linear decay curve fit, hard driver safety floors, forgotten-DSP-change detection, and crossover-band THD evaluation.
+- **Impulse ETC, Arrival Diagram & Immediate Tweeter Reflections (`routes_phase2.py`, `AcousticChart.tsx`, `Step5ImpulseTa.tsx`):** Upgraded Step 5 to a de-cluttered 0–15 ms Energy-Time Curve (ETC) with hover tooltips, a horizontal Time Alignment Arrival & Delay Sync Diagram, and collapsed **`Tweeter Reflections (ADVANCED)`** surfacing immediate boundary reflections (`0.10–0.60 ms` / `~1.4–8 in` > `-15 dB`).
+- **Iterate Mode Crossover Slopes & Live Slope Recalculation (`Step1HardwareSetup.tsx`, `Step2RawSweeps.tsx`, `Step3NearfieldCrossover.tsx`, `routes_phase2.py`):** Added per-channel HPF/LPF frequency + slope (`Bypass`, `6–48 dB/oct` LR/BW) persistence, Raw MMM crossover bypass guidance, Step 3 saved-crossover reminders, and live `/recalculate-hpf-slope` updates on HPF adjustments.
+
 ## [1.4.2] - 2026-12-08
 
 ### Guided L/R Dip-Mirroring Compensation (Step 7)

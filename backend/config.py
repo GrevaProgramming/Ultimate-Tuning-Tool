@@ -40,6 +40,8 @@ class AppConfig(BaseModel):
     rew_port: int = 4735
     trigger_mode: TriggerMode = TriggerMode.AUTO
     sweep_timeout_seconds: float = 60.0
+    dismissed_rew_version: Optional[str] = None
+    rew_pro_detected: Optional[bool] = None
     safety_limits: DriverSafetyLimits = Field(default_factory=DriverSafetyLimits)
 
     @property

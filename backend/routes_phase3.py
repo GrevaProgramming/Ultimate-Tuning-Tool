@@ -68,6 +68,7 @@ from backend.routes_phase2 import (
     MeasureResponse,
     SnrCheckResult,
     _check_trace_snr,
+    _finalize_sweep_snr_and_warnings,
     _get_player,
     _get_store,
     _get_uia_trigger,
@@ -76,7 +77,9 @@ from backend.routes_phase2 import (
     _maybe_apply_software_cal,
     _require_channel,
     _require_session,
+    _suspend_mic_meter,
     _synthesize_driver_mock_bundle,
+    raise_rew_http_error,
 )
 from backend.session.dependencies import record_change_and_flag_downstream
 from backend.session.models import (
@@ -623,34 +626,35 @@ async def measure_mmm(
         bundle.distortion = None
         trigger_method = result.trigger_method
     else:
-        safe_hpf = channel.dsp_state.hpf_hz or get_driver_pink_noise_hpf(channel.driver_type)
-        sig_type = (
-            SignalType.PINK_LEFT
-            if channel.side == SpeakerSide.LEFT
-            else (SignalType.PINK_RIGHT if channel.side == SpeakerSide.RIGHT else SignalType.PINK_MONO)
-        )
-        has_sim = _has_sim_rew(request)
-        try:
-            async with _make_rew_client(request) as client:
-                coord = MmmCoordinator(
-                    client=client,
-                    config=request.app.state.config,
-                    signal_player=None if has_sim else (player if payload.play_pink_noise else None),
-                    uia_trigger=_get_uia_trigger(request),
-                )
-                result, bundle = await coord.capture_mmm(
-                    label=label,
-                    duration_s=payload.duration_s,
-                    averages=payload.averages,
-                    level_dbfs=payload.level_dbfs,
-                    signal_type=sig_type,
-                    output_device=session.output_device,
-                    play_pink_noise=payload.play_pink_noise and not has_sim,
-                    highpass_hz=safe_hpf,
-                )
-            trigger_method = result.trigger_method
-        except Exception as exc:
-            raise HTTPException(status_code=502, detail=f"REW MMM/RTA capture failed: {exc}") from exc
+        with _suspend_mic_meter(request):
+            safe_hpf = channel.dsp_state.hpf_hz or get_driver_pink_noise_hpf(channel.driver_type)
+            sig_type = (
+                SignalType.PINK_LEFT
+                if channel.side == SpeakerSide.LEFT
+                else (SignalType.PINK_RIGHT if channel.side == SpeakerSide.RIGHT else SignalType.PINK_MONO)
+            )
+            has_sim = _has_sim_rew(request)
+            try:
+                async with _make_rew_client(request) as client:
+                    coord = MmmCoordinator(
+                        client=client,
+                        config=request.app.state.config,
+                        signal_player=None if has_sim else (player if payload.play_pink_noise else None),
+                        uia_trigger=_get_uia_trigger(request),
+                    )
+                    result, bundle = await coord.capture_mmm(
+                        label=label,
+                        duration_s=payload.duration_s,
+                        averages=payload.averages,
+                        level_dbfs=payload.level_dbfs,
+                        signal_type=sig_type,
+                        output_device=session.output_device,
+                        play_pink_noise=payload.play_pink_noise and not has_sim,
+                        highpass_hz=safe_hpf,
+                    )
+                trigger_method = result.trigger_method
+            except Exception as exc:
+                raise_rew_http_error(exc, "REW MMM/RTA capture failed")
 
     _maybe_apply_software_cal(session, bundle)
     trace = store.save_trace(
@@ -665,16 +669,26 @@ async def measure_mmm(
         session.lr_dip_resolution_by_pair.pop(channel.pair_key, None)
         session.lr_dip_offers_by_pair.pop(channel.pair_key, None)
         store.save_session(session)
-    snr_check = _check_trace_snr(store, session, bundle, channel)
     safety_rep = (
         detect_sweep_safety_issues(
             channel=channel,
             frequencies_hz=bundle.frequency_response.frequencies_hz,
             magnitude_db=bundle.frequency_response.magnitude_db,
+            thd_freqs_hz=bundle.distortion.frequencies_hz if bundle.distortion else None,
+            thd_percent=bundle.distortion.thd_percent if bundle.distortion else None,
             check_starter_hpf=False,
+            ambient_noise_floor_db=session.ambient_noise_floor_db,
         )
         if bundle.frequency_response is not None
         else None
+    )
+    snr_check, merged_warnings, sweep_warn, vol_action = _finalize_sweep_snr_and_warnings(
+        store,
+        session,
+        bundle,
+        channel,
+        list(safety_rep.warnings) if safety_rep else [],
+        sweep_result=None if payload.use_mock else result,
     )
     return MeasureResponse(
         trace=trace,
@@ -684,7 +698,9 @@ async def measure_mmm(
         peak_time_ms=None,
         snr_check=snr_check,
         wrong_speaker_suspected=safety_rep.wrong_speaker_suspected if safety_rep else False,
-        safety_warnings=list(safety_rep.warnings) if safety_rep else [],
+        safety_warnings=merged_warnings,
+        sweep_level_warning=sweep_warn,
+        recommended_volume_action=vol_action,
         rew_free_manual_rta_required=False if payload.use_mock else result.rew_free_manual_rta_required,
         rew_free_rta_checklist=None if payload.use_mock else result.rew_free_rta_checklist,
     )
@@ -1855,27 +1871,28 @@ async def measure_phase(
             bundle.frequency_response.phase_deg = shifted.tolist()
         trigger_method = result.trigger_method
     else:
-        has_sim = _has_sim_rew(request)
-        try:
-            async with _make_rew_client(request) as client:
-                coord = SweepCoordinator(
-                    client=client,
-                    config=request.app.state.config,
-                    uia_trigger=_get_uia_trigger(request),
-                    poll_interval_s=0.02 if has_sim else 0.5,
-                )
-                result, bundle = await coord.capture_sweep(
-                    SweepRequest(
-                        label=label,
-                        start_freq_hz=payload.start_freq_hz,
-                        end_freq_hz=payload.end_freq_hz,
-                        level_dbfs=payload.level_dbfs,
-                        use_acoustic_timing_ref=True,
+        with _suspend_mic_meter(request):
+            has_sim = _has_sim_rew(request)
+            try:
+                async with _make_rew_client(request) as client:
+                    coord = SweepCoordinator(
+                        client=client,
+                        config=request.app.state.config,
+                        uia_trigger=_get_uia_trigger(request),
+                        poll_interval_s=0.02 if has_sim else 0.25,
                     )
-                )
-            trigger_method = result.trigger_method
-        except Exception as exc:
-            raise HTTPException(status_code=502, detail=f"REW phase capture failed: {exc}") from exc
+                    result, bundle = await coord.capture_sweep(
+                        SweepRequest(
+                            label=label,
+                            start_freq_hz=payload.start_freq_hz,
+                            end_freq_hz=payload.end_freq_hz,
+                            level_dbfs=payload.level_dbfs,
+                            use_acoustic_timing_ref=True,
+                        )
+                    )
+                trigger_method = result.trigger_method
+            except Exception as exc:
+                raise_rew_http_error(exc, "REW phase capture failed")
 
     _maybe_apply_software_cal(session, bundle)
     trace = store.save_trace(
@@ -1886,16 +1903,26 @@ async def measure_phase(
         trigger_method=trigger_method,
         pass_number=pass_num,
     )
-    snr_check = _check_trace_snr(store, session, bundle, channel)
     safety_rep = (
         detect_sweep_safety_issues(
             channel=channel,
             frequencies_hz=bundle.frequency_response.frequencies_hz,
             magnitude_db=bundle.frequency_response.magnitude_db,
+            thd_freqs_hz=bundle.distortion.frequencies_hz if bundle.distortion else None,
+            thd_percent=bundle.distortion.thd_percent if bundle.distortion else None,
             check_starter_hpf=False,
+            ambient_noise_floor_db=session.ambient_noise_floor_db,
         )
         if bundle.frequency_response is not None
         else None
+    )
+    snr_check, merged_warnings, sweep_warn, vol_action = _finalize_sweep_snr_and_warnings(
+        store,
+        session,
+        bundle,
+        channel,
+        list(safety_rep.warnings) if safety_rep else [],
+        sweep_result=None if payload.use_mock else result,
     )
     return MeasureResponse(
         trace=trace,
@@ -1905,7 +1932,9 @@ async def measure_phase(
         peak_time_ms=trace.peak_time_ms,
         snr_check=snr_check,
         wrong_speaker_suspected=safety_rep.wrong_speaker_suspected if safety_rep else False,
-        safety_warnings=list(safety_rep.warnings) if safety_rep else [],
+        safety_warnings=merged_warnings,
+        sweep_level_warning=sweep_warn,
+        recommended_volume_action=vol_action,
     )
 
 
@@ -2227,27 +2256,28 @@ async def measure_sub_midbass_align(
         amp = math.sqrt(max(1e-4, 1.0 + 1.0 + 2.0 * 0.96 * math.cos(delta_phase)))
         spl_db = round(74.0 + 20.0 * math.log10(amp), 2)
     else:
-        has_sim = _has_sim_rew(request)
-        try:
-            async with _make_rew_client(request) as client:
-                coord = SweepCoordinator(
-                    client=client,
-                    config=request.app.state.config,
-                    uia_trigger=_get_uia_trigger(request),
-                    poll_interval_s=0.02 if has_sim else 0.5,
-                )
-                label = f"{sub_ch.id}_sub_align_{len(payload.history) + 1}"
-                _, bundle = await coord.capture_sweep(
-                    SweepRequest(
-                        label=label,
-                        start_freq_hz=max(18.0, round(xo_hz * 0.4, 1)),
-                        end_freq_hz=min(300.0, round(xo_hz * 2.2, 1)),
-                        level_dbfs=-18.0,
-                        use_acoustic_timing_ref=True,
+        with _suspend_mic_meter(request):
+            has_sim = _has_sim_rew(request)
+            try:
+                async with _make_rew_client(request) as client:
+                    coord = SweepCoordinator(
+                        client=client,
+                        config=request.app.state.config,
+                        uia_trigger=_get_uia_trigger(request),
+                        poll_interval_s=0.02 if has_sim else 0.25,
                     )
-                )
-        except Exception as exc:
-            raise HTTPException(status_code=502, detail=f"REW sub-align sweep failed: {exc}") from exc
+                    label = f"{sub_ch.id}_sub_align_{len(payload.history) + 1}"
+                    _, bundle = await coord.capture_sweep(
+                        SweepRequest(
+                            label=label,
+                            start_freq_hz=max(18.0, round(xo_hz * 0.4, 1)),
+                            end_freq_hz=min(300.0, round(xo_hz * 2.2, 1)),
+                            level_dbfs=-18.0,
+                            use_acoustic_timing_ref=True,
+                        )
+                    )
+            except Exception as exc:
+                raise_rew_http_error(exc, "REW sub-align sweep failed")
 
         _maybe_apply_software_cal(session, bundle)
         snr_check = _check_trace_snr(store, session, bundle, sub_ch)

@@ -1,14 +1,29 @@
 import { useEffect, useState } from "react";
-import { api, ChannelConfig, DriverType, SnrCheckResult, TracePlotData, TraceRecord, TuningSession } from "../api/client";
-import { AcousticChart } from "../components/AcousticChart";
+import {
+  api,
+  ChannelConfig,
+  DriverType,
+  isRewNotRunningError,
+  RewDetectionStatus,
+  SnrCheckResult,
+  TracePlotData,
+  TraceRecord,
+  TuningSession,
+} from "../api/client";
+import { AcousticChart, AcousticChartSeries } from "../components/AcousticChart";
 import { ChannelMutePrompt, isFastModeEnabled, MutePromptTarget } from "../components/ChannelMutePrompt";
 import { InfoTip } from "../components/Disclosure";
+import { RewOfflineBanner } from "../components/RewOfflineBanner";
 import { StepShell } from "../components/StepShell";
+import { SweepLevelBanner } from "../components/SweepLevelBanner";
 import { VisualGuide } from "../components/VisualGuide";
 
 interface Props {
   session: TuningSession;
   useMock: boolean;
+  rewStatus?: RewDetectionStatus | null;
+  onRewStatusChange?: (s: RewDetectionStatus) => void;
+  onGoToSetup?: () => void;
   onSessionUpdate?: (s: TuningSession) => void;
   onNext: () => void;
 }
@@ -29,23 +44,89 @@ const MIN_PINK_HPF_HZ: Record<DriverType, number> = {
   full_range: 40,
 };
 
-export function Step2RawSweeps({ session, useMock, onSessionUpdate, onNext }: Props) {
+const SPEAKER_COLORS = [
+  "#5ce1e6",
+  "#e5a93b",
+  "#7ee2b8",
+  "#ff7aa2",
+  "#9b8cff",
+  "#ff9f5a",
+  "#60a5fa",
+  "#f5f7fa",
+];
+
+export function Step2RawSweeps({
+  session,
+  useMock,
+  rewStatus,
+  onRewStatusChange,
+  onGoToSetup,
+  onSessionUpdate,
+  onNext,
+}: Props) {
   const [traces, setTraces] = useState<TraceRecord[]>([]);
   const [ambientTrace, setAmbientTrace] = useState<TraceRecord | null>(null);
   const [ambientPlot, setAmbientPlot] = useState<TracePlotData | null>(null);
   const [hpfByChannel, setHpfByChannel] = useState<Record<string, number>>({});
   const [measuringId, setMeasuringId] = useState<string | null>(null);
   const [selectedPlot, setSelectedPlot] = useState<TracePlotData | null>(null);
+  const [plotsByChannel, setPlotsByChannel] = useState<Record<string, TracePlotData>>({});
+  const [isolatedChannelId, setIsolatedChannelId] = useState<string | null>(null);
   const [chartTab, setChartTab] = useState<"snr" | "fr">("snr");
   const [snrByChannel, setSnrByChannel] = useState<Record<string, SnrCheckResult>>({});
   const [safetyWarnings, setSafetyWarnings] = useState<string[]>([]);
   const [rewFreeChecklist, setRewFreeChecklist] = useState<string | null>(null);
+  const [rewOfflineErr, setRewOfflineErr] = useState(false);
+  const [sweepLevelAlert, setSweepLevelAlert] = useState<{
+    warning: string;
+    action: "turn_up" | "turn_down" | null;
+    channel?: ChannelConfig;
+  } | null>(null);
   const [mutePrompt, setMutePrompt] = useState<MutePromptTarget | null>(null);
   const [err, setErr] = useState<string | null>(null);
 
   const loadTraces = async () => {
     const all = await api.listTraces(session.session_id);
-    setTraces(all.filter((t) => t.stage === "raw"));
+    const rawTraces = all.filter((t) => t.stage === "raw");
+    setTraces(rawTraces);
+    const latestByCh = new Map<string, TraceRecord>();
+    for (const tr of rawTraces) {
+      latestByCh.set(tr.channel_id, tr);
+    }
+    const entries = await Promise.all(
+      Array.from(latestByCh.entries()).map(async ([chId, tr]) => {
+        try {
+          const p = await api.getTracePlot(session.session_id, tr.trace_id);
+          return [chId, p] as const;
+        } catch {
+          return null;
+        }
+      })
+    );
+    const nextPlots: Record<string, TracePlotData> = {};
+    for (const item of entries) {
+      if (item) nextPlots[item[0]] = item[1];
+    }
+    setPlotsByChannel(nextPlots);
+
+    // Hydrate persisted SNR pass/warn state from SQLite trace metadata so banners survive tab switches.
+    const nextSnr: Record<string, SnrCheckResult> = {};
+    for (const [chId, tr] of latestByCh.entries()) {
+      if (tr.snr_passed !== undefined && tr.snr_passed !== null) {
+        nextSnr[chId] = {
+          baseline_available: tr.snr_margin_db !== null && tr.snr_margin_db !== undefined,
+          passed: Boolean(tr.snr_passed),
+          signal_median_db: 0,
+          ambient_median_db: null,
+          snr_margin_db: tr.snr_margin_db ?? null,
+          min_required_margin_db: 15,
+          eval_band_hz: [80, 12000],
+          warning: tr.snr_passed ? null : tr.snr_warning ?? null,
+        };
+      }
+    }
+    setSnrByChannel(nextSnr);
+
     const amb = all.filter((t) => t.stage === "ambient_baseline").pop() || null;
     setAmbientTrace(amb);
     if (amb) {
@@ -55,6 +136,8 @@ export function Step2RawSweeps({ session, useMock, onSessionUpdate, onNext }: Pr
       } catch {
         // ignore plot fetch failure
       }
+    } else {
+      setAmbientPlot(null);
     }
   };
 
@@ -69,6 +152,7 @@ export function Step2RawSweeps({ session, useMock, onSessionUpdate, onNext }: Pr
 
   const handleCaptureAmbient = async () => {
     setErr(null);
+    setRewOfflineErr(false);
     setMeasuringId("cabin_ambient");
     try {
       const res = await api.measureAmbient(session.session_id, {
@@ -88,7 +172,11 @@ export function Step2RawSweeps({ session, useMock, onSessionUpdate, onNext }: Pr
         if (current) onSessionUpdate(current);
       }
     } catch (ex) {
-      setErr(ex instanceof Error ? ex.message : String(ex));
+      if (isRewNotRunningError(ex)) {
+        setRewOfflineErr(true);
+      } else {
+        setErr(ex instanceof Error ? ex.message : String(ex));
+      }
     } finally {
       setMeasuringId(null);
     }
@@ -96,6 +184,8 @@ export function Step2RawSweeps({ session, useMock, onSessionUpdate, onNext }: Pr
 
   const executeMeasureMmm = async (ch: ChannelConfig) => {
     setErr(null);
+    setRewOfflineErr(false);
+    setSweepLevelAlert(null);
     setMeasuringId(ch.id);
     try {
       const hpf = hpfByChannel[ch.id] ?? DEFAULT_PINK_HPF_HZ[ch.driver_type];
@@ -111,6 +201,13 @@ export function Step2RawSweeps({ session, useMock, onSessionUpdate, onNext }: Pr
       if (res.snr_check) {
         setSnrByChannel((prev) => ({ ...prev, [ch.id]: res.snr_check! }));
       }
+      if (res.sweep_level_warning) {
+        setSweepLevelAlert({
+          warning: res.sweep_level_warning,
+          action: res.recommended_volume_action ?? null,
+          channel: ch,
+        });
+      }
       if (res.rew_free_manual_rta_required && res.rew_free_rta_checklist) {
         setRewFreeChecklist(res.rew_free_rta_checklist);
       }
@@ -124,8 +221,21 @@ export function Step2RawSweeps({ session, useMock, onSessionUpdate, onNext }: Pr
       await loadTraces();
       const plot = await api.getTracePlot(session.session_id, res.trace.trace_id);
       setSelectedPlot(plot);
+      setPlotsByChannel((prev) => ({ ...prev, [ch.id]: plot }));
+      if (isolatedChannelId && isolatedChannelId !== ch.id) {
+        setIsolatedChannelId(null);
+      }
+      if (onSessionUpdate) {
+        const refreshed = await api.listSessions();
+        const current = refreshed.find((s) => s.session_id === session.session_id);
+        if (current) onSessionUpdate(current);
+      }
     } catch (ex) {
-      setErr(ex instanceof Error ? ex.message : String(ex));
+      if (isRewNotRunningError(ex)) {
+        setRewOfflineErr(true);
+      } else {
+        setErr(ex instanceof Error ? ex.message : String(ex));
+      }
     } finally {
       setMeasuringId(null);
     }
@@ -145,7 +255,25 @@ export function Step2RawSweeps({ session, useMock, onSessionUpdate, onNext }: Pr
   };
 
   const latestSnr = Object.values(snrByChannel).find((s) => s.warning) || Object.values(snrByChannel)[0] || null;
-  const hasChartData = Boolean(selectedPlot || ambientPlot);
+  const allMeasuredSeries: AcousticChartSeries[] = session.channels.flatMap((ch, idx) => {
+    const fr = plotsByChannel[ch.id]?.fr;
+    if (!fr?.frequencies_hz?.length || !fr?.magnitude_db?.length) return [];
+    return [
+      {
+        id: ch.id,
+        label: ch.label,
+        color: SPEAKER_COLORS[idx % SPEAKER_COLORS.length],
+        frequencies_hz: fr.frequencies_hz,
+        magnitude_db: fr.magnitude_db,
+      },
+    ];
+  });
+  const activeIsoId =
+    isolatedChannelId && allMeasuredSeries.some((s) => s.id === isolatedChannelId) ? isolatedChannelId : null;
+  const visibleSeries = activeIsoId ? allMeasuredSeries.filter((s) => s.id === activeIsoId) : allMeasuredSeries;
+  const hasChartData = Boolean(visibleSeries.length > 0 || selectedPlot || ambientPlot);
+  const toggleIsolate = (channelId: string) =>
+    setIsolatedChannelId((prev) => (prev === channelId ? null : channelId));
 
   return (
     <>
@@ -196,6 +324,23 @@ export function Step2RawSweeps({ session, useMock, onSessionUpdate, onNext }: Pr
           </div>
         }
       >
+        <RewOfflineBanner
+          visible={(!useMock && Boolean(rewStatus && !rewStatus.api_reachable)) || rewOfflineErr}
+          onLaunched={(st) => {
+            setRewOfflineErr(false);
+            onRewStatusChange?.(st);
+          }}
+          onGoToSetup={onGoToSetup}
+        />
+
+        {session.tuning_mode === "iterate" && (
+          <div className="banner info">
+            <strong>Iterate Mode:</strong> Keep your current EQ active, but temporarily disable/bypass your HPF &amp; LPF
+            crossovers in your DSP for Raw MMM so UTT measures each driver&apos;s full natural roll-off with your EQ
+            applied.
+          </div>
+        )}
+
         <div className="ch-row">
           <div className="row" style={{ gap: "0.5rem" }}>
             <strong>1. Silent Cabin Noise Floor (Mute All Audio)</strong>
@@ -220,7 +365,13 @@ export function Step2RawSweeps({ session, useMock, onSessionUpdate, onNext }: Pr
 
         {err && <div className="banner danger">{err}</div>}
         {rewFreeChecklist && <div className="banner warn">{rewFreeChecklist}</div>}
-        {latestSnr?.warning && <div className="banner warn">{latestSnr.warning}</div>}
+        {!sweepLevelAlert?.warning && latestSnr?.warning && <div className="banner warn">{latestSnr.warning}</div>}
+        <SweepLevelBanner
+          warning={sweepLevelAlert?.warning}
+          action={sweepLevelAlert?.action}
+          busy={measuringId !== null}
+          onResweep={sweepLevelAlert?.channel ? () => executeMeasureMmm(sweepLevelAlert.channel!) : undefined}
+        />
         {safetyWarnings.map((w, i) => (
           <div key={`raw-sw-${i}`} className="banner warn">
             <strong>Sweep Safety Check:</strong> {w}
@@ -228,15 +379,61 @@ export function Step2RawSweeps({ session, useMock, onSessionUpdate, onNext }: Pr
         ))}
 
         <div style={{ display: "flex", flexDirection: "column", gap: "0.45rem" }}>
-          {session.channels.map((ch) => {
+          {session.channels.map((ch, idx) => {
             const chTraces = traces.filter((t) => t.channel_id === ch.id);
             const minHpf = MIN_PINK_HPF_HZ[ch.driver_type] ?? 40;
             const currentHpf = hpfByChannel[ch.id] ?? DEFAULT_PINK_HPF_HZ[ch.driver_type] ?? 40;
             const snr = snrByChannel[ch.id];
+            const color = SPEAKER_COLORS[idx % SPEAKER_COLORS.length];
+            const hasPlot = Boolean(plotsByChannel[ch.id]?.fr);
+            const isIsolated = activeIsoId === ch.id;
             return (
-              <div key={ch.id} className="ch-row">
+              <div
+                key={ch.id}
+                className="ch-row"
+                style={
+                  isIsolated
+                    ? {
+                        borderColor: color,
+                        boxShadow: `0 0 0 1px ${color}40`,
+                      }
+                    : undefined
+                }
+              >
                 <div className="row" style={{ gap: "0.45rem" }}>
-                  <strong>{ch.label}</strong>
+                  {hasPlot ? (
+                    <button
+                      type="button"
+                      onClick={() => toggleIsolate(ch.id)}
+                      title={isIsolated ? "Click to show all measured speakers" : "Click to isolate this speaker on the graph"}
+                      style={{
+                        display: "inline-flex",
+                        alignItems: "center",
+                        gap: "0.45rem",
+                        background: "transparent",
+                        border: "none",
+                        padding: 0,
+                        color: "inherit",
+                        cursor: "pointer",
+                        font: "inherit",
+                      }}
+                    >
+                      <span
+                        style={{
+                          width: 9,
+                          height: 9,
+                          borderRadius: "999px",
+                          background: color,
+                          display: "inline-block",
+                          flexShrink: 0,
+                        }}
+                      />
+                      <strong>{ch.label}</strong>
+                    </button>
+                  ) : (
+                    <strong>{ch.label}</strong>
+                  )}
+                  {isIsolated && <span className="badge info">Isolated</span>}
                   {chTraces.length > 0 && <span className="badge ok">Measured</span>}
                   {snr && snr.baseline_available && (
                     <span className={`badge ${snr.passed ? "ok" : "warn"}`}>
@@ -297,8 +494,77 @@ export function Step2RawSweeps({ session, useMock, onSessionUpdate, onNext }: Pr
             <AcousticChart
               plot={selectedPlot}
               ambientPlot={ambientPlot}
+              series={visibleSeries}
               mode={chartTab === "snr" ? "snr" : "fr"}
             />
+            {(allMeasuredSeries.length > 0 || (chartTab === "snr" && ambientPlot?.fr)) && (
+              <div
+                className="row"
+                style={{
+                  gap: "0.4rem",
+                  flexWrap: "wrap",
+                  alignItems: "center",
+                  fontSize: "0.75rem",
+                  padding: "0.15rem 0.25rem",
+                }}
+              >
+                {activeIsoId && (
+                  <button
+                    type="button"
+                    className="btn sm"
+                    onClick={() => setIsolatedChannelId(null)}
+                    style={{ fontSize: "0.72rem", padding: "0.15rem 0.45rem" }}
+                  >
+                    Show All ({allMeasuredSeries.length})
+                  </button>
+                )}
+                {allMeasuredSeries.map((s) => {
+                  const isIso = activeIsoId === s.id;
+                  const dimmed = Boolean(activeIsoId && !isIso);
+                  return (
+                    <button
+                      key={`leg-${s.id}`}
+                      type="button"
+                      onClick={() => toggleIsolate(s.id)}
+                      title={isIso ? "Click to show all measured speakers" : `Isolate ${s.label}`}
+                      style={{
+                        display: "inline-flex",
+                        alignItems: "center",
+                        gap: "0.35rem",
+                        padding: "0.16rem 0.48rem",
+                        borderRadius: "999px",
+                        border: `1px solid ${isIso ? s.color : "rgba(255,255,255,0.14)"}`,
+                        background: isIso ? "rgba(255,255,255,0.08)" : "transparent",
+                        color: "var(--text)",
+                        opacity: dimmed ? 0.45 : 1,
+                        fontSize: "0.73rem",
+                        cursor: "pointer",
+                      }}
+                    >
+                      <span
+                        style={{
+                          width: 8,
+                          height: 8,
+                          borderRadius: "999px",
+                          background: s.color,
+                          display: "inline-block",
+                        }}
+                      />
+                      {s.label}
+                    </button>
+                  );
+                })}
+                {chartTab === "snr" && ambientPlot?.fr && (
+                  <span
+                    className="row"
+                    style={{ gap: "0.35rem", color: "var(--text-muted)", marginLeft: "0.25rem" }}
+                  >
+                    <span style={{ display: "inline-block", width: 14, borderTop: "1.5px dashed #6c7480" }} />
+                    Cabin Noise Floor
+                  </span>
+                )}
+              </div>
+            )}
           </div>
         )}
 

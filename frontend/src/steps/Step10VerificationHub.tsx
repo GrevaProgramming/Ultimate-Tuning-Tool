@@ -3,7 +3,9 @@ import {
   api,
   CompareTracesResponse,
   FullSystemVerifyResponse,
+  isRewNotRunningError,
   IterationSummaryResponse,
+  RewDetectionStatus,
   SystemHeadroomPlan,
   TuningSession,
 } from "../api/client";
@@ -11,11 +13,16 @@ import { AcousticChart } from "../components/AcousticChart";
 import { DetailFlap } from "../components/Disclosure";
 import { HeadroomBar } from "../components/HeadroomBar";
 import { PresetVaultPanel } from "../components/PresetVaultPanel";
+import { RewOfflineBanner } from "../components/RewOfflineBanner";
 import { StepShell } from "../components/StepShell";
+import { SweepLevelBanner } from "../components/SweepLevelBanner";
 
 interface Props {
   session: TuningSession;
   useMock: boolean;
+  rewStatus?: RewDetectionStatus | null;
+  onRewStatusChange?: (s: RewDetectionStatus) => void;
+  onGoToSetup?: () => void;
   initialTab?: HubTab;
   onSessionUpdate: (s: TuningSession) => void;
   onJumpToStep: (step: number) => void;
@@ -116,9 +123,19 @@ const SYMPTOMS: SymptomSpec[] = [
   },
 ];
 
-export function Step10VerificationHub({ session, useMock, initialTab, onSessionUpdate, onJumpToStep }: Props) {
+export function Step10VerificationHub({
+  session,
+  useMock,
+  rewStatus,
+  onRewStatusChange,
+  onGoToSetup,
+  initialTab,
+  onSessionUpdate,
+  onJumpToStep,
+}: Props) {
   const [tab, setTab] = useState<HubTab>(initialTab || "verify");
   const [selectedSymptom, setSelectedSymptom] = useState<string>("vocals_pulled");
+  const [rewOfflineErr, setRewOfflineErr] = useState(false);
 
   useEffect(() => {
     if (initialTab) setTab(initialTab);
@@ -168,6 +185,7 @@ export function Step10VerificationHub({ session, useMock, initialTab, onSessionU
 
   const handleVerifyFullSystem = async () => {
     setErr(null);
+    setRewOfflineErr(false);
     setBusy(true);
     try {
       const res = await api.verifyFullSystem(session.session_id, {
@@ -179,7 +197,11 @@ export function Step10VerificationHub({ session, useMock, initialTab, onSessionU
       onSessionUpdate(res.session);
       await loadSummary();
     } catch (ex) {
-      setErr(ex instanceof Error ? ex.message : String(ex));
+      if (isRewNotRunningError(ex)) {
+        setRewOfflineErr(true);
+      } else {
+        setErr(ex instanceof Error ? ex.message : String(ex));
+      }
     } finally {
       setBusy(false);
     }
@@ -350,6 +372,14 @@ export function Step10VerificationHub({ session, useMock, initialTab, onSessionU
         </button>
       </div>
 
+      <RewOfflineBanner
+        visible={(!useMock && Boolean(rewStatus && !rewStatus.api_reachable)) || rewOfflineErr}
+        onLaunched={(st) => {
+          setRewOfflineErr(false);
+          onRewStatusChange?.(st);
+        }}
+        onGoToSetup={onGoToSetup}
+      />
       {err && <div className="banner danger">{err}</div>}
 
       {tab === "verify" && (
@@ -378,7 +408,15 @@ export function Step10VerificationHub({ session, useMock, initialTab, onSessionU
                   </span>
                 )}
               </div>
-              {verifyRes.snr_check?.warning && <div className="banner warn">{verifyRes.snr_check.warning}</div>}
+              {!verifyRes.sweep_level_warning && verifyRes.snr_check?.warning && (
+                <div className="banner warn">{verifyRes.snr_check.warning}</div>
+              )}
+              <SweepLevelBanner
+                warning={verifyRes.sweep_level_warning}
+                action={verifyRes.recommended_volume_action}
+                busy={busy}
+                onResweep={handleVerifyFullSystem}
+              />
               {verifyRes.rew_free_manual_rta_required && verifyRes.rew_free_rta_checklist && (
                 <div className="banner warn">{verifyRes.rew_free_rta_checklist}</div>
               )}

@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import base64
+import math
 from typing import Any, Iterable, Optional
 
 import numpy as np
@@ -48,6 +49,108 @@ def build_frequency_axis(
         freqs = start_freq_hz + indices * float(freq_step_hz)
         return freqs.tolist()
     raise ValueError("Either positive 'ppo' or 'freq_step_hz' must be provided to build frequency axis.")
+
+
+def parse_fft_length(value: Optional[str | int | float]) -> Optional[int]:
+    """Parse REW RTA FFT length strings such as '16k' or '65536' into integer samples."""
+    if value is None:
+        return None
+    if isinstance(value, (int, float)):
+        iv = int(value)
+        return iv if iv > 0 else None
+    raw = str(value).strip().lower()
+    if not raw:
+        return None
+    if raw.endswith("k"):
+        try:
+            n = int(float(raw[:-1])) * 1024
+            return n if n > 0 else None
+        except ValueError:
+            return None
+    try:
+        n = int(float(raw))
+        return n if n > 0 else None
+    except ValueError:
+        return None
+
+
+def build_rew_rta_frequency_axis(
+    ppo: int,
+    sample_rate_hz: float = 48000.0,
+    fft_length: int = 16384,
+) -> list[float]:
+    """Reproduce REW's hybrid linear-FFT -> ISO log fractional-octave RTA frequency vector.
+
+    REW uses linear FFT bin centers (`k * df`) at low frequencies where 1/N-octave spacing
+    is narrower than 2 FFT bins, then switches cleanly to base-10 fractional-octave centers
+    up to Nyquist. Casting each center via `np.float32` matches REW's `float` centers.
+    """
+    if ppo <= 0 or sample_rate_hz <= 0 or fft_length <= 0:
+        return []
+    step_ratio = 10.0 ** (0.3 / float(ppo))
+    half_step = math.sqrt(step_ratio)
+    rel_bw = half_step - 1.0 / half_step
+    df = float(sample_rate_hz) / float(fft_length)
+
+    f0 = 1000.0 * (10.0 ** -1.8)
+    ratio = f0 / df
+    if ratio > 8.0:
+        f0 /= 10.0 ** 0.6
+    elif ratio > 4.0:
+        f0 /= 10.0 ** 0.3
+
+    k = int(math.floor(f0 / df + 0.5))
+    bw_bins = rel_bw * k
+    freqs: list[float] = []
+
+    if bw_bins < 2.0:
+        while bw_bins < 2.0:
+            freqs.append(float(np.float32(df * k)))
+            bw_bins = rel_bw * (k + 1)
+            k += 1
+        if k < 2:
+            k = 2
+        n = 1 + int(math.floor((math.log((k - 1) * df) - math.log(f0)) / math.log(step_ratio) + 0.5))
+        freq = f0 * (step_ratio ** n)
+    else:
+        freq = f0
+
+    nyquist_limit = (float(sample_rate_hz) / 2.0) / half_step
+    while freq <= nyquist_limit:
+        freqs.append(float(np.float32(freq)))
+        freq *= step_ratio
+    return freqs
+
+
+def resolve_rta_frequency_axis(
+    count: int,
+    start_freq_hz: float,
+    ppo: Optional[int] = None,
+    freq_step_hz: Optional[float] = None,
+    sample_rate_hz: Optional[float] = None,
+    fft_length: Optional[int] = None,
+) -> tuple[list[float], str]:
+    """Resolve exact REW RTA frequencies (hybrid linear->log for fractional-octave RTA, else uniform)."""
+    if count <= 0:
+        return [], "empty"
+    if ppo and ppo > 0:
+        sr_candidates: list[float] = []
+        for sr in (sample_rate_hz, 48000.0, 44100.0, 96000.0, 88200.0, 192000.0, 176400.0):
+            if sr and float(sr) > 0 and float(sr) not in sr_candidates:
+                sr_candidates.append(float(sr))
+        fft_candidates: list[int] = []
+        for fl in (fft_length, 16384, 32768, 65536, 8192, 4096, 131072, 262144, 524288, 1048576):
+            if fl and int(fl) > 0 and int(fl) not in fft_candidates:
+                fft_candidates.append(int(fl))
+
+        for sr in sr_candidates:
+            for fl in fft_candidates:
+                cand = build_rew_rta_frequency_axis(ppo=ppo, sample_rate_hz=sr, fft_length=fl)
+                if len(cand) == count and abs(cand[0] - start_freq_hz) <= 0.02:
+                    return cand, "rew_rta_hybrid"
+        return build_frequency_axis(count=count, start_freq_hz=start_freq_hz, ppo=ppo, freq_step_hz=freq_step_hz), "log_ppo"
+
+    return build_frequency_axis(count=count, start_freq_hz=start_freq_hz, ppo=ppo, freq_step_hz=freq_step_hz), "linear"
 
 
 def parse_distortion_payload(payload: dict[str, Any]) -> DistortionData:

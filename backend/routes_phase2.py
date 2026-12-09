@@ -2,10 +2,12 @@
 
 from __future__ import annotations
 
+import asyncio
+from contextlib import nullcontext
 from dataclasses import asdict
 import math
 from pathlib import Path
-from typing import Any, Optional
+from typing import Any, NoReturn, Optional
 import uuid
 
 from fastapi import APIRouter, HTTPException, Request
@@ -18,11 +20,16 @@ from backend.acoustic.crossovers import (
     build_crossover_plot,
     solve_lower_crossover,
 )
-from backend.acoustic.distortion import analyze_nearfield_distortion
+from backend.acoustic.distortion import (
+    analyze_nearfield_distortion,
+    compute_nearfield_sweep_start_hz,
+    detect_forgotten_dsp_hpf_change,
+)
 from backend.acoustic.safety import (
     STARTER_HPF_HZ,
     SafetyViolationError,
     detect_sweep_safety_issues,
+    evaluate_sweep_snr_and_headroom,
     validate_pink_noise_hpf,
     validate_sweep_range,
 )
@@ -50,7 +57,10 @@ from backend.audio.monitor import (
     CLIP_THRESHOLD_DBFS,
     MicClipCheckResult,
     MicPeakMonitor,
+    MicSelfTestResult,
+    evaluate_mic_self_test,
     evaluate_peak_clipping,
+    run_mic_self_test,
 )
 from backend.config import AppConfig
 from backend.diagnostics import record_event
@@ -62,7 +72,7 @@ from backend.rew_bridge.automation import (
     SweepCoordinator,
     SweepTriggerBackend,
 )
-from backend.rew_bridge.client import RewApiClient
+from backend.rew_bridge.client import RewApiClient, RewOfflineError, is_rew_offline_error
 from backend.rew_bridge.mock_rew import create_mock_rew_app
 from backend.rew_bridge.models import (
     DistortionData,
@@ -171,6 +181,7 @@ class ChannelMeasureRequest(BaseModel):
     use_acoustic_timing_ref: bool = False
     simulate_clip: bool = False
     simulate_missing_hpf: bool = False
+    current_hpf_hz: Optional[float] = None
 
 
 class AmbientMeasureRequest(BaseModel):
@@ -206,14 +217,32 @@ class MeasureResponse(BaseModel):
     missing_starter_hpf: bool = False
     wrong_speaker_suspected: bool = False
     safety_warnings: list[str] = Field(default_factory=list)
+    sweep_level_warning: Optional[str] = None
+    recommended_volume_action: Optional[str] = None  # "turn_up" | "turn_down" | None
     rew_free_manual_rta_required: bool = False
     rew_free_rta_checklist: Optional[str] = None
+    nearfield_hpf_guidance: Optional[dict[str, Any]] = None
+    forgotten_hpf_warning: Optional[str] = None
 
 
 class SolveLowerCrossoversRequest(BaseModel):
     channel_ids: Optional[list[str]] = None
     mic_clipped_by_pair: dict[str, bool] = Field(default_factory=dict)
     override_safety_warnings: bool = False
+
+
+class RecalculateHpfSlopeRequest(BaseModel):
+    channel_id: str
+    hpf_hz: float
+
+
+class RecalculateHpfSlopeResponse(BaseModel):
+    channel_id: str
+    hpf_hz: float
+    electrical_slope_db: int
+    electrical_type: str
+    natural_rolloff_db_per_oct: float
+    notes: str
 
 
 class CrossoverPlotDto(BaseModel):
@@ -377,6 +406,13 @@ def _get_uia_trigger(request: Request) -> Optional[SweepTriggerBackend]:
     return getattr(request.app.state, "rew_uia_trigger", None)
 
 
+def raise_rew_http_error(exc: BaseException, fallback_prefix: str) -> NoReturn:
+    """Convert REW offline errors into structured 503 responses and other errors into 502."""
+    if is_rew_offline_error(exc):
+        raise RewOfflineError() from exc
+    raise HTTPException(status_code=502, detail=f"{fallback_prefix}: {exc}") from exc
+
+
 def _require_session(store: SessionStore, session_id: str) -> TuningSession:
     session = store.get_session(session_id)
     if session is None:
@@ -410,18 +446,38 @@ class _MockTrigger(SweepTriggerBackend):
             self.mock_app.state.rta_state["running"] = False
 
 
-def _snr_band_for_channel(channel: Optional[ChannelConfig]) -> tuple[float, float]:
+def _snr_band_for_channel(
+    channel: Optional[ChannelConfig],
+    highpass_hz: Optional[float] = None,
+    lowpass_hz: Optional[float] = None,
+) -> tuple[float, float]:
     if channel is None:
-        return (80.0, 12000.0)
-    if channel.driver_type == DriverType.SUBWOOFER:
-        return (25.0, 140.0)
-    if channel.driver_type == DriverType.MIDBASS:
-        return (60.0, 600.0)
-    if channel.driver_type == DriverType.MIDRANGE:
-        return (250.0, 4000.0)
-    if channel.driver_type == DriverType.TWEETER:
-        return (1500.0, 14000.0)
-    return (80.0, 12000.0)
+        lo, hi = 80.0, 12000.0
+    elif channel.driver_type == DriverType.SUBWOOFER:
+        lo, hi = 25.0, 140.0
+    elif channel.driver_type == DriverType.MIDBASS:
+        lo, hi = 60.0, 600.0
+    elif channel.driver_type == DriverType.MIDRANGE:
+        lo, hi = 250.0, 4000.0
+    elif channel.driver_type == DriverType.TWEETER:
+        lo, hi = 1500.0, 14000.0
+    else:
+        lo, hi = 80.0, 12000.0
+    eff_hp = highpass_hz if highpass_hz is not None else (channel.dsp_state.hpf_hz if channel is not None else None)
+    eff_lp = lowpass_hz if lowpass_hz is not None else (channel.dsp_state.lpf_hz if channel is not None else None)
+    if eff_hp is not None and float(eff_hp) > 0.0:
+        lo = max(lo, float(eff_hp))
+    if eff_lp is not None and float(eff_lp) > 0.0:
+        hi = min(hi, float(eff_lp))
+    if lo >= hi:
+        hi = max(lo * 1.5, 14000.0)
+    return (round(lo, 1), round(hi, 1))
+
+
+def _suspend_mic_meter(request: Request) -> Any:
+    """Return LiveMicMeter.suspended() context manager when initialized on app.state."""
+    meter = getattr(request.app.state, "mic_meter", None)
+    return meter.suspended() if meter is not None else nullcontext()
 
 
 def _maybe_apply_software_cal(session: TuningSession, bundle: MeasurementBundle) -> None:
@@ -435,11 +491,100 @@ def _maybe_apply_software_cal(session: TuningSession, bundle: MeasurementBundle)
         )
 
 
+def _finalize_sweep_snr_and_warnings(
+    store: SessionStore,
+    session: TuningSession,
+    bundle: MeasurementBundle,
+    channel: Optional[ChannelConfig],
+    safety_warnings: list[str],
+    *,
+    sweep_result: Any = None,
+    input_peak_dbfs: Optional[float] = None,
+    input_headroom_db: Optional[float] = None,
+    input_clipped: Optional[bool] = None,
+    highpass_hz: Optional[float] = None,
+    lowpass_hz: Optional[float] = None,
+) -> tuple[Optional[SnrCheckResult], list[str], Optional[str], Optional[str]]:
+    """Evaluate baseline SNR + standalone IR SNR/peak/headroom + REW warnings on any capture."""
+    snr_check = _check_trace_snr(store, session, bundle, channel, highpass_hz=highpass_hz, lowpass_hz=lowpass_hz)
+    eff_peak = input_peak_dbfs if input_peak_dbfs is not None else getattr(sweep_result, "input_peak_dbfs", None)
+    eff_headroom = input_headroom_db if input_headroom_db is not None else getattr(sweep_result, "input_headroom_db", None)
+    eff_clipped = input_clipped if input_clipped is not None else getattr(sweep_result, "input_clipped", None)
+    rew_warns = list(getattr(sweep_result, "rew_warnings", []) or [])
+
+    lvl_rep = evaluate_sweep_snr_and_headroom(
+        channel_label=channel.label if channel is not None else "System",
+        impulse_samples=bundle.impulse_response.samples if bundle.impulse_response else None,
+        peak_dbfs=eff_peak,
+        headroom_db=eff_headroom,
+        clipped=eff_clipped,
+        rew_warnings=rew_warns,
+    )
+    # Keep sweep SNR/headroom alerts strictly on sweep_level_warning so UI renders one banner.
+    merged_warnings = list(safety_warnings)
+
+    # For RTA/MMM captures where in-band spectrum vs. silent ambient baseline already passed cleanly
+    # and neither an impulse SNR failure nor REW warning fired, do not let an uncalibrated quiet-dBFS
+    # peak reading override the verified passband SNR.
+    verified_rta_baseline_pass = (
+        snr_check is not None
+        and snr_check.baseline_available
+        and snr_check.passed
+        and bundle.impulse_response is None
+        and lvl_rep.ir_snr_db is None
+        and not rew_warns
+    )
+    suppress_peak_only_low_snr = verified_rta_baseline_pass and lvl_rep.low_snr and not lvl_rep.low_headroom_or_clipped
+
+    if snr_check is None and (lvl_rep.low_snr or lvl_rep.ir_snr_db is not None):
+        band = _snr_band_for_channel(channel, highpass_hz=highpass_hz, lowpass_hz=lowpass_hz)
+        snr_check = SnrCheckResult(
+            baseline_available=False,
+            passed=not lvl_rep.low_snr,
+            signal_median_db=0.0,
+            ambient_median_db=None,
+            snr_margin_db=lvl_rep.ir_snr_db,
+            min_required_margin_db=25.0,
+            eval_band_hz=band,
+            warning=lvl_rep.warnings[0] if lvl_rep.low_snr and lvl_rep.warnings else None,
+        )
+    elif snr_check is not None and lvl_rep.low_snr and snr_check.passed and not suppress_peak_only_low_snr:
+        snr_check.passed = False
+        if not snr_check.warning and lvl_rep.warnings:
+            snr_check.warning = lvl_rep.warnings[0]
+
+    if lvl_rep.warnings and not suppress_peak_only_low_snr:
+        sweep_warn = lvl_rep.warnings[0]
+        vol_action = lvl_rep.recommended_action
+    elif snr_check is not None and not snr_check.passed and snr_check.warning:
+        sweep_warn = snr_check.warning
+        vol_action = "turn_up"
+    else:
+        sweep_warn = None
+        vol_action = None
+    return snr_check, merged_warnings, sweep_warn, vol_action
+
+
+def _maybe_mark_step2_complete(store: SessionStore, session: TuningSession) -> None:
+    """Mark Step 2 done once the ambient baseline and all active channels have raw captures."""
+    if not session.ambient_baseline_trace_id or not session.channels:
+        return
+    raw_ch_ids = {t.channel_id for t in store.list_traces(session.session_id, stage=TraceStage.RAW)}
+    if all(ch.id in raw_ch_ids for ch in session.channels):
+        if 2 not in session.completed_steps:
+            session.completed_steps.append(2)
+        if 2 in session.dirty_steps:
+            session.dirty_steps = [s for s in session.dirty_steps if s != 2]
+
+
 def _check_trace_snr(
     store: SessionStore,
     session: TuningSession,
     bundle: MeasurementBundle,
     channel: Optional[ChannelConfig] = None,
+    *,
+    highpass_hz: Optional[float] = None,
+    lowpass_hz: Optional[float] = None,
 ) -> Optional[SnrCheckResult]:
     """Check measurement FR against silent-cabin ambient baseline if available."""
     if not session.ambient_baseline_trace_id or not bundle.frequency_response:
@@ -450,12 +595,16 @@ def _check_trace_snr(
         return None
     if "fr_freqs" not in amb or "fr_mag" not in amb:
         return None
+    eff_hp = highpass_hz if highpass_hz is not None else (channel.dsp_state.hpf_hz if channel is not None else None)
+    eff_lp = lowpass_hz if lowpass_hz is not None else (channel.dsp_state.lpf_hz if channel is not None else None)
     return evaluate_snr(
         signal_freqs_hz=bundle.frequency_response.frequencies_hz,
         signal_spl_db=bundle.frequency_response.magnitude_db,
         ambient_freqs_hz=amb["fr_freqs"].tolist(),
         ambient_spl_db=amb["fr_mag"].tolist(),
-        band_hz=_snr_band_for_channel(channel),
+        band_hz=_snr_band_for_channel(channel, highpass_hz=eff_hp, lowpass_hz=eff_lp),
+        highpass_hz=eff_hp,
+        lowpass_hz=eff_lp,
     )
 
 
@@ -593,9 +742,28 @@ async def _capture_channel_measurement(
         else:
             pass_num = store.next_pass_number(session.session_id, channel.id, stage)
 
+    eff_start_hz = float(req.start_freq_hz)
+    prev_nf_trace: Optional[TraceRecord] = None
+    if stage == TraceStage.NEARFIELD_DISTORTION:
+        eff_start_hz = max(
+            eff_start_hz,
+            compute_nearfield_sweep_start_hz(channel.driver_type, channel.min_safe_hz, req.current_hpf_hz),
+        )
+        prior_nf = [
+            t
+            for t in store.list_traces(session.session_id, channel_id=channel.id, stage=TraceStage.NEARFIELD_DISTORTION)
+            if t.current_hpf_hz is not None
+        ]
+        if prior_nf:
+            prev_nf_trace = prior_nf[-1]
+
     trace_label = store.format_trace_label(channel.id, stage, pass_num)
 
     clip_check: Optional[MicClipCheckResult] = None
+    sweep_res: Any = None
+    eff_peak: Optional[float] = None
+    eff_headroom: Optional[float] = None
+    eff_clipped: Optional[bool] = None
     if req.use_mock:
         mock_app = create_mock_rew_app(pro_licensed=False)
         transport = httpx.ASGITransport(app=mock_app)
@@ -609,19 +777,20 @@ async def _capture_channel_measurement(
             result, _ = await coord.capture_sweep(
                 SweepRequest(
                     label=trace_label,
-                    start_freq_hz=req.start_freq_hz,
+                    start_freq_hz=eff_start_hz,
                     end_freq_hz=req.end_freq_hz,
                     level_dbfs=req.level_dbfs,
                     use_acoustic_timing_ref=req.use_acoustic_timing_ref,
                 )
             )
+        sweep_res = result
         bundle = _synthesize_driver_mock_bundle(channel, trace_label, pass_number=pass_num)
         if (
             stage == TraceStage.NEARFIELD_DISTORTION
             and not req.simulate_missing_hpf
             and bundle.frequency_response is not None
         ):
-            starter_hz = STARTER_HPF_HZ.get(channel.driver_type, 80.0)
+            starter_hz = float(req.current_hpf_hz) if req.current_hpf_hz else STARTER_HPF_HZ.get(channel.driver_type, 80.0)
             f_arr = np.asarray(bundle.frequency_response.frequencies_hz, dtype=np.float64)
             m_arr = np.asarray(bundle.frequency_response.magnitude_db, dtype=np.float64)
             ratio = np.maximum(f_arr, 1.0) / starter_hz
@@ -632,67 +801,58 @@ async def _capture_channel_measurement(
         if stage == TraceStage.NEARFIELD_DISTORTION:
             clip_check = evaluate_peak_clipping(-0.1 if req.simulate_clip else -6.5, monitored=True)
     else:
-        has_sim = _has_sim_rew(request)
-        skip_local_monitor = has_sim or is_wasapi_exclusive_device(session.input_device)
-        monitor = (
-            MicPeakMonitor(input_device=session.input_device)
-            if (stage == TraceStage.NEARFIELD_DISTORTION and not skip_local_monitor)
-            else None
-        )
-        if monitor is not None:
-            monitor.start()
-        rew_input_levels: Optional[dict[str, Any]] = None
-        try:
-            async with _make_rew_client(request) as client:
-                coord = SweepCoordinator(
-                    client=client,
-                    config=request.app.state.config,
-                    uia_trigger=_get_uia_trigger(request),
-                    poll_interval_s=0.02 if has_sim else 0.5,
-                )
-                result, bundle = await coord.capture_sweep(
-                    SweepRequest(
-                        label=trace_label,
-                        start_freq_hz=req.start_freq_hz,
-                        end_freq_hz=req.end_freq_hz,
-                        level_dbfs=req.level_dbfs,
-                        use_acoustic_timing_ref=req.use_acoustic_timing_ref,
+        with _suspend_mic_meter(request):
+            has_sim = _has_sim_rew(request)
+            skip_local_monitor = has_sim or is_wasapi_exclusive_device(session.input_device)
+            monitor = (
+                MicPeakMonitor(input_device=session.input_device)
+                if (stage == TraceStage.NEARFIELD_DISTORTION and not skip_local_monitor)
+                else None
+            )
+            if monitor is not None:
+                monitor.start()
+            try:
+                async with _make_rew_client(request) as client:
+                    coord = SweepCoordinator(
+                        client=client,
+                        config=request.app.state.config,
+                        uia_trigger=_get_uia_trigger(request),
+                        poll_interval_s=0.02 if has_sim else 0.25,
                     )
-                )
-                if stage == TraceStage.NEARFIELD_DISTORTION:
-                    rew_input_levels = await client.get_input_levels()
-            trigger_method = result.trigger_method
-        except Exception as exc:
+                    result, bundle = await coord.capture_sweep(
+                        SweepRequest(
+                            label=trace_label,
+                            start_freq_hz=eff_start_hz,
+                            end_freq_hz=req.end_freq_hz,
+                            level_dbfs=req.level_dbfs,
+                            use_acoustic_timing_ref=req.use_acoustic_timing_ref,
+                        )
+                    )
+                sweep_res = result
+                eff_peak = result.input_peak_dbfs
+                eff_headroom = result.input_headroom_db
+                eff_clipped = result.input_clipped
+                trigger_method = result.trigger_method
+            except Exception as exc:
+                if monitor is not None:
+                    monitor.stop()
+                raise_rew_http_error(exc, "REW capture failed")
             if monitor is not None:
                 monitor.stop()
-            raise HTTPException(status_code=502, detail=f"REW capture failed: {exc}") from exc
-        if monitor is not None:
-            monitor.stop()
-            local_clip_check = monitor.result()
-        else:
-            local_clip_check = None
+                local_clip_check = monitor.result()
+            else:
+                local_clip_check = None
 
         if stage == TraceStage.NEARFIELD_DISTORTION:
             if req.simulate_clip:
                 clip_check = evaluate_peak_clipping(-0.1, monitored=True)
             else:
-                # Prefer REW's own measurement peak/headroom telemetry (avoids WASAPI Exclusive collision)
-                raw_meta = bundle.summary.raw_metadata or {}
-                headroom = raw_meta.get("headroom_db") or raw_meta.get("inputHeadroomDb")
-                rew_clipped = raw_meta.get("clipped")
-                if rew_clipped is None and rew_input_levels:
-                    rew_clipped = rew_input_levels.get("clipped")
-                    if headroom is None:
-                        headroom = rew_input_levels.get("headroomDb") or rew_input_levels.get("headroom_db")
-
-                if rew_clipped is True:
+                if eff_clipped is True:
                     clip_check = evaluate_peak_clipping(0.0, monitored=True)
-                elif isinstance(headroom, (int, float)) and float(headroom) <= abs(CLIP_THRESHOLD_DBFS):
-                    clip_check = evaluate_peak_clipping(-float(headroom), monitored=True)
-                elif isinstance(headroom, (int, float)):
-                    clip_check = evaluate_peak_clipping(-float(headroom), monitored=True)
-                elif rew_input_levels and isinstance(rew_input_levels.get("inputPeakDbfs"), (int, float)):
-                    clip_check = evaluate_peak_clipping(float(rew_input_levels["inputPeakDbfs"]), monitored=True)
+                elif isinstance(eff_headroom, (int, float)):
+                    clip_check = evaluate_peak_clipping(-float(eff_headroom), monitored=True)
+                elif isinstance(eff_peak, (int, float)):
+                    clip_check = evaluate_peak_clipping(float(eff_peak), monitored=True)
                 elif local_clip_check is not None:
                     clip_check = local_clip_check
                 elif has_sim:
@@ -741,8 +901,8 @@ async def _capture_channel_measurement(
         bundle=bundle,
         trigger_method=trigger_method,
         pass_number=pass_num,
+        current_hpf_hz=req.current_hpf_hz if stage == TraceStage.NEARFIELD_DISTORTION else None,
     )
-    snr_check = _check_trace_snr(store, session, bundle, channel)
     safety_rep = (
         detect_sweep_safety_issues(
             channel=channel,
@@ -756,6 +916,93 @@ async def _capture_channel_measurement(
         if bundle.frequency_response is not None
         else None
     )
+    snr_check, merged_warnings, sweep_warn, vol_action = _finalize_sweep_snr_and_warnings(
+        store,
+        session,
+        bundle,
+        channel,
+        list(safety_rep.warnings) if safety_rep else [],
+        sweep_result=None if req.use_mock else sweep_res,
+        input_peak_dbfs=eff_peak,
+        input_headroom_db=eff_headroom,
+        input_clipped=eff_clipped,
+        highpass_hz=req.current_hpf_hz if stage == TraceStage.NEARFIELD_DISTORTION else None,
+    )
+    nf_guidance: Optional[dict[str, Any]] = None
+    forgotten_warn: Optional[str] = None
+    nf_thd_pct: Optional[float] = None
+    if stage == TraceStage.NEARFIELD_DISTORTION:
+        mic_clipped_pair = bool(session.mic_clipped_backoff_pairs.get(channel.pair_key, False))
+        dist_res = analyze_nearfield_distortion(
+            frequencies_hz=bundle.distortion.frequencies_hz if bundle.distortion else [],
+            thd_percent=bundle.distortion.thd_percent if bundle.distortion else [],
+            driver_type=channel.driver_type,
+            min_safe_hz=channel.min_safe_hz,
+            mic_clipped_backoff=mic_clipped_pair,
+            current_hpf_hz=req.current_hpf_hz,
+        )
+        nf_thd_pct = dist_res.crossover_thd_pct
+        raw_traces = store.list_traces(session.session_id, channel_id=channel.id, stage=TraceStage.RAW)
+        raw_f: list[float] = []
+        raw_m: list[float] = []
+        if raw_traces:
+            try:
+                raw_arrs = store.load_trace_arrays(raw_traces[-1].trace_id)
+                raw_f = raw_arrs.get("fr_freqs", np.array([])).tolist()
+                raw_m = raw_arrs.get("fr_mag", np.array([])).tolist()
+            except Exception:
+                pass
+        slope_rec = solve_lower_crossover(
+            channel=channel,
+            raw_frequencies_hz=raw_f,
+            raw_magnitude_db=raw_m,
+            target_hpf_hz=dist_res.recommended_hpf_hz,
+        )
+        nf_guidance = {
+            "current_hpf_hz": dist_res.current_hpf_hz,
+            "recommended_hpf_hz": dist_res.recommended_hpf_hz,
+            "action": dist_res.action,
+            "action_summary": dist_res.action_summary,
+            "distortion_spike_hz": dist_res.distortion_spike_hz,
+            "crossover_thd_pct": dist_res.crossover_thd_pct,
+            "eval_window_hz": list(dist_res.eval_window_hz) if dist_res.eval_window_hz else None,
+            "recommended_slope_db": slope_rec.electrical_slope_db,
+            "recommended_filter_type": slope_rec.electrical_type,
+            "natural_rolloff_db_per_oct": slope_rec.natural_rolloff_db_per_oct,
+            "rationale": dist_res.rationale,
+        }
+        if prev_nf_trace is not None and req.current_hpf_hz is not None and bundle.frequency_response is not None:
+            try:
+                prev_arrs = store.load_trace_arrays(prev_nf_trace.trace_id)
+                if "fr_freqs" in prev_arrs and "fr_mag" in prev_arrs:
+                    forgotten_warn = detect_forgotten_dsp_hpf_change(
+                        prev_nf_trace.current_hpf_hz,
+                        req.current_hpf_hz,
+                        prev_arrs["fr_freqs"].tolist(),
+                        prev_arrs["fr_mag"].tolist(),
+                        bundle.frequency_response.frequencies_hz,
+                        bundle.frequency_response.magnitude_db,
+                    )
+                    if forgotten_warn:
+                        merged_warnings.insert(0, forgotten_warn)
+            except Exception:
+                pass
+
+    if snr_check is not None or sweep_warn or nf_thd_pct is not None:
+        trace = (
+            store.update_trace_metadata(
+                trace.trace_id,
+                current_hpf_hz=req.current_hpf_hz if stage == TraceStage.NEARFIELD_DISTORTION else None,
+                crossover_thd_pct=nf_thd_pct,
+                snr_passed=(
+                    snr_check.passed if snr_check is not None else (False if sweep_warn else trace.snr_passed)
+                ),
+                snr_margin_db=snr_check.snr_margin_db if snr_check is not None else trace.snr_margin_db,
+                snr_warning=sweep_warn or (snr_check.warning if snr_check is not None else trace.snr_warning),
+            )
+            or trace
+        )
+
     blurred = False
     if bundle.impulse_response and bundle.impulse_response.samples:
         blurred, _ = assess_impulse_clarity(
@@ -776,6 +1023,10 @@ async def _capture_channel_measurement(
             "wrong_speaker_suspected": safety_rep.wrong_speaker_suspected if safety_rep else False,
             "snr_passed": snr_check.passed if snr_check else None,
             "snr_margin_db": snr_check.snr_margin_db if snr_check else None,
+            "sweep_level_warning": sweep_warn,
+            "recommended_volume_action": vol_action,
+            "current_hpf_hz": req.current_hpf_hz,
+            "forgotten_hpf_warning": forgotten_warn,
         },
     )
     return MeasureResponse(
@@ -790,7 +1041,11 @@ async def _capture_channel_measurement(
         impulse_blurred=blurred,
         missing_starter_hpf=safety_rep.missing_starter_hpf if safety_rep else False,
         wrong_speaker_suspected=safety_rep.wrong_speaker_suspected if safety_rep else False,
-        safety_warnings=list(safety_rep.warnings) if safety_rep else [],
+        safety_warnings=merged_warnings,
+        sweep_level_warning=sweep_warn,
+        recommended_volume_action=vol_action,
+        nearfield_hpf_guidance=nf_guidance,
+        forgotten_hpf_warning=forgotten_warn,
     )
 
 
@@ -886,21 +1141,46 @@ async def save_baseline_dsp(
         ch = ch_map.get(item.channel_id)
         if ch is None:
             continue
-        if item.hpf_hz is not None:
-            if item.hpf_hz < ch.min_safe_hz or item.hpf_hz > 18000.0:
-                raise HTTPException(
-                    status_code=422,
-                    detail=f"HPF {item.hpf_hz} Hz is outside safe range [{ch.min_safe_hz}, 18000] Hz for {ch.label}.",
+        if item.hpf_slope_db == 0:
+            ch.dsp_state.hpf_hz = None
+            ch.dsp_state.hpf_slope_db = 0
+            ch.dsp_state.hpf_type = None
+        else:
+            if item.hpf_hz is not None:
+                if item.hpf_hz < ch.min_safe_hz or item.hpf_hz > 18000.0:
+                    raise HTTPException(
+                        status_code=422,
+                        detail=f"HPF {item.hpf_hz} Hz is outside safe range [{ch.min_safe_hz}, 18000] Hz for {ch.label}.",
+                    )
+                ch.dsp_state.hpf_hz = float(item.hpf_hz)
+                ch.dsp_state.hpf_slope_db = int(
+                    item.hpf_slope_db if item.hpf_slope_db is not None else (ch.dsp_state.hpf_slope_db or 24)
                 )
-            ch.dsp_state.hpf_hz = float(item.hpf_hz)
-            ch.dsp_state.hpf_slope_db = int(item.hpf_slope_db or ch.dsp_state.hpf_slope_db or 24)
-            ch.dsp_state.hpf_type = item.hpf_type or ch.dsp_state.hpf_type or "Linkwitz-Riley"
-        if item.lpf_hz is not None:
-            if item.lpf_hz < 25.0 or item.lpf_hz > 20000.0:
-                raise HTTPException(status_code=422, detail=f"LPF {item.lpf_hz} Hz is out of range for {ch.label}.")
-            ch.dsp_state.lpf_hz = float(item.lpf_hz)
-            ch.dsp_state.lpf_slope_db = int(item.lpf_slope_db or ch.dsp_state.lpf_slope_db or 24)
-            ch.dsp_state.lpf_type = item.lpf_type or ch.dsp_state.lpf_type or "Linkwitz-Riley"
+                ch.dsp_state.hpf_type = item.hpf_type or ch.dsp_state.hpf_type or "Linkwitz-Riley"
+            else:
+                if item.hpf_slope_db is not None:
+                    ch.dsp_state.hpf_slope_db = int(item.hpf_slope_db)
+                if item.hpf_type is not None:
+                    ch.dsp_state.hpf_type = item.hpf_type
+
+        if item.lpf_slope_db == 0:
+            ch.dsp_state.lpf_hz = None
+            ch.dsp_state.lpf_slope_db = 0
+            ch.dsp_state.lpf_type = None
+        else:
+            if item.lpf_hz is not None:
+                if item.lpf_hz < 25.0 or item.lpf_hz > 20000.0:
+                    raise HTTPException(status_code=422, detail=f"LPF {item.lpf_hz} Hz is out of range for {ch.label}.")
+                ch.dsp_state.lpf_hz = float(item.lpf_hz)
+                ch.dsp_state.lpf_slope_db = int(
+                    item.lpf_slope_db if item.lpf_slope_db is not None else (ch.dsp_state.lpf_slope_db or 24)
+                )
+                ch.dsp_state.lpf_type = item.lpf_type or ch.dsp_state.lpf_type or "Linkwitz-Riley"
+            else:
+                if item.lpf_slope_db is not None:
+                    ch.dsp_state.lpf_slope_db = int(item.lpf_slope_db)
+                if item.lpf_type is not None:
+                    ch.dsp_state.lpf_type = item.lpf_type
         if item.delay_ms is not None:
             if item.delay_ms < 0.0 or item.delay_ms > 50.0:
                 raise HTTPException(status_code=422, detail=f"Delay {item.delay_ms} ms must be 0..50 ms.")
@@ -955,6 +1235,71 @@ async def update_gain_staging(
 @router.get("/audio/devices")
 async def get_audio_devices() -> dict[str, Any]:
     return list_audio_devices()
+
+
+@router.get("/audio/mic-meter")
+async def get_audio_mic_meter(request: Request, device: Optional[str] = None) -> dict[str, Any]:
+    meter = getattr(request.app.state, "mic_meter", None)
+    if meter is not None:
+        reading = meter.read(device)
+        if reading.get("active") or reading.get("source") == "suspended":
+            return reading
+    # Graceful fallback to REW's input-levels endpoint (read-only, no /command trigger)
+    transport = getattr(request.app.state, "rew_transport", None)
+    base_url = "http://rew.sim" if transport is not None else request.app.state.config.rew_base_url
+    try:
+        async with RewApiClient(base_url=base_url, timeout=0.35, transport=transport) as client:
+            lvls = await client.get_input_levels()
+            rms_db, peak_db = RewApiClient._parse_input_levels_dbfs(lvls)
+            if rms_db is not None or peak_db is not None:
+                eff_pk = peak_db if peak_db is not None else rms_db
+                return {
+                    "active": True,
+                    "device": device,
+                    "rms_dbfs": rms_db,
+                    "peak_dbfs": eff_pk,
+                    "clipped": bool(eff_pk is not None and eff_pk >= -0.5),
+                    "source": "rew_api",
+                }
+    except Exception:
+        pass
+    return {
+        "active": False,
+        "device": device,
+        "rms_dbfs": None,
+        "peak_dbfs": None,
+        "clipped": False,
+        "source": "unavailable",
+    }
+
+
+@router.post("/audio/mic-meter/stop")
+async def stop_audio_mic_meter(request: Request) -> dict[str, bool]:
+    meter = getattr(request.app.state, "mic_meter", None)
+    if meter is not None:
+        meter.stop()
+    return {"stopped": True}
+
+
+class MicSelfTestRequest(BaseModel):
+    input_device: Optional[str] = None
+    output_device: Optional[str] = None
+    level_dbfs: float = -20.0
+
+
+@router.post("/audio/mic-self-test", response_model=MicSelfTestResult)
+async def post_audio_mic_self_test(request: Request, payload: MicSelfTestRequest) -> MicSelfTestResult:
+    """Run a quick ~4s ambient / 1 kHz tone / pink-noise mic check (detects Windows AEC suppression)."""
+    with _suspend_mic_meter(request):
+        if _has_sim_rew(request):
+            return evaluate_mic_self_test(-62.0, -34.0, -36.0)
+        return await asyncio.to_thread(
+            run_mic_self_test,
+            _get_player(request),
+            payload.input_device,
+            payload.output_device,
+            payload.level_dbfs,
+        )
 
 
 @router.post("/sessions/{session_id}/calibration", response_model=CalibrationFileInfo)
@@ -1124,7 +1469,7 @@ async def update_topology(
     if payload.input_device or payload.output_device:
         try:
             async with _make_rew_client(request, timeout=2.5) as client:
-                await client.set_active_audio_devices(
+                await client.sync_audio_devices(
                     input_device=payload.input_device,
                     output_device=payload.output_device,
                 )
@@ -1170,23 +1515,24 @@ async def measure_ambient_baseline(
         bundle = _synthesize_ambient_mock_bundle(label)
         trigger_method = result.trigger_method
     else:
-        try:
-            async with _make_rew_client(request) as client:
-                coord = MmmCoordinator(
-                    client=client,
-                    config=request.app.state.config,
-                    signal_player=None,
-                    uia_trigger=_get_uia_trigger(request),
-                )
-                result, bundle = await coord.capture_mmm(
-                    label=label,
-                    duration_s=payload.duration_s,
-                    averages=payload.averages,
-                    play_pink_noise=False,
-                )
-            trigger_method = result.trigger_method
-        except Exception as exc:
-            raise HTTPException(status_code=502, detail=f"REW Ambient RTA capture failed: {exc}") from exc
+        with _suspend_mic_meter(request):
+            try:
+                async with _make_rew_client(request) as client:
+                    coord = MmmCoordinator(
+                        client=client,
+                        config=request.app.state.config,
+                        signal_player=None,
+                        uia_trigger=_get_uia_trigger(request),
+                    )
+                    result, bundle = await coord.capture_mmm(
+                        label=label,
+                        duration_s=payload.duration_s,
+                        averages=payload.averages,
+                        play_pink_noise=False,
+                    )
+                trigger_method = result.trigger_method
+            except Exception as exc:
+                raise_rew_http_error(exc, "REW Ambient RTA capture failed")
 
     _maybe_apply_software_cal(session, bundle)
     trace = store.save_trace(
@@ -1200,6 +1546,7 @@ async def measure_ambient_baseline(
     if bundle.frequency_response and bundle.frequency_response.magnitude_db:
         session.ambient_noise_floor_db = round(float(np.median(bundle.frequency_response.magnitude_db)), 2)
     session.ambient_baseline_trace_id = trace.trace_id
+    _maybe_mark_step2_complete(store, session)
     store.save_session(session)
 
     return MeasureResponse(
@@ -1266,28 +1613,29 @@ async def measure_raw_driver(
         bundle.distortion = None
         trigger_method = result.trigger_method
     else:
-        has_sim = _has_sim_rew(request)
-        try:
-            async with _make_rew_client(request) as client:
-                coord = MmmCoordinator(
-                    client=client,
-                    config=request.app.state.config,
-                    signal_player=None if has_sim else (player if payload.play_pink_noise else None),
-                    uia_trigger=_get_uia_trigger(request),
-                )
-                result, bundle = await coord.capture_mmm(
-                    label=label,
-                    duration_s=payload.duration_s,
-                    averages=payload.averages,
-                    level_dbfs=payload.level_dbfs,
-                    signal_type=sig_type,
-                    output_device=session.output_device,
-                    play_pink_noise=payload.play_pink_noise and not has_sim,
-                    highpass_hz=effective_hpf,
-                )
-            trigger_method = result.trigger_method
-        except Exception as exc:
-            raise HTTPException(status_code=502, detail=f"REW Raw MMM capture failed: {exc}") from exc
+        with _suspend_mic_meter(request):
+            has_sim = _has_sim_rew(request)
+            try:
+                async with _make_rew_client(request) as client:
+                    coord = MmmCoordinator(
+                        client=client,
+                        config=request.app.state.config,
+                        signal_player=None if has_sim else (player if payload.play_pink_noise else None),
+                        uia_trigger=_get_uia_trigger(request),
+                    )
+                    result, bundle = await coord.capture_mmm(
+                        label=label,
+                        duration_s=payload.duration_s,
+                        averages=payload.averages,
+                        level_dbfs=payload.level_dbfs,
+                        signal_type=sig_type,
+                        output_device=session.output_device,
+                        play_pink_noise=payload.play_pink_noise and not has_sim,
+                        highpass_hz=effective_hpf,
+                    )
+                trigger_method = result.trigger_method
+            except Exception as exc:
+                raise_rew_http_error(exc, "REW Raw MMM capture failed")
 
     _maybe_apply_software_cal(session, bundle)
     trace = store.save_trace(
@@ -1298,17 +1646,40 @@ async def measure_raw_driver(
         trigger_method=trigger_method,
         pass_number=pass_num,
     )
-    snr_check = _check_trace_snr(store, session, bundle, channel)
     safety_rep = (
         detect_sweep_safety_issues(
             channel=channel,
             frequencies_hz=bundle.frequency_response.frequencies_hz,
             magnitude_db=bundle.frequency_response.magnitude_db,
+            thd_freqs_hz=bundle.distortion.frequencies_hz if bundle.distortion else None,
+            thd_percent=bundle.distortion.thd_percent if bundle.distortion else None,
             check_starter_hpf=False,
+            ambient_noise_floor_db=session.ambient_noise_floor_db,
         )
         if bundle.frequency_response is not None
         else None
     )
+    snr_check, merged_warnings, sweep_warn, vol_action = _finalize_sweep_snr_and_warnings(
+        store,
+        session,
+        bundle,
+        channel,
+        list(safety_rep.warnings) if safety_rep else [],
+        sweep_result=None if payload.use_mock else result,
+        highpass_hz=effective_hpf,
+    )
+    if snr_check is not None or sweep_warn:
+        trace = (
+            store.update_trace_metadata(
+                trace.trace_id,
+                snr_passed=snr_check.passed if snr_check is not None else False,
+                snr_margin_db=snr_check.snr_margin_db if snr_check is not None else None,
+                snr_warning=sweep_warn or (snr_check.warning if snr_check is not None else None),
+            )
+            or trace
+        )
+    _maybe_mark_step2_complete(store, session)
+    store.save_session(session)
     record_event(
         "measure",
         "capture_raw_mmm",
@@ -1330,7 +1701,9 @@ async def measure_raw_driver(
         peak_time_ms=None,
         snr_check=snr_check,
         wrong_speaker_suspected=safety_rep.wrong_speaker_suspected if safety_rep else False,
-        safety_warnings=list(safety_rep.warnings) if safety_rep else [],
+        safety_warnings=merged_warnings,
+        sweep_level_warning=sweep_warn,
+        recommended_volume_action=vol_action,
         rew_free_manual_rta_required=False if payload.use_mock else result.rew_free_manual_rta_required,
         rew_free_rta_checklist=None if payload.use_mock else result.rew_free_rta_checklist,
     )
@@ -1425,6 +1798,7 @@ async def solve_lower_crossovers(
             driver_type=rep.driver_type,
             min_safe_hz=rep.min_safe_hz,
             mic_clipped_backoff=mic_clipped,
+            current_hpf_hz=nf_by_ch[rep.id].current_hpf_hz if rep.id in nf_by_ch else None,
         )
 
         raw_freqs: list[float] = []
@@ -1444,8 +1818,15 @@ async def solve_lower_crossovers(
         slopes_ok = False
         status_msg: Optional[str] = None
         existing_hpf = rep.dsp_state.hpf_hz
+        latest_nf_hpf = nf_by_ch[rep.id].current_hpf_hz if rep.id in nf_by_ch else None
+        hpf_changed_from_baseline = (
+            existing_hpf is not None
+            and latest_nf_hpf is not None
+            and abs(float(latest_nf_hpf) - float(existing_hpf)) / max(float(existing_hpf), 1.0) > 0.02
+        )
         if (
             session.tuning_mode == TuningMode.ITERATE
+            and not hpf_changed_from_baseline
             and not floor_res.mic_clipped_backoff
             and existing_hpf is not None
             and existing_hpf >= max(rep.min_safe_hz, floor_res.recommended_hpf_hz * 0.85)
@@ -1538,6 +1919,47 @@ async def solve_lower_crossovers(
         },
     )
     return SolveLowerCrossoversResponse(analyses=analyses, dsp_card=card, session=session, warnings=warnings)
+
+
+@router.post("/sessions/{session_id}/recalculate-hpf-slope", response_model=RecalculateHpfSlopeResponse)
+async def recalculate_hpf_slope(
+    request: Request,
+    session_id: str,
+    payload: RecalculateHpfSlopeRequest,
+) -> RecalculateHpfSlopeResponse:
+    """Recalculate electrical HPF slope/type when the user adjusts HPF frequency against raw MMM roll-off."""
+    store = _get_store(request)
+    session = _require_session(store, session_id)
+    channel = _require_channel(session, payload.channel_id)
+    if not math.isfinite(float(payload.hpf_hz)) or float(payload.hpf_hz) < channel.min_safe_hz:
+        raise HTTPException(
+            status_code=422,
+            detail=f"HPF must be >= {channel.min_safe_hz:.0f} Hz for {channel.label}.",
+        )
+    raw_traces = store.list_traces(session_id, channel_id=channel.id, stage=TraceStage.RAW)
+    raw_freqs: list[float] = []
+    raw_mag: list[float] = []
+    if raw_traces:
+        try:
+            raw_arrs = store.load_trace_arrays(raw_traces[-1].trace_id)
+            raw_freqs = raw_arrs.get("fr_freqs", np.array([])).tolist()
+            raw_mag = raw_arrs.get("fr_mag", np.array([])).tolist()
+        except Exception:
+            pass
+    rec = solve_lower_crossover(
+        channel=channel,
+        raw_frequencies_hz=raw_freqs,
+        raw_magnitude_db=raw_mag,
+        target_hpf_hz=float(payload.hpf_hz),
+    )
+    return RecalculateHpfSlopeResponse(
+        channel_id=channel.id,
+        hpf_hz=rec.electrical_hpf_hz,
+        electrical_slope_db=rec.electrical_slope_db,
+        electrical_type=rec.electrical_type,
+        natural_rolloff_db_per_oct=rec.natural_rolloff_db_per_oct,
+        notes=rec.notes,
+    )
 
 
 # ---- Step 4: Ruler Baseline TA & Level Matching ----
@@ -1764,28 +2186,29 @@ async def measure_channel_level(
         bundle.distortion = None
         trigger_method = result.trigger_method
     else:
-        has_sim = _has_sim_rew(request)
-        try:
-            async with _make_rew_client(request) as client:
-                coord = MmmCoordinator(
-                    client=client,
-                    config=request.app.state.config,
-                    signal_player=None if has_sim else (player if payload.play_pink_noise else None),
-                    uia_trigger=_get_uia_trigger(request),
-                )
-                result, bundle = await coord.capture_mmm(
-                    label=label,
-                    duration_s=payload.duration_s,
-                    averages=payload.averages,
-                    level_dbfs=payload.level_dbfs,
-                    signal_type=sig_type,
-                    output_device=session.output_device,
-                    play_pink_noise=payload.play_pink_noise and not has_sim,
-                    highpass_hz=safe_hpf,
-                )
-            trigger_method = result.trigger_method
-        except Exception as exc:
-            raise HTTPException(status_code=502, detail=f"REW level capture failed: {exc}") from exc
+        with _suspend_mic_meter(request):
+            has_sim = _has_sim_rew(request)
+            try:
+                async with _make_rew_client(request) as client:
+                    coord = MmmCoordinator(
+                        client=client,
+                        config=request.app.state.config,
+                        signal_player=None if has_sim else (player if payload.play_pink_noise else None),
+                        uia_trigger=_get_uia_trigger(request),
+                    )
+                    result, bundle = await coord.capture_mmm(
+                        label=label,
+                        duration_s=payload.duration_s,
+                        averages=payload.averages,
+                        level_dbfs=payload.level_dbfs,
+                        signal_type=sig_type,
+                        output_device=session.output_device,
+                        play_pink_noise=payload.play_pink_noise and not has_sim,
+                        highpass_hz=safe_hpf,
+                    )
+                trigger_method = result.trigger_method
+            except Exception as exc:
+                raise_rew_http_error(exc, "REW level capture failed")
 
     _maybe_apply_software_cal(session, bundle)
     trace = store.save_trace(
@@ -2230,17 +2653,91 @@ async def get_trace_plot(request: Request, session_id: str, trace_id: str) -> di
             "thd_percent": np.round(arrays["dist_thd_pct"], 3).tolist(),
         }
     if "ir_samples" in arrays:
-        samples = arrays["ir_samples"]
+        samples = np.asarray(arrays["ir_samples"], dtype=np.float64)
         meta = arrays.get("ir_meta", np.array([1.0 / 48000.0, 0.0, 0.0, 0.0]))
-        dt_ms = float(meta[0]) * 1000.0
+        dt_ms = float(meta[0]) * 1000.0 if float(meta[0]) > 0 else (1000.0 / 48000.0)
         start_ms = float(meta[1]) * 1000.0
         peak_idx = int(np.argmax(np.abs(samples))) if len(samples) > 0 else 0
         lo = max(0, peak_idx - 120)
         hi = min(len(samples), peak_idx + 240)
         times_ms = (start_ms + np.arange(lo, hi) * dt_ms).tolist()
+
+        # Energy-Time Curve (ETC): normalized Hilbert analytic envelope in dB across 0..15 ms post-arrival
+        etc_times_ms: list[float] = []
+        etc_db: list[float] = []
+        early_reflections: list[dict[str, float]] = []
+        peak_time_val = round(float(meta[2]), 3)
+        polarity = "+" if (len(samples) > 0 and float(samples[peak_idx]) >= 0.0) else "-"
+        distance_cm = round(max(0.0, peak_time_val) * 34.3, 1)
+        distance_in = round(distance_cm / 2.54, 1)
+
+        if len(samples) > 8:
+            win_samples = max(16, int(round(15.0 / max(dt_ms, 1e-4))))
+            etc_lo = max(0, peak_idx - max(1, int(round(0.25 / max(dt_ms, 1e-4)))))
+            etc_hi = min(len(samples), peak_idx + win_samples)
+            seg = samples[etc_lo:etc_hi]
+            n_seg = len(seg)
+            if n_seg >= 8:
+                fft_seg = np.fft.fft(seg)
+                h = np.zeros(n_seg, dtype=np.float64)
+                h[0] = 1.0
+                if n_seg % 2 == 0:
+                    h[1 : n_seg // 2] = 2.0
+                    h[n_seg // 2] = 1.0
+                else:
+                    h[1 : (n_seg + 1) // 2] = 2.0
+                env = np.abs(np.fft.ifft(fft_seg * h))
+                peak_env = float(np.max(env))
+                if peak_env > 1e-12:
+                    t_rel = (np.arange(etc_lo, etc_hi) - peak_idx) * dt_ms
+                    pos_mask = (t_rel >= 0.0) & (t_rel <= 15.0)
+                    t_pos = t_rel[pos_mask]
+                    db_pos = np.clip(20.0 * np.log10(np.maximum(env[pos_mask] / peak_env, 1e-4)), -40.0, 0.0)
+
+                    # Early reflection peak finder in 0.10..10.0 ms above -15 dB (separated >= 0.15 ms)
+                    ref_indices = np.where((t_pos >= 0.10) & (t_pos <= 10.0) & (db_pos > -15.0))[0]
+                    cand_peaks: list[tuple[float, float]] = []
+                    for r_idx in ref_indices:
+                        if 0 < r_idx < len(db_pos) - 1:
+                            if db_pos[r_idx] >= db_pos[r_idx - 1] and db_pos[r_idx] >= db_pos[r_idx + 1]:
+                                cand_peaks.append((float(db_pos[r_idx]), float(t_pos[r_idx])))
+                    cand_peaks.sort(key=lambda item: item[0], reverse=True)
+                    kept: list[tuple[float, float]] = []
+                    for lvl, tm in cand_peaks:
+                        if all(abs(tm - prev_tm) >= 0.15 for _l, prev_tm in kept):
+                            kept.append((lvl, tm))
+                            if len(kept) >= 5:
+                                break
+                    kept.sort(key=lambda item: item[1])
+                    early_reflections = [
+                        {
+                            "time_ms": round(tm, 2),
+                            "level_db": round(lvl, 1),
+                            "distance_delta_cm": round(tm * 34.3, 1),
+                            "distance_delta_in": round((tm * 34.3) / 2.54, 1),
+                        }
+                        for lvl, tm in kept
+                    ]
+
+                    if len(t_pos) > 300:
+                        bin_edges = np.linspace(0, len(t_pos), 301, dtype=int)
+                        binned_t = [float(t_pos[min(len(t_pos) - 1, (a + b) // 2)]) for a, b in zip(bin_edges[:-1], bin_edges[1:]) if b > a]
+                        binned_db = [float(np.max(db_pos[a:b])) for a, b in zip(bin_edges[:-1], bin_edges[1:]) if b > a]
+                        etc_times_ms = [round(v, 3) for v in binned_t]
+                        etc_db = [round(v, 2) for v in binned_db]
+                    else:
+                        etc_times_ms = [round(float(v), 3) for v in t_pos]
+                        etc_db = [round(float(v), 2) for v in db_pos]
+
         result["impulse"] = {
             "times_ms": [round(t, 3) for t in times_ms],
             "samples": np.round(samples[lo:hi], 3).tolist(),
-            "peak_time_ms": round(float(meta[2]), 3),
+            "peak_time_ms": peak_time_val,
+            "polarity": polarity,
+            "distance_cm": distance_cm,
+            "distance_in": distance_in,
+            "etc_times_ms": etc_times_ms,
+            "etc_db": etc_db,
+            "early_reflections": early_reflections,
         }
     return result

@@ -158,6 +158,11 @@ export interface RewDetectionStatus {
   api_reachable: boolean;
   api_url: string;
   rew_version: string | null;
+  pro_license_detected?: boolean | null;
+  verified_rew_version?: string;
+  version_mismatch?: boolean;
+  version_warning?: string | null;
+  version_warning_dismissed?: boolean;
   download_url: string;
   prompt_message: string | null;
 }
@@ -168,6 +173,16 @@ export interface RewAudioDevicesStatus {
   input_device: string | null;
   output_device: string | null;
   sample_rate_hz: number | null;
+  available_inputs?: string[];
+  available_outputs?: string[];
+  synced_input?: string | null;
+  synced_output?: string | null;
+  sync_warnings?: string[];
+  live_input_rms_dbfs?: number | null;
+  live_input_peak_dbfs?: number | null;
+  live_input_dead?: boolean;
+  live_input_warning?: string | null;
+  rew_input_level_pct?: number | null;
   detail: string | null;
 }
 
@@ -208,6 +223,26 @@ export interface AudioDeviceInfo {
   recommendation_reason?: string | null;
 }
 
+export interface MicMeterReading {
+  active: boolean;
+  device: string | null;
+  rms_dbfs: number | null;
+  peak_dbfs: number | null;
+  clipped: boolean;
+  source: string;
+}
+
+export interface MicSelfTestResult {
+  status: "ok" | "aec_suspected" | "low_signal" | "dead_mic" | "unavailable";
+  ambient_rms_dbfs: number | null;
+  tone_rms_dbfs: number | null;
+  pink_rms_dbfs: number | null;
+  tone_delta_db: number | null;
+  pink_delta_db: number | null;
+  summary: string;
+  recommendation: string | null;
+}
+
 export interface TraceRecord {
   trace_id: string;
   session_id: string;
@@ -220,6 +255,11 @@ export interface TraceRecord {
   has_impulse: boolean;
   has_distortion: boolean;
   peak_time_ms: number | null;
+  current_hpf_hz?: number | null;
+  crossover_thd_pct?: number | null;
+  snr_passed?: boolean | null;
+  snr_margin_db?: number | null;
+  snr_warning?: string | null;
   created_at: string;
 }
 
@@ -246,7 +286,22 @@ export interface TracePlotData {
   trace_id: string;
   fr?: { frequencies_hz: number[]; magnitude_db: number[]; phase_deg?: number[] };
   distortion?: { frequencies_hz: number[]; thd_percent: number[] };
-  impulse?: { times_ms: number[]; samples: number[]; peak_time_ms: number };
+  impulse?: {
+    times_ms: number[];
+    samples: number[];
+    peak_time_ms: number;
+    polarity?: "+" | "-";
+    distance_cm?: number;
+    distance_in?: number;
+    etc_times_ms?: number[];
+    etc_db?: number[];
+    early_reflections?: Array<{
+      time_ms: number;
+      level_db: number;
+      distance_delta_cm: number;
+      distance_delta_in?: number;
+    }>;
+  };
 }
 
 export interface TargetCurveSpec {
@@ -476,6 +531,8 @@ export interface FullSystemVerifyResponse {
   crossover_warnings: string[];
   lr_balance_warnings: string[];
   snr_check?: SnrCheckResult | null;
+  sweep_level_warning?: string | null;
+  recommended_volume_action?: "turn_up" | "turn_down" | null;
   rew_free_manual_rta_required?: boolean;
   rew_free_rta_checklist?: string | null;
   session: TuningSession;
@@ -632,6 +689,31 @@ function _defaultTimeoutMs(url: string): number {
   return 15_000;
 }
 
+export class ApiError extends Error {
+  status: number;
+  rewNotRunning: boolean;
+
+  constructor(message: string, status: number, rewNotRunning = false) {
+    super(message);
+    this.name = "ApiError";
+    this.status = status;
+    this.rewNotRunning = rewNotRunning;
+  }
+}
+
+export function isRewNotRunningError(err: unknown): boolean {
+  if (err instanceof ApiError && err.rewNotRunning) return true;
+  if (err instanceof Error) {
+    const low = err.message.toLowerCase();
+    return (
+      low.includes("launch rew first") ||
+      low.includes("rew_not_running") ||
+      low.includes("could not find an open room eq wizard")
+    );
+  }
+  return false;
+}
+
 async function apiFetch<T>(url: string, init?: ApiFetchInit): Promise<T> {
   const { timeoutMs, signal: externalSignal, ...rest } = init || {};
   const effectiveTimeoutMs = timeoutMs ?? _defaultTimeoutMs(url);
@@ -664,13 +746,15 @@ async function apiFetch<T>(url: string, init?: ApiFetchInit): Promise<T> {
     });
     if (!resp.ok) {
       let msg = `HTTP ${resp.status}`;
+      let rewNotRunning = false;
       try {
         const data = await resp.json();
         msg = data.detail || JSON.stringify(data);
+        rewNotRunning = Boolean(data?.rew_not_running);
       } catch {
         msg = await resp.text();
       }
-      throw new Error(msg);
+      throw new ApiError(msg, resp.status, rewNotRunning);
     }
     return (await resp.json()) as T;
   } catch (err) {
@@ -694,6 +778,11 @@ async function apiFetch<T>(url: string, init?: ApiFetchInit): Promise<T> {
 export const api = {
   getRewStatus: (signal?: AbortSignal) => apiFetch<RewDetectionStatus>("/api/rew/status", { signal }),
   getRewAudioDevices: () => apiFetch<RewAudioDevicesStatus>("/api/rew/audio-devices"),
+  syncRewAudioDevices: (input_device: string | null, output_device: string | null) =>
+    apiFetch<RewAudioDevicesStatus>("/api/rew/audio-devices/sync", {
+      method: "POST",
+      body: JSON.stringify({ input_device, output_device }),
+    }),
   setRewPath: (executable_path: string) =>
     apiFetch<RewDetectionStatus>("/api/rew/path", {
       method: "POST",
@@ -701,6 +790,12 @@ export const api = {
     }),
   launchRew: () => apiFetch<RewDetectionStatus>("/api/rew/launch", { method: "POST" }),
   startRewAutoInstall: () => apiFetch<RewInstallProgress>("/api/rew/auto-install", { method: "POST" }),
+  installVerifiedRew: () => apiFetch<RewInstallProgress>("/api/rew/install-verified", { method: "POST" }),
+  dismissRewVersionWarning: (version: string) =>
+    apiFetch<RewDetectionStatus>("/api/rew/version-warning/dismiss", {
+      method: "POST",
+      body: JSON.stringify({ version }),
+    }),
   getRewAutoInstallStatus: () => apiFetch<RewInstallProgress>("/api/rew/auto-install/status"),
 
   checkAppUpdate: () => apiFetch<AppUpdateCheckResult>("/api/app/update-check"),
@@ -754,6 +849,17 @@ export const api = {
 
   getAudioDevices: () =>
     apiFetch<{ inputs: AudioDeviceInfo[]; outputs: AudioDeviceInfo[] }>("/api/audio/devices"),
+  getMicMeter: (device?: string | null) =>
+    apiFetch<MicMeterReading>(
+      device ? `/api/audio/mic-meter?device=${encodeURIComponent(device)}` : "/api/audio/mic-meter"
+    ),
+  stopMicMeter: () =>
+    apiFetch<{ stopped: boolean }>("/api/audio/mic-meter/stop", { method: "POST" }),
+  runMicSelfTest: (payload: { input_device?: string | null; output_device?: string | null; level_dbfs?: number }) =>
+    apiFetch<MicSelfTestResult>("/api/audio/mic-self-test", {
+      method: "POST",
+      body: JSON.stringify(payload),
+    }),
 
   uploadCalibration: (sessionId: string, filename: string, content: string) =>
     apiFetch<CalibrationFileInfo>(`/api/sessions/${sessionId}/calibration`, {
@@ -832,6 +938,8 @@ export const api = {
       snr_check?: SnrCheckResult | null;
       wrong_speaker_suspected?: boolean;
       safety_warnings?: string[];
+      sweep_level_warning?: string | null;
+      recommended_volume_action?: "turn_up" | "turn_down" | null;
       rew_free_manual_rta_required?: boolean;
       rew_free_rta_checklist?: string | null;
     }>(`/api/sessions/${sessionId}/measure/raw`, {
@@ -849,6 +957,7 @@ export const api = {
       use_mock: boolean;
       simulate_clip?: boolean;
       simulate_missing_hpf?: boolean;
+      current_hpf_hz?: number | null;
     }
   ) =>
     apiFetch<{
@@ -861,9 +970,38 @@ export const api = {
       missing_starter_hpf?: boolean;
       wrong_speaker_suspected?: boolean;
       safety_warnings?: string[];
+      sweep_level_warning?: string | null;
+      recommended_volume_action?: "turn_up" | "turn_down" | null;
+      nearfield_hpf_guidance?: {
+        current_hpf_hz: number | null;
+        recommended_hpf_hz: number;
+        action: "raise" | "lower" | "hold";
+        action_summary: string;
+        distortion_spike_hz: number;
+        crossover_thd_pct?: number | null;
+        eval_window_hz: [number, number] | null;
+        recommended_slope_db?: number;
+        recommended_filter_type?: string;
+        natural_rolloff_db_per_oct?: number;
+        rationale: string;
+      } | null;
+      forgotten_hpf_warning?: string | null;
     }>(`/api/sessions/${sessionId}/measure/nearfield`, {
       method: "POST",
       body: JSON.stringify({ ...payload, crossovers_active: false }),
+    }),
+
+  recalculateHpfSlope: (sessionId: string, channelId: string, hpfHz: number) =>
+    apiFetch<{
+      channel_id: string;
+      hpf_hz: number;
+      electrical_slope_db: number;
+      electrical_type: string;
+      natural_rolloff_db_per_oct: number;
+      notes: string;
+    }>(`/api/sessions/${sessionId}/recalculate-hpf-slope`, {
+      method: "POST",
+      body: JSON.stringify({ channel_id: channelId, hpf_hz: hpfHz }),
     }),
 
   solveLowerCrossovers: (
@@ -971,6 +1109,9 @@ export const api = {
       peak_time_ms: number | null;
       snr_check?: SnrCheckResult | null;
       impulse_blurred?: boolean;
+      safety_warnings?: string[];
+      sweep_level_warning?: string | null;
+      recommended_volume_action?: "turn_up" | "turn_down" | null;
     }>(
       `/api/sessions/${sessionId}/measure/listening-position`,
       {
@@ -1029,6 +1170,8 @@ export const api = {
       snr_check?: SnrCheckResult | null;
       wrong_speaker_suspected?: boolean;
       safety_warnings?: string[];
+      sweep_level_warning?: string | null;
+      recommended_volume_action?: "turn_up" | "turn_down" | null;
       rew_free_manual_rta_required?: boolean;
       rew_free_rta_checklist?: string | null;
     }>(`/api/sessions/${sessionId}/measure/mmm`, { method: "POST", body: JSON.stringify(payload) }),
@@ -1116,6 +1259,8 @@ export const api = {
       snr_check?: SnrCheckResult | null;
       wrong_speaker_suspected?: boolean;
       safety_warnings?: string[];
+      sweep_level_warning?: string | null;
+      recommended_volume_action?: "turn_up" | "turn_down" | null;
     }>(`/api/sessions/${sessionId}/measure/phase`, {
       method: "POST",
       body: JSON.stringify({ ...payload, crossovers_active: true }),

@@ -1,5 +1,5 @@
 import { ChangeEvent, useEffect, useRef, useState } from "react";
-import { api, AudioDeviceInfo, DspMode, RewAudioDevicesStatus, RewDetectionStatus, TuningSession } from "../api/client";
+import { api, AudioDeviceInfo, DspMode, MicMeterReading, MicSelfTestResult, RewAudioDevicesStatus, RewDetectionStatus, TuningSession } from "../api/client";
 import { DetailFlap, InfoTip } from "../components/Disclosure";
 import { FirstRunRewBanner } from "../components/FirstRunRewBanner";
 import { StepShell } from "../components/StepShell";
@@ -39,18 +39,36 @@ export function Step1HardwareSetup({
   const [inputs, setInputs] = useState<AudioDeviceInfo[]>([]);
   const [outputs, setOutputs] = useState<AudioDeviceInfo[]>([]);
   const [rewAudio, setRewAudio] = useState<RewAudioDevicesStatus | null>(null);
+  const [micMeter, setMicMeter] = useState<MicMeterReading | null>(null);
+  const [testingMic, setTestingMic] = useState(false);
+  const [micTestResult, setMicTestResult] = useState<MicSelfTestResult | null>(null);
   const [preset, setPreset] = useState(session.topology_preset);
   const [dspMode, setDspMode] = useState<DspMode>(session.dsp_mode);
   const [inputDev, setInputDev] = useState(session.input_device || "");
   const [outputDev, setOutputDev] = useState(session.output_device || "");
   const [baselineEdits, setBaselineEdits] = useState<
-    Record<string, { hpf: string; lpf: string; delay: string; gain: string; inverted: boolean }>
+    Record<
+      string,
+      {
+        hpf: string;
+        hpfSlope: number;
+        hpfType: string;
+        lpf: string;
+        lpfSlope: number;
+        lpfType: string;
+        delay: string;
+        gain: string;
+        inverted: boolean;
+      }
+    >
   >({});
   const [peqUploadCh, setPeqUploadCh] = useState<string>(session.channels[0]?.id || "");
   const [statusMsg, setStatusMsg] = useState<string | null>(null);
   const [err, setErr] = useState<string | null>(null);
   const calInputRef = useRef<HTMLInputElement | null>(null);
   const peqInputRef = useRef<HTMLInputElement | null>(null);
+  const syncingRewRef = useRef(false);
+  const testingMicRef = useRef(false);
 
   useEffect(() => {
     api
@@ -64,23 +82,117 @@ export function Step1HardwareSetup({
       .catch(() => {});
   }, []);
 
+  const handleSyncDevicesToRew = async (inName?: string, outName?: string) => {
+    const targetIn = (inName ?? inputDev) || null;
+    const targetOut = (outName ?? outputDev) || null;
+    if (!rewStatus?.api_reachable || (!targetIn && !targetOut)) return;
+    syncingRewRef.current = true;
+    try {
+      await api.stopMicMeter().catch(() => {});
+      const synced = await api.syncRewAudioDevices(targetIn, targetOut);
+      setRewAudio(synced);
+    } catch {
+      // ignore background sync failures; status banner reflects mismatch if any
+    } finally {
+      syncingRewRef.current = false;
+    }
+  };
+
   useEffect(() => {
     if (!rewStatus?.api_reachable) {
       setRewAudio(null);
       return;
     }
-    api
-      .getRewAudioDevices()
-      .then(setRewAudio)
-      .catch(() => {});
-  }, [rewStatus?.api_reachable]);
+    if (inputDev || outputDev) {
+      handleSyncDevicesToRew(inputDev, outputDev);
+    } else {
+      api
+        .getRewAudioDevices()
+        .then(setRewAudio)
+        .catch(() => {});
+    }
+  }, [rewStatus?.api_reachable, inputDev, outputDev]);
 
   useEffect(() => {
-    const init: Record<string, { hpf: string; lpf: string; delay: string; gain: string; inverted: boolean }> = {};
+    setMicTestResult(null);
+  }, [inputDev, outputDev]);
+
+  const handleRunMicSelfTest = async () => {
+    if (testingMicRef.current) return;
+    testingMicRef.current = true;
+    setTestingMic(true);
+    setMicTestResult(null);
+    setErr(null);
+    try {
+      await api.stopMicMeter().catch(() => {});
+      const res = await api.runMicSelfTest({
+        input_device: inputDev || null,
+        output_device: outputDev || null,
+      });
+      setMicTestResult(res);
+    } catch (ex) {
+      setErr(ex instanceof Error ? ex.message : String(ex));
+    } finally {
+      testingMicRef.current = false;
+      setTestingMic(false);
+    }
+  };
+
+  useEffect(() => {
+    let cancelled = false;
+    let inFlight = false;
+    const poll = async () => {
+      if (
+        cancelled ||
+        inFlight ||
+        syncingRewRef.current ||
+        testingMicRef.current ||
+        (typeof document !== "undefined" && document.hidden)
+      ) {
+        return;
+      }
+      inFlight = true;
+      try {
+        const res = await api.getMicMeter(inputDev || null);
+        if (!cancelled) setMicMeter(res);
+      } catch {
+        // ignore transient meter poll errors
+      } finally {
+        inFlight = false;
+      }
+    };
+    void poll();
+    const timer = window.setInterval(poll, 150);
+    return () => {
+      cancelled = true;
+      window.clearInterval(timer);
+      api.stopMicMeter().catch(() => {});
+    };
+  }, [inputDev]);
+
+  useEffect(() => {
+    const init: Record<
+      string,
+      {
+        hpf: string;
+        hpfSlope: number;
+        hpfType: string;
+        lpf: string;
+        lpfSlope: number;
+        lpfType: string;
+        delay: string;
+        gain: string;
+        inverted: boolean;
+      }
+    > = {};
     for (const ch of session.channels) {
       init[ch.id] = {
         hpf: ch.dsp_state.hpf_hz != null ? String(ch.dsp_state.hpf_hz) : "",
+        hpfSlope: ch.dsp_state.hpf_hz != null ? (ch.dsp_state.hpf_slope_db ?? 24) : (ch.dsp_state.hpf_slope_db ?? 0),
+        hpfType: ch.dsp_state.hpf_type || "Linkwitz-Riley",
         lpf: ch.dsp_state.lpf_hz != null ? String(ch.dsp_state.lpf_hz) : "",
+        lpfSlope: ch.dsp_state.lpf_hz != null ? (ch.dsp_state.lpf_slope_db ?? 24) : (ch.dsp_state.lpf_slope_db ?? 0),
+        lpfType: ch.dsp_state.lpf_type || "Linkwitz-Riley",
         delay: ch.dsp_state.delay_ms.toFixed(2),
         gain: ch.dsp_state.gain_db.toFixed(1),
         inverted: ch.dsp_state.inverted,
@@ -135,10 +247,16 @@ export function Step1HardwareSetup({
     try {
       const payload = session.channels.map((ch) => {
         const ed = baselineEdits[ch.id];
+        const hpfSlope = ed ? Number(ed.hpfSlope) : 0;
+        const lpfSlope = ed ? Number(ed.lpfSlope) : 0;
         return {
           channel_id: ch.id,
-          hpf_hz: ed?.hpf.trim() ? Number(ed.hpf) : null,
-          lpf_hz: ed?.lpf.trim() ? Number(ed.lpf) : null,
+          hpf_hz: hpfSlope === 0 ? null : ed?.hpf.trim() ? Number(ed.hpf) : null,
+          hpf_slope_db: hpfSlope,
+          hpf_type: hpfSlope === 0 ? null : ed?.hpfType || "Linkwitz-Riley",
+          lpf_hz: lpfSlope === 0 ? null : ed?.lpf.trim() ? Number(ed.lpf) : null,
+          lpf_slope_db: lpfSlope,
+          lpf_type: lpfSlope === 0 ? null : ed?.lpfType || "Linkwitz-Riley",
           delay_ms: ed?.delay.trim() ? Number(ed.delay) : 0,
           gain_db: ed?.gain.trim() ? Number(ed.gain) : 0,
           inverted: Boolean(ed?.inverted),
@@ -181,7 +299,10 @@ export function Step1HardwareSetup({
       if (rewStatus?.api_reachable) {
         api.getRewAudioDevices().then(setRewAudio).catch(() => {});
       }
-      if (advance) onNext();
+      if (advance) {
+        api.stopMicMeter().catch(() => {});
+        onNext();
+      }
     } catch (ex) {
       setErr(ex instanceof Error ? ex.message : String(ex));
     }
@@ -230,34 +351,42 @@ export function Step1HardwareSetup({
     >
       <FirstRunRewBanner status={rewStatus} onStatusChange={onRewStatusChange} />
 
-      {rewAudio?.reachable && (
-        <div
-          className={`banner ${
-            !devicesRoughlyMatch(inputDev, rewAudio.input_device) ||
-            !devicesRoughlyMatch(outputDev, rewAudio.output_device)
-              ? "warn"
-              : "info"
-          }`}
-          style={{ flexDirection: "column", alignItems: "stretch", gap: "0.25rem" }}
-        >
-          <div className="row" style={{ justifyContent: "space-between", flexWrap: "wrap", gap: "0.4rem" }}>
-            <strong>
-              REW Active Audio Devices ({rewAudio.driver || "Java/WASAPI"})
-            </strong>
-            <span className="mono" style={{ fontSize: "0.78rem" }}>
-              In: {rewAudio.input_device || "Unspecified"} · Out: {rewAudio.output_device || "Unspecified"}
-            </span>
-          </div>
-          {(!devicesRoughlyMatch(inputDev, rewAudio.input_device) ||
-            !devicesRoughlyMatch(outputDev, rewAudio.output_device)) && (
-            <div style={{ fontSize: "0.82rem" }}>
-              <strong>Device Mismatch Warning:</strong> UTT selection (<code>{inputDev || "Default"}</code> /{" "}
-              <code>{outputDev || "Default"}</code>) differs from REW&apos;s active device. Verify REW{" "}
-              <em>Preferences → Soundcard</em> uses your measurement mic (not a built-in laptop mic) before sweeping.
+      {rewAudio?.reachable && (() => {
+        const hasMismatch =
+          !devicesRoughlyMatch(inputDev, rewAudio.input_device) ||
+          !devicesRoughlyMatch(outputDev, rewAudio.output_device) ||
+          Boolean(rewAudio.sync_warnings?.length);
+        return (
+          <div
+            className={`banner ${hasMismatch ? "warn" : "info"}`}
+            style={{ flexDirection: "column", alignItems: "stretch", gap: "0.3rem" }}
+          >
+            <div className="row" style={{ justifyContent: "space-between", flexWrap: "wrap", gap: "0.4rem" }}>
+              <strong>
+                REW Active Audio Devices ({rewAudio.driver || "Java/WASAPI"})
+              </strong>
+              <div className="row" style={{ gap: "0.45rem", flexWrap: "wrap" }}>
+                <span className="mono" style={{ fontSize: "0.78rem" }}>
+                  In: {rewAudio.input_device || "Unspecified"} · Out: {rewAudio.output_device || "Unspecified"}
+                </span>
+              </div>
             </div>
-          )}
-        </div>
-      )}
+            {rewAudio.live_input_dead && rewAudio.live_input_warning && (
+              <div style={{ fontSize: "0.82rem" }}>
+                <strong>Dead / Silent Mic Input:</strong> {rewAudio.live_input_warning}
+              </div>
+            )}
+            {hasMismatch && (
+              <div style={{ fontSize: "0.82rem" }}>
+                <strong>REW Could Not Auto-Switch Device:</strong> UTT selection (<code>{inputDev || "Default"}</code> /{" "}
+                <code>{outputDev || "Default"}</code>) still differs from REW&apos;s active device
+                {rewAudio.sync_warnings?.length ? ` (${rewAudio.sync_warnings.join(" ")})` : ""}. Set it once in REW{" "}
+                <em>Preferences → Soundcard</em> if your audio driver locks device switching.
+              </div>
+            )}
+          </div>
+        );
+      })()}
 
       <div className="banner info" style={{ flexDirection: "column", alignItems: "stretch", gap: "0.3rem" }}>
         <div className="row" style={{ justifyContent: "space-between", flexWrap: "wrap", gap: "0.4rem" }}>
@@ -292,24 +421,140 @@ export function Step1HardwareSetup({
               </button>
             )}
           </div>
-          <select
-            value={inputDev}
-            onChange={(e) => setInputDev(e.target.value)}
-            style={{ width: "100%", maxWidth: "100%", minWidth: 0, textOverflow: "ellipsis" }}
-          >
-            {inputs.length === 0 && <option value="">Default System Input</option>}
-            {inputs.map((d) => (
-              <option key={d.index} value={d.name}>
-                {d.is_top_recommendation
-                  ? `★ [Recommended${d.driver_tier === 0 ? " WASAPI" : ""}] `
-                  : d.is_recommended_mic
-                  ? "● "
-                  : ""}
-                {d.name}
-                {d.hostapi ? ` (${d.hostapi})` : ""}
-              </option>
-            ))}
-          </select>
+          <div className="row" style={{ gap: "0.55rem", alignItems: "flex-start" }}>
+            <select
+              value={inputDev}
+              onChange={(e) => setInputDev(e.target.value)}
+              style={{ flex: "1 1 0%", minWidth: 0, textOverflow: "ellipsis" }}
+            >
+              {inputs.length === 0 && <option value="">Default System Input</option>}
+              {inputs.map((d) => (
+                <option key={d.index} value={d.name}>
+                  {d.is_top_recommendation
+                    ? `★ [Recommended${d.driver_tier === 0 ? " WASAPI" : ""}] `
+                    : d.is_recommended_mic
+                    ? "● "
+                    : ""}
+                  {d.name}
+                  {d.hostapi ? ` (${d.hostapi})` : ""}
+                </option>
+              ))}
+            </select>
+            {(() => {
+              const peak = micMeter?.active ? micMeter.peak_dbfs : null;
+              const fillPct =
+                peak != null && Number.isFinite(peak) ? Math.max(0, Math.min(100, ((peak + 80) / 80) * 100)) : 0;
+              const barColor =
+                peak == null
+                  ? "var(--border)"
+                  : peak > -2
+                  ? "#ff4d6d"
+                  : peak > -12
+                  ? "#e5a93b"
+                  : "#4ade80";
+              return (
+                <div
+                  style={{
+                    flex: "0 0 148px",
+                    display: "flex",
+                    flexDirection: "column",
+                    gap: "0.3rem",
+                  }}
+                >
+                  <div
+                    title="Live mic input meter (-80 to 0 dBFS) — clap or speak to test"
+                    aria-label="Live microphone level meter"
+                    style={{
+                      display: "flex",
+                      flexDirection: "column",
+                      gap: "0.18rem",
+                      padding: "0.28rem 0.45rem",
+                      borderRadius: "6px",
+                      border: "1px solid var(--border)",
+                      background: "var(--bg-input)",
+                    }}
+                  >
+                    <div
+                      style={{
+                        display: "flex",
+                        justifyContent: "space-between",
+                        alignItems: "center",
+                        fontSize: "0.68rem",
+                        color: "var(--text-muted)",
+                        lineHeight: 1.1,
+                      }}
+                    >
+                      <span>Mic Level</span>
+                      <span className="mono" style={{ color: peak != null ? "var(--text)" : "var(--text-muted)" }}>
+                        {peak != null ? `${peak.toFixed(1)} dBFS` : micMeter?.active === false ? "Paused" : "—"}
+                      </span>
+                    </div>
+                    <div
+                      style={{
+                        width: "100%",
+                        height: "6px",
+                        borderRadius: "999px",
+                        background: "rgba(255, 255, 255, 0.08)",
+                        overflow: "hidden",
+                      }}
+                    >
+                      <div
+                        style={{
+                          width: `${fillPct.toFixed(1)}%`,
+                          height: "100%",
+                          background: barColor,
+                          transition: "width 80ms linear, background-color 120ms ease",
+                        }}
+                      />
+                    </div>
+                  </div>
+                  <button
+                    type="button"
+                    className="btn sm"
+                    disabled={testingMic}
+                    onClick={handleRunMicSelfTest}
+                    title="Plays brief 1 kHz tone + pink noise (~4s) to check if Windows Audio Enhancements / Noise Suppression cancels pink noise"
+                    style={{ width: "100%", justifyContent: "center" }}
+                  >
+                    {testingMic ? "Testing Mic (4s)..." : "Test Mic (4s)"}
+                  </button>
+                </div>
+              );
+            })()}
+          </div>
+          {micTestResult && (
+            <div
+              className={`banner ${micTestResult.status === "ok" ? "info" : "warn"}`}
+              style={{
+                flexDirection: "column",
+                alignItems: "stretch",
+                gap: "0.2rem",
+                marginTop: "0.35rem",
+                fontSize: "0.78rem",
+                padding: "0.42rem 0.6rem",
+              }}
+            >
+              <div>
+                <strong>
+                  {micTestResult.status === "ok"
+                    ? "Mic & Pink Noise Check Passed:"
+                    : micTestResult.status === "aec_suspected"
+                    ? "Windows Noise Cancellation Detected:"
+                    : micTestResult.status === "dead_mic"
+                    ? "Mic Silent:"
+                    : micTestResult.status === "low_signal"
+                    ? "No Speaker/Mic Signal Detected:"
+                    : "Mic Self-Test:"}
+                </strong>{" "}
+                {micTestResult.summary}
+              </div>
+              {micTestResult.recommendation && (
+                <div className="muted" style={{ fontSize: "0.75rem" }}>
+                  {micTestResult.recommendation}
+                </div>
+              )}
+            </div>
+          )}
           {selectedInputObj?.recommendation_reason && (
             <div className="muted" style={{ fontSize: "0.76rem", marginTop: "0.2rem" }}>
               {selectedInputObj.recommendation_reason}
@@ -411,44 +656,116 @@ export function Step1HardwareSetup({
             {session.channels.map((ch) => {
               const ed = baselineEdits[ch.id] || {
                 hpf: "",
+                hpfSlope: 0,
+                hpfType: "Linkwitz-Riley",
                 lpf: "",
+                lpfSlope: 0,
+                lpfType: "Linkwitz-Riley",
                 delay: "0.00",
                 gain: "0.0",
                 inverted: false,
               };
               const peqCount = session.imported_peq_by_channel?.[ch.id]?.length || 0;
               return (
-                <div key={ch.id} className="ch-row">
-                  <div className="row" style={{ gap: "0.4rem", minWidth: "155px" }}>
+                <div key={ch.id} className="ch-row" style={{ flexWrap: "wrap", gap: "0.45rem" }}>
+                  <div className="row" style={{ gap: "0.4rem", minWidth: "145px" }}>
                     <strong>{ch.label}</strong>
                     {peqCount > 0 && <span className="badge info">{peqCount} PEQ</span>}
                   </div>
-                  <div className="row" style={{ gap: "0.4rem" }}>
-                    <label className="row" style={{ gap: "0.2rem", fontSize: "0.76rem", color: "var(--text-muted)" }}>
+                  <div className="row" style={{ gap: "0.45rem", flexWrap: "wrap" }}>
+                    <label className="row" style={{ gap: "0.2rem", fontSize: "0.75rem", color: "var(--text-muted)" }}>
                       HPF
                       <input
                         type="number"
-                        placeholder="Hz"
-                        value={ed.hpf}
+                        placeholder="Bypass"
+                        disabled={ed.hpfSlope === 0}
+                        aria-label={`${ch.label} Current HPF Hz`}
+                        value={ed.hpfSlope === 0 ? "" : ed.hpf}
                         onChange={(e) =>
                           setBaselineEdits({ ...baselineEdits, [ch.id]: { ...ed, hpf: e.target.value } })
                         }
-                        style={{ width: "72px" }}
+                        style={{ width: "68px" }}
                       />
+                      <select
+                        aria-label={`${ch.label} HPF Slope`}
+                        value={ed.hpfSlope}
+                        onChange={(e) =>
+                          setBaselineEdits({
+                            ...baselineEdits,
+                            [ch.id]: { ...ed, hpfSlope: Number(e.target.value) },
+                          })
+                        }
+                        style={{ width: "84px" }}
+                      >
+                        <option value={0}>Bypass</option>
+                        <option value={6}>6 dB/oct</option>
+                        <option value={12}>12 dB/oct</option>
+                        <option value={18}>18 dB/oct</option>
+                        <option value={24}>24 dB/oct</option>
+                        <option value={36}>36 dB/oct</option>
+                        <option value={48}>48 dB/oct</option>
+                      </select>
+                      {ed.hpfSlope > 0 && (
+                        <select
+                          aria-label={`${ch.label} HPF Type`}
+                          value={ed.hpfType}
+                          onChange={(e) =>
+                            setBaselineEdits({ ...baselineEdits, [ch.id]: { ...ed, hpfType: e.target.value } })
+                          }
+                          style={{ width: "64px" }}
+                        >
+                          <option value="Linkwitz-Riley">LR</option>
+                          <option value="Butterworth">BW</option>
+                        </select>
+                      )}
                     </label>
-                    <label className="row" style={{ gap: "0.2rem", fontSize: "0.76rem", color: "var(--text-muted)" }}>
+                    <label className="row" style={{ gap: "0.2rem", fontSize: "0.75rem", color: "var(--text-muted)" }}>
                       LPF
                       <input
                         type="number"
-                        placeholder="Hz"
-                        value={ed.lpf}
+                        placeholder="Bypass"
+                        disabled={ed.lpfSlope === 0}
+                        aria-label={`${ch.label} Current LPF Hz`}
+                        value={ed.lpfSlope === 0 ? "" : ed.lpf}
                         onChange={(e) =>
                           setBaselineEdits({ ...baselineEdits, [ch.id]: { ...ed, lpf: e.target.value } })
                         }
-                        style={{ width: "72px" }}
+                        style={{ width: "68px" }}
                       />
+                      <select
+                        aria-label={`${ch.label} LPF Slope`}
+                        value={ed.lpfSlope}
+                        onChange={(e) =>
+                          setBaselineEdits({
+                            ...baselineEdits,
+                            [ch.id]: { ...ed, lpfSlope: Number(e.target.value) },
+                          })
+                        }
+                        style={{ width: "84px" }}
+                      >
+                        <option value={0}>Bypass</option>
+                        <option value={6}>6 dB/oct</option>
+                        <option value={12}>12 dB/oct</option>
+                        <option value={18}>18 dB/oct</option>
+                        <option value={24}>24 dB/oct</option>
+                        <option value={36}>36 dB/oct</option>
+                        <option value={48}>48 dB/oct</option>
+                      </select>
+                      {ed.lpfSlope > 0 && (
+                        <select
+                          aria-label={`${ch.label} LPF Type`}
+                          value={ed.lpfType}
+                          onChange={(e) =>
+                            setBaselineEdits({ ...baselineEdits, [ch.id]: { ...ed, lpfType: e.target.value } })
+                          }
+                          style={{ width: "64px" }}
+                        >
+                          <option value="Linkwitz-Riley">LR</option>
+                          <option value="Butterworth">BW</option>
+                        </select>
+                      )}
                     </label>
-                    <label className="row" style={{ gap: "0.2rem", fontSize: "0.76rem", color: "var(--text-muted)" }}>
+                    <label className="row" style={{ gap: "0.2rem", fontSize: "0.75rem", color: "var(--text-muted)" }}>
                       ms
                       <input
                         type="number"
@@ -457,10 +774,10 @@ export function Step1HardwareSetup({
                         onChange={(e) =>
                           setBaselineEdits({ ...baselineEdits, [ch.id]: { ...ed, delay: e.target.value } })
                         }
-                        style={{ width: "78px" }}
+                        style={{ width: "68px" }}
                       />
                     </label>
-                    <label className="row" style={{ gap: "0.2rem", fontSize: "0.76rem", color: "var(--text-muted)" }}>
+                    <label className="row" style={{ gap: "0.2rem", fontSize: "0.75rem", color: "var(--text-muted)" }}>
                       dB
                       <input
                         type="number"
@@ -469,10 +786,10 @@ export function Step1HardwareSetup({
                         onChange={(e) =>
                           setBaselineEdits({ ...baselineEdits, [ch.id]: { ...ed, gain: e.target.value } })
                         }
-                        style={{ width: "74px" }}
+                        style={{ width: "64px" }}
                       />
                     </label>
-                    <label className="row" style={{ gap: "0.2rem", fontSize: "0.76rem" }}>
+                    <label className="row" style={{ gap: "0.2rem", fontSize: "0.75rem" }}>
                       <input
                         type="checkbox"
                         checked={ed.inverted}

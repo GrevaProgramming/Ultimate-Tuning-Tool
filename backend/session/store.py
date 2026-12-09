@@ -70,6 +70,11 @@ class SessionStore:
                     has_impulse INTEGER NOT NULL,
                     has_distortion INTEGER NOT NULL,
                     peak_time_ms REAL,
+                    current_hpf_hz REAL,
+                    crossover_thd_pct REAL,
+                    snr_passed INTEGER,
+                    snr_margin_db REAL,
+                    snr_warning TEXT,
                     npz_path TEXT NOT NULL,
                     created_at TEXT NOT NULL,
                     FOREIGN KEY (session_id) REFERENCES sessions(session_id) ON DELETE CASCADE
@@ -91,6 +96,16 @@ class SessionStore:
                 CREATE INDEX IF NOT EXISTS idx_presets_session ON preset_snapshots(session_id, created_at);
                 """
             )
+            existing_cols = {row[1] for row in conn.execute("PRAGMA table_info(traces)").fetchall()}
+            for col_name, col_type in (
+                ("current_hpf_hz", "REAL"),
+                ("crossover_thd_pct", "REAL"),
+                ("snr_passed", "INTEGER"),
+                ("snr_margin_db", "REAL"),
+                ("snr_warning", "TEXT"),
+            ):
+                if col_name not in existing_cols:
+                    conn.execute(f"ALTER TABLE traces ADD COLUMN {col_name} {col_type}")
 
     def create_session(
         self,
@@ -189,6 +204,11 @@ class SessionStore:
         bundle: MeasurementBundle,
         trigger_method: str = "mock",
         pass_number: Optional[int] = None,
+        current_hpf_hz: Optional[float] = None,
+        crossover_thd_pct: Optional[float] = None,
+        snr_passed: Optional[bool] = None,
+        snr_margin_db: Optional[float] = None,
+        snr_warning: Optional[str] = None,
     ) -> TraceRecord:
         """Persist measurement arrays into .npz and register structured trace metadata."""
         resolved_pass = pass_number
@@ -214,6 +234,11 @@ class SessionStore:
             has_impulse=bundle.impulse_response is not None,
             has_distortion=bundle.distortion is not None,
             peak_time_ms=bundle.impulse_response.peak_time_ms if bundle.impulse_response else None,
+            current_hpf_hz=current_hpf_hz,
+            crossover_thd_pct=crossover_thd_pct,
+            snr_passed=snr_passed,
+            snr_margin_db=snr_margin_db,
+            snr_warning=snr_warning,
         )
 
         traces_dir = self.projects_dir / session_id / "traces"
@@ -248,8 +273,9 @@ class SessionStore:
                 INSERT INTO traces (
                     trace_id, session_id, channel_id, stage, pass_number, label,
                     rew_measurement_id, trigger_method, has_fr, has_impulse,
-                    has_distortion, peak_time_ms, npz_path, created_at
-                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                    has_distortion, peak_time_ms, current_hpf_hz, crossover_thd_pct,
+                    snr_passed, snr_margin_db, snr_warning, npz_path, created_at
+                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
                 """,
                 (
                     record.trace_id,
@@ -264,11 +290,74 @@ class SessionStore:
                     int(record.has_impulse),
                     int(record.has_distortion),
                     record.peak_time_ms,
+                    record.current_hpf_hz,
+                    record.crossover_thd_pct,
+                    (1 if record.snr_passed else 0) if record.snr_passed is not None else None,
+                    record.snr_margin_db,
+                    record.snr_warning,
                     str(npz_path),
                     record.created_at,
                 ),
             )
         return record
+
+    @staticmethod
+    def _row_to_trace(r: sqlite3.Row) -> TraceRecord:
+        keys = set(r.keys())
+        snr_raw = r["snr_passed"] if "snr_passed" in keys else None
+        return TraceRecord(
+            trace_id=r["trace_id"],
+            session_id=r["session_id"],
+            channel_id=r["channel_id"],
+            stage=TraceStage(r["stage"]),
+            pass_number=r["pass_number"],
+            label=r["label"],
+            rew_measurement_id=r["rew_measurement_id"],
+            trigger_method=r["trigger_method"],
+            has_fr=bool(r["has_fr"]),
+            has_impulse=bool(r["has_impulse"]),
+            has_distortion=bool(r["has_distortion"]),
+            peak_time_ms=r["peak_time_ms"],
+            current_hpf_hz=r["current_hpf_hz"] if "current_hpf_hz" in keys else None,
+            crossover_thd_pct=r["crossover_thd_pct"] if "crossover_thd_pct" in keys else None,
+            snr_passed=bool(snr_raw) if snr_raw is not None else None,
+            snr_margin_db=r["snr_margin_db"] if "snr_margin_db" in keys else None,
+            snr_warning=r["snr_warning"] if "snr_warning" in keys else None,
+            created_at=r["created_at"],
+        )
+
+    def update_trace_metadata(
+        self,
+        trace_id: str,
+        *,
+        current_hpf_hz: Optional[float] = None,
+        crossover_thd_pct: Optional[float] = None,
+        snr_passed: Optional[bool] = None,
+        snr_margin_db: Optional[float] = None,
+        snr_warning: Optional[str] = None,
+    ) -> Optional[TraceRecord]:
+        with self._connect() as conn:
+            conn.execute(
+                """
+                UPDATE traces
+                SET current_hpf_hz = COALESCE(?, current_hpf_hz),
+                    crossover_thd_pct = COALESCE(?, crossover_thd_pct),
+                    snr_passed = ?,
+                    snr_margin_db = ?,
+                    snr_warning = ?
+                WHERE trace_id = ?
+                """,
+                (
+                    current_hpf_hz,
+                    crossover_thd_pct,
+                    (1 if snr_passed else 0) if snr_passed is not None else None,
+                    snr_margin_db,
+                    snr_warning,
+                    trace_id,
+                ),
+            )
+            row = conn.execute("SELECT * FROM traces WHERE trace_id = ?", (trace_id,)).fetchone()
+        return self._row_to_trace(row) if row is not None else None
 
     def list_traces(
         self,
@@ -289,24 +378,7 @@ class SessionStore:
         with self._connect() as conn:
             rows = conn.execute(query, params).fetchall()
 
-        return [
-            TraceRecord(
-                trace_id=r["trace_id"],
-                session_id=r["session_id"],
-                channel_id=r["channel_id"],
-                stage=TraceStage(r["stage"]),
-                pass_number=r["pass_number"],
-                label=r["label"],
-                rew_measurement_id=r["rew_measurement_id"],
-                trigger_method=r["trigger_method"],
-                has_fr=bool(r["has_fr"]),
-                has_impulse=bool(r["has_impulse"]),
-                has_distortion=bool(r["has_distortion"]),
-                peak_time_ms=r["peak_time_ms"],
-                created_at=r["created_at"],
-            )
-            for r in rows
-        ]
+        return [self._row_to_trace(r) for r in rows]
 
     def load_trace_arrays(self, trace_id: str) -> dict[str, np.ndarray]:
         with self._connect() as conn:

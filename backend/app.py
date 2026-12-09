@@ -13,11 +13,12 @@ from typing import Optional
 
 from fastapi import FastAPI, HTTPException, Request
 from fastapi.middleware.cors import CORSMiddleware
-from fastapi.responses import FileResponse
+from fastapi.responses import FileResponse, JSONResponse
 from fastapi.staticfiles import StaticFiles
 from pydantic import BaseModel
 
 from backend.audio.generator import TestSignalPlayer
+from backend.audio.monitor import LiveMicMeter
 from backend.config import AppConfig, load_config, save_config
 from backend.diagnostics import (
     collect_environment_snapshot,
@@ -31,7 +32,7 @@ from backend.diagnostics import (
 )
 from backend.paths import get_frontend_dist_dir, get_user_data_dir, is_frozen
 from backend.rew_bridge.automation import SweepCoordinator
-from backend.rew_bridge.client import RewApiClient
+from backend.rew_bridge.client import REW_OFFLINE_DETAIL, RewApiClient, RewOfflineError, is_rew_offline_error
 from backend.rew_bridge.installer import RewAutoInstaller, RewInstallProgress
 from backend.rew_bridge.launcher import (
     RewNotFoundError,
@@ -59,6 +60,19 @@ class RewPathUpdateRequest(BaseModel):
     executable_path: str
 
 
+class RewDeviceSyncRequest(BaseModel):
+    """Desired UTT audio input/output devices to match and apply inside REW."""
+
+    input_device: Optional[str] = None
+    output_device: Optional[str] = None
+
+
+class RewVersionDismissRequest(BaseModel):
+    """Persist user acknowledgment for a specific REW version mismatch."""
+
+    version: str
+
+
 class AppUpdateInstallRequest(BaseModel):
     installer_url: str
     asset_name: str = "UTT-Setup-update.exe"
@@ -80,7 +94,15 @@ def create_app(config: Optional[AppConfig] = None) -> FastAPI:
     app.state.config = config or load_config()
     app.state.store = SessionStore()
     app.state.signal_player = TestSignalPlayer()
+    app.state.mic_meter = LiveMicMeter()
     app.state.rew_installer = RewAutoInstaller()
+
+    @app.exception_handler(RewOfflineError)
+    async def handle_rew_offline_error(_request: Request, exc: RewOfflineError) -> JSONResponse:
+        return JSONResponse(
+            status_code=503,
+            content={"detail": str(exc) or REW_OFFLINE_DETAIL, "rew_not_running": True},
+        )
 
     record_event("startup", "app_initialized", collect_environment_snapshot(app.state.config))
 
@@ -117,7 +139,11 @@ def create_app(config: Optional[AppConfig] = None) -> FastAPI:
                 )
                 raise
             status_code = response.status_code
-            skip_routine = status_code < 400 and (path == "/api/health" or path.startswith("/api/internal/diag/"))
+            skip_routine = status_code < 400 and (
+                path == "/api/health"
+                or path.startswith("/api/internal/diag/")
+                or path.startswith("/api/audio/mic-meter")
+            )
             if not skip_routine:
                 duration_ms = round((time.perf_counter() - t0) * 1000.0, 2)
                 level = "ERROR" if status_code >= 500 else ("WARN" if status_code >= 400 else "INFO")
@@ -228,6 +254,17 @@ def create_app(config: Optional[AppConfig] = None) -> FastAPI:
     async def get_rew_auto_install_status() -> RewInstallProgress:
         return app.state.rew_installer.get_status()
 
+    @app.post("/api/rew/install-verified", response_model=RewInstallProgress)
+    async def start_rew_verified_install() -> RewInstallProgress:
+        return app.state.rew_installer.start_verified(app.state.config)
+
+    @app.post("/api/rew/version-warning/dismiss", response_model=RewDetectionStatus)
+    async def dismiss_rew_version_warning(payload: RewVersionDismissRequest) -> RewDetectionStatus:
+        app.state.config.dismissed_rew_version = payload.version.strip()
+        save_config(app.state.config)
+        transport = getattr(app.state, "rew_transport", None)
+        return await check_rew_status(app.state.config, persist_if_discovered=False, transport=transport)
+
     @app.get("/api/rew/audio-devices", response_model=RewAudioDevicesStatus)
     async def get_rew_audio_devices() -> RewAudioDevicesStatus:
         transport = getattr(app.state, "rew_transport", None)
@@ -238,27 +275,54 @@ def create_app(config: Optional[AppConfig] = None) -> FastAPI:
         except Exception as exc:
             return RewAudioDevicesStatus(reachable=False, detail=str(exc))
 
+    @app.post("/api/rew/audio-devices/sync", response_model=RewAudioDevicesStatus)
+    async def sync_rew_audio_devices(payload: RewDeviceSyncRequest) -> RewAudioDevicesStatus:
+        with app.state.mic_meter.suspended():
+            transport = getattr(app.state, "rew_transport", None)
+            base_url = "http://rew.sim" if transport is not None else app.state.config.rew_base_url
+            try:
+                async with RewApiClient(base_url=base_url, timeout=3.0, transport=transport) as client:
+                    return await client.sync_audio_devices(
+                        input_device=payload.input_device,
+                        output_device=payload.output_device,
+                    )
+            except Exception as exc:
+                return RewAudioDevicesStatus(reachable=False, sync_warnings=[str(exc)], detail=str(exc))
+
     @app.get("/api/rew/measurements", response_model=list[MeasurementSummary])
     async def list_rew_measurements() -> list[MeasurementSummary]:
         transport = getattr(app.state, "rew_transport", None)
         base_url = "http://rew.sim" if transport is not None else app.state.config.rew_base_url
-        async with RewApiClient(base_url=base_url, transport=transport) as client:
-            return await client.list_measurements()
+        try:
+            async with RewApiClient(base_url=base_url, transport=transport) as client:
+                return await client.list_measurements()
+        except Exception as exc:
+            if is_rew_offline_error(exc):
+                raise RewOfflineError() from exc
+            raise HTTPException(status_code=502, detail=f"Failed to list REW measurements: {exc}") from exc
 
     @app.post("/api/rew/sweep", response_model=SweepResult)
     async def trigger_sweep(request: SweepRequest) -> SweepResult:
-        transport = getattr(app.state, "rew_transport", None)
-        base_url = "http://rew.sim" if transport is not None else app.state.config.rew_base_url
-        uia_trigger = getattr(app.state, "rew_uia_trigger", None)
-        async with RewApiClient(base_url=base_url, transport=transport) as client:
-            coordinator = SweepCoordinator(
-                client=client,
-                config=app.state.config,
-                uia_trigger=uia_trigger,
-                poll_interval_s=0.02 if transport is not None else 0.5,
-            )
-            result, _ = await coordinator.capture_sweep(request)
-            return result
+        with app.state.mic_meter.suspended():
+            transport = getattr(app.state, "rew_transport", None)
+            base_url = "http://rew.sim" if transport is not None else app.state.config.rew_base_url
+            uia_trigger = getattr(app.state, "rew_uia_trigger", None)
+            try:
+                async with RewApiClient(base_url=base_url, transport=transport) as client:
+                    coordinator = SweepCoordinator(
+                        client=client,
+                        config=app.state.config,
+                        uia_trigger=uia_trigger,
+                        poll_interval_s=0.02 if transport is not None else 0.25,
+                    )
+                    result, _ = await coordinator.capture_sweep(request)
+                    return result
+            except HTTPException:
+                raise
+            except Exception as exc:
+                if is_rew_offline_error(exc):
+                    raise RewOfflineError() from exc
+                raise HTTPException(status_code=502, detail=f"REW sweep failed: {exc}") from exc
 
     app.include_router(phase2_router)
     app.include_router(phase3_router)

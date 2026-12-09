@@ -4,7 +4,7 @@ from __future__ import annotations
 
 import math
 import re
-from typing import Optional
+from typing import Any, Optional
 
 import numpy as np
 from pydantic import BaseModel
@@ -368,3 +368,43 @@ def apply_calibration_correction(
     interp_off = np.interp(log_q, log_cf, c_off)
     corrected = np.asarray(magnitude_db, dtype=np.float64) - interp_off
     return np.round(corrected, 3).tolist()
+
+
+_HOSTAPI_PREFERENCE = ("windows wasapi", "windows directsound", "mme", "windows wdm-ks")
+
+
+def resolve_sd_device(sd: Any, device: Optional[int | str], kind: str) -> Optional[int | str]:
+    """Turn a device name into an unambiguous PortAudio index.
+
+    Windows lists the same endpoint (e.g. 'Speaker (Realtek(R) Audio)') under MME, DirectSound and
+    WASAPI, and sounddevice refuses a bare name that matches several host APIs ("Multiple output
+    devices found") - which silently killed all UTT-generated audio. Prefer WASAPI, then
+    DirectSound, then MME. Numeric ids, None and unknown names are passed through unchanged.
+    """
+    if device is None or isinstance(device, int):
+        return device
+    text = str(device).strip()
+    if not text:
+        return None
+    if text.isdigit():
+        return int(text)
+    chan_key = "max_input_channels" if kind == "input" else "max_output_channels"
+    try:
+        hostapis = [str(h.get("name", "")).lower() for h in sd.query_hostapis()]
+        matches: list[tuple[int, int]] = []
+        for idx, info in enumerate(sd.query_devices()):
+            if int(info.get(chan_key, 0) or 0) <= 0:
+                continue
+            name = str(info.get("name", ""))
+            if name != text and not audio_device_names_match(text, name):
+                continue
+            host = hostapis[int(info.get("hostapi", 0))] if hostapis else ""
+            rank = _HOSTAPI_PREFERENCE.index(host) if host in _HOSTAPI_PREFERENCE else len(_HOSTAPI_PREFERENCE)
+            exact_bonus = 0 if name == text else 10
+            matches.append((rank + exact_bonus, idx))
+        if matches:
+            matches.sort()
+            return matches[0][1]
+    except Exception:
+        pass
+    return text

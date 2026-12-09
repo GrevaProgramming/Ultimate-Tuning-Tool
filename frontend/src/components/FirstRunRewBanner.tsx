@@ -75,20 +75,83 @@ export function FirstRunRewBanner({ status, onStatusChange }: Props) {
     }
   };
 
-  if (status.api_reachable) {
-    return (
-      <div className="status-line">
-        <span>
-          <span className="step-dot ok" style={{ display: "inline-block", marginRight: "0.45rem" }} />
-          REW Connected — {status.rew_version || "REST API Active"}
-        </span>
-        <span className="mono">{status.api_url}</span>
-      </div>
-    );
-  }
+  const handleInstallVerified = async () => {
+    setErr(null);
+    try {
+      const started = await api.installVerifiedRew();
+      setInstallProg(started);
+    } catch (e) {
+      setErr(e instanceof Error ? e.message : String(e));
+    }
+  };
+
+  const handleDismissVersionWarning = async () => {
+    const ver = status.rew_version || status.installed_version || "";
+    if (!ver) return;
+    setBusy(true);
+    setErr(null);
+    try {
+      const updated = await api.dismissRewVersionWarning(ver);
+      onStatusChange(updated);
+    } catch (e) {
+      setErr(e instanceof Error ? e.message : String(e));
+    } finally {
+      setBusy(false);
+    }
+  };
 
   const isInstallingRew =
     installProg?.state === "downloading" || installProg?.state === "installing";
+
+  const showVersionGuard = Boolean(status.version_mismatch && !status.version_warning_dismissed);
+
+  if (status.api_reachable) {
+    return (
+      <div style={{ display: "flex", flexDirection: "column", gap: "0.45rem" }}>
+        <div className="status-line">
+          <span>
+            <span className="step-dot ok" style={{ display: "inline-block", marginRight: "0.45rem" }} />
+            REW Connected — {status.rew_version || "REST API Active"}
+          </span>
+          <span className="mono">{status.api_url}</span>
+        </div>
+
+        {showVersionGuard && (
+          <div className="banner warn" style={{ flexDirection: "column", alignItems: "stretch", gap: "0.45rem" }}>
+            <div style={{ fontSize: "0.84rem" }}>
+              <strong>Untested REW Version:</strong>{" "}
+              {status.version_warning ||
+                `REW ${status.rew_version} detected — UTT is verified on REW v${status.verified_rew_version || "5.40 beta 152"}. Newer REW updates can break API sweeps.`}
+            </div>
+            {installProg && installProg.state !== "idle" && (
+              <div className="muted mono" style={{ fontSize: "0.76rem" }}>
+                {installProg.message} ({installProg.progress_pct}%)
+              </div>
+            )}
+            {err && <div style={{ color: "var(--danger)", fontSize: "0.82rem" }}>{err}</div>}
+            <div className="row" style={{ gap: "0.5rem", flexWrap: "wrap" }}>
+              <button
+                type="button"
+                className="btn sm primary"
+                disabled={busy || isInstallingRew}
+                onClick={handleInstallVerified}
+              >
+                {isInstallingRew ? "Installing Verified REW..." : "Install Verified REW Version"}
+              </button>
+              <button
+                type="button"
+                className="btn sm"
+                disabled={busy || isInstallingRew}
+                onClick={handleDismissVersionWarning}
+              >
+                Continue Anyway
+              </button>
+            </div>
+          </div>
+        )}
+      </div>
+    );
+  }
 
   return (
     <div style={{ display: "flex", flexDirection: "column", gap: "0.4rem" }}>

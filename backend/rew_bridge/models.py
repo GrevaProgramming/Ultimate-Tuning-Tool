@@ -4,12 +4,24 @@ from __future__ import annotations
 
 from dataclasses import dataclass, field
 from typing import Any, Optional
+from urllib.parse import urlparse
 
 from pydantic import BaseModel, Field
 
 from backend.config import REW_DOWNLOAD_URL
 
 MIN_REW_API_VERSION = (5, 40, 0)
+
+
+def is_loopback_url(url: str) -> bool:
+    """Return True for localhost/loopback or in-memory test URLs so HTTP proxies are bypassed."""
+    try:
+        host = (urlparse(url).hostname or "").strip().lower()
+    except Exception:
+        return False
+    if host in ("127.0.0.1", "localhost", "::1"):
+        return True
+    return host.endswith((".mock", ".sim", ".test", ".local"))
 
 
 class RewDetectionStatus(BaseModel):
@@ -24,6 +36,10 @@ class RewDetectionStatus(BaseModel):
     api_url: str = "http://127.0.0.1:4735"
     rew_version: Optional[str] = None
     pro_license_detected: Optional[bool] = None
+    verified_rew_version: str = "5.40 beta 152"
+    version_mismatch: bool = False
+    version_warning: Optional[str] = None
+    version_warning_dismissed: bool = False
     download_url: str = REW_DOWNLOAD_URL
     prompt_message: Optional[str] = None
 
@@ -110,6 +126,16 @@ class RewAudioDevicesStatus(BaseModel):
     input_device: Optional[str] = None
     output_device: Optional[str] = None
     sample_rate_hz: Optional[float] = None
+    available_inputs: list[str] = Field(default_factory=list)
+    available_outputs: list[str] = Field(default_factory=list)
+    synced_input: Optional[str] = None
+    synced_output: Optional[str] = None
+    sync_warnings: list[str] = Field(default_factory=list)
+    live_input_rms_dbfs: Optional[float] = None
+    live_input_peak_dbfs: Optional[float] = None
+    live_input_dead: bool = False
+    live_input_warning: Optional[str] = None
+    rew_input_level_pct: Optional[int] = None
     detail: Optional[str] = None
 
 
@@ -125,3 +151,7 @@ class SweepResult(BaseModel):
     has_distortion: bool = False
     rew_free_manual_rta_required: bool = False
     rew_free_rta_checklist: Optional[str] = None
+    rew_warnings: list[str] = Field(default_factory=list)
+    input_peak_dbfs: Optional[float] = None
+    input_headroom_db: Optional[float] = None
+    input_clipped: Optional[bool] = None

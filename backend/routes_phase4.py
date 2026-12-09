@@ -37,6 +37,7 @@ from backend.rew_bridge.mock_rew import create_mock_rew_app
 from backend.rew_bridge.models import FrequencyResponseData, MeasurementBundle, MeasurementSummary
 from backend.routes_phase2 import (
     _check_trace_snr,
+    _finalize_sweep_snr_and_warnings,
     _get_player,
     _get_store,
     _get_uia_trigger,
@@ -45,6 +46,8 @@ from backend.routes_phase2 import (
     _maybe_apply_software_cal,
     _require_channel,
     _require_session,
+    _suspend_mic_meter,
+    raise_rew_http_error,
 )
 from backend.routes_phase3 import ChannelHeadroomDto, SystemHeadroomDto
 from backend.session.models import (
@@ -608,6 +611,8 @@ class FullSystemVerifyResponse(BaseModel):
     crossover_warnings: list[str] = Field(default_factory=list)
     lr_balance_warnings: list[str] = Field(default_factory=list)
     snr_check: Optional[SnrCheckResult] = None
+    sweep_level_warning: Optional[str] = None
+    recommended_volume_action: Optional[str] = None
     rew_free_manual_rta_required: bool = False
     rew_free_rta_checklist: Optional[str] = None
     session: TuningSession
@@ -691,28 +696,29 @@ async def verify_full_system_mmm(
         bundle = _synthesize_full_system_bundle(session, label)
         trigger_method = result.trigger_method
     else:
-        has_sim = _has_sim_rew(request)
-        try:
-            async with _make_rew_client(request) as client:
-                coord = MmmCoordinator(
-                    client=client,
-                    config=request.app.state.config,
-                    signal_player=None if has_sim else (player if payload.play_pink_noise else None),
-                    uia_trigger=_get_uia_trigger(request),
-                )
-                result, bundle = await coord.capture_mmm(
-                    label=label,
-                    duration_s=payload.duration_s,
-                    averages=payload.averages,
-                    level_dbfs=payload.level_dbfs,
-                    signal_type=SignalType.UNCORRELATED_PINK,
-                    output_device=session.output_device,
-                    play_pink_noise=payload.play_pink_noise and not has_sim,
-                    highpass_hz=20.0,
-                )
-            trigger_method = result.trigger_method
-        except Exception as exc:
-            raise HTTPException(status_code=502, detail=f"REW Full-System Verification failed: {exc}") from exc
+        with _suspend_mic_meter(request):
+            has_sim = _has_sim_rew(request)
+            try:
+                async with _make_rew_client(request) as client:
+                    coord = MmmCoordinator(
+                        client=client,
+                        config=request.app.state.config,
+                        signal_player=None if has_sim else (player if payload.play_pink_noise else None),
+                        uia_trigger=_get_uia_trigger(request),
+                    )
+                    result, bundle = await coord.capture_mmm(
+                        label=label,
+                        duration_s=payload.duration_s,
+                        averages=payload.averages,
+                        level_dbfs=payload.level_dbfs,
+                        signal_type=SignalType.UNCORRELATED_PINK,
+                        output_device=session.output_device,
+                        play_pink_noise=payload.play_pink_noise and not has_sim,
+                        highpass_hz=20.0,
+                    )
+                trigger_method = result.trigger_method
+            except Exception as exc:
+                raise_rew_http_error(exc, "REW Full-System Verification failed")
 
     _maybe_apply_software_cal(session, bundle)
     trace = store.save_trace(
@@ -723,7 +729,14 @@ async def verify_full_system_mmm(
         trigger_method=trigger_method,
         pass_number=pass_num,
     )
-    snr_check = _check_trace_snr(store, session, bundle, None)
+    snr_check, _merged_warns, sweep_warn, vol_action = _finalize_sweep_snr_and_warnings(
+        store,
+        session,
+        bundle,
+        None,
+        [],
+        sweep_result=None if payload.use_mock else result,
+    )
 
     fr = bundle.frequency_response
     assert fr is not None
@@ -812,6 +825,8 @@ async def verify_full_system_mmm(
         crossover_warnings=xover_warnings,
         lr_balance_warnings=lr_warnings,
         snr_check=snr_check,
+        sweep_level_warning=sweep_warn,
+        recommended_volume_action=vol_action,
         rew_free_manual_rta_required=False if payload.use_mock else result.rew_free_manual_rta_required,
         rew_free_rta_checklist=None if payload.use_mock else result.rew_free_rta_checklist,
         session=session,

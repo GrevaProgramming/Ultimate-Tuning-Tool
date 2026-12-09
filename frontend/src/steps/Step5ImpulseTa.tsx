@@ -4,6 +4,8 @@ import {
   ChannelConfig,
   DspInstructionCard,
   EarCheckResult,
+  isRewNotRunningError,
+  RewDetectionStatus,
   SnrCheckResult,
   TracePlotData,
   TraceRecord,
@@ -13,20 +15,37 @@ import { AcousticChart } from "../components/AcousticChart";
 import { ChannelMutePrompt, isFastModeEnabled, MutePromptTarget } from "../components/ChannelMutePrompt";
 import { DetailFlap, InfoTip } from "../components/Disclosure";
 import { ManualDspCard } from "../components/ManualDspCard";
+import { RewOfflineBanner } from "../components/RewOfflineBanner";
 import { StepShell } from "../components/StepShell";
+import { SweepLevelBanner } from "../components/SweepLevelBanner";
+import { formatTweeterReflectionDistances } from "../utils/hpfCurveFit";
 
 interface Props {
   session: TuningSession;
   useMock: boolean;
+  rewStatus?: RewDetectionStatus | null;
+  onRewStatusChange?: (s: RewDetectionStatus) => void;
+  onGoToSetup?: () => void;
   onSessionUpdate: (s: TuningSession) => void;
   onJumpToStep: (step: number) => void;
 }
 
-export function Step5ImpulseTa({ session, useMock, onSessionUpdate, onJumpToStep }: Props) {
+export function Step5ImpulseTa({
+  session,
+  useMock,
+  rewStatus,
+  onRewStatusChange,
+  onGoToSetup,
+  onSessionUpdate,
+  onJumpToStep,
+}: Props) {
   const [passNum, setPassNum] = useState<1 | 2>(1);
   const [traces, setTraces] = useState<TraceRecord[]>([]);
   const [measuringId, setMeasuringId] = useState<string | null>(null);
   const [selectedPlot, setSelectedPlot] = useState<TracePlotData | null>(null);
+  const [selectedChannelId, setSelectedChannelId] = useState<string | null>(null);
+  const [plotsByChannel, setPlotsByChannel] = useState<Record<string, TracePlotData>>({});
+  const [rewOfflineErr, setRewOfflineErr] = useState(false);
   const [dspCard, setDspCard] = useState<DspInstructionCard | null>(null);
   const [delayDeltas, setDelayDeltas] = useState<
     Record<string, { before_ms: number; delta_ms: number; after_ms: number }>
@@ -48,6 +67,12 @@ export function Step5ImpulseTa({ session, useMock, onSessionUpdate, onJumpToStep
   const [timingRefId, setTimingRefId] = useState<string>(initialRefId);
 
   const [snrResult, setSnrResult] = useState<SnrCheckResult | null>(null);
+  const [sweepLevelAlert, setSweepLevelAlert] = useState<{
+    warning: string;
+    action: "turn_up" | "turn_down" | null;
+    channel: ChannelConfig;
+  } | null>(null);
+  const [safetyWarnings, setSafetyWarnings] = useState<string[]>([]);
   const [earPair, setEarPair] = useState<string>("tweeter");
   const [earResult, setEarResult] = useState<EarCheckResult | null>(null);
   const [taWarnings, setTaWarnings] = useState<string[]>([]);
@@ -70,15 +95,46 @@ export function Step5ImpulseTa({ session, useMock, onSessionUpdate, onJumpToStep
 
   const loadTraces = async () => {
     const all = await api.listTraces(session.session_id);
-    setTraces(all.filter((t) => t.stage === "lp_ta_pass1" || t.stage === "lp_ta_pass2"));
+    const lpTraces = all.filter((t) => t.stage === "lp_ta_pass1" || t.stage === "lp_ta_pass2");
+    setTraces(lpTraces);
+    const stageFilter = passNum === 1 ? "lp_ta_pass1" : "lp_ta_pass2";
+    const passLatest = new Map<string, TraceRecord>();
+    for (const tr of lpTraces) {
+      if (tr.stage === stageFilter) {
+        passLatest.set(tr.channel_id, tr);
+      }
+    }
+    const entries = await Promise.all(
+      Array.from(passLatest.entries()).map(async ([chId, tr]) => {
+        try {
+          const p = await api.getTracePlot(session.session_id, tr.trace_id);
+          return [chId, p] as const;
+        } catch {
+          return null;
+        }
+      })
+    );
+    const nextPlots: Record<string, TracePlotData> = {};
+    for (const item of entries) {
+      if (item) nextPlots[item[0]] = item[1];
+    }
+    setPlotsByChannel(nextPlots);
+    const firstKey = Object.keys(nextPlots)[0];
+    if (!selectedPlot && firstKey) {
+      setSelectedPlot(nextPlots[firstKey]);
+      setSelectedChannelId(firstKey);
+    }
   };
 
   useEffect(() => {
     loadTraces();
-  }, [session.session_id]);
+  }, [session.session_id, passNum]);
 
   const executeMeasure = async (ch: ChannelConfig) => {
     setErr(null);
+    setRewOfflineErr(false);
+    setSweepLevelAlert(null);
+    setSafetyWarnings([]);
     setMeasuringId(ch.id);
     try {
       const startFreq = ch.dsp_state.hpf_hz ?? ch.min_safe_hz;
@@ -91,6 +147,16 @@ export function Step5ImpulseTa({ session, useMock, onSessionUpdate, onJumpToStep
         use_mock: useMock,
       });
       setSnrResult(res.snr_check || null);
+      if (res.sweep_level_warning) {
+        setSweepLevelAlert({
+          warning: res.sweep_level_warning,
+          action: res.recommended_volume_action ?? null,
+          channel: ch,
+        });
+      }
+      if (res.safety_warnings?.length) {
+        setSafetyWarnings(res.safety_warnings);
+      }
       if (ch.driver_type === "midbass" && res.impulse_blurred) {
         setMidbassBlurred(true);
       }
@@ -98,9 +164,15 @@ export function Step5ImpulseTa({ session, useMock, onSessionUpdate, onJumpToStep
       if (res.trace) {
         const plot = await api.getTracePlot(session.session_id, res.trace.trace_id);
         setSelectedPlot(plot);
+        setSelectedChannelId(ch.id);
+        setPlotsByChannel((prev) => ({ ...prev, [ch.id]: plot }));
       }
     } catch (ex) {
-      setErr(ex instanceof Error ? ex.message : String(ex));
+      if (isRewNotRunningError(ex)) {
+        setRewOfflineErr(true);
+      } else {
+        setErr(ex instanceof Error ? ex.message : String(ex));
+      }
     } finally {
       setMeasuringId(null);
     }
@@ -268,8 +340,28 @@ export function Step5ImpulseTa({ session, useMock, onSessionUpdate, onJumpToStep
           </label>
         </div>
 
+        <RewOfflineBanner
+          visible={(!useMock && Boolean(rewStatus && !rewStatus.api_reachable)) || rewOfflineErr}
+          onLaunched={(st) => {
+            setRewOfflineErr(false);
+            onRewStatusChange?.(st);
+          }}
+          onGoToSetup={onGoToSetup}
+        />
+
         {err && <div className="banner danger">{err}</div>}
-        {snrResult?.warning && <div className="banner warn">{snrResult.warning}</div>}
+        {!sweepLevelAlert?.warning && snrResult?.warning && <div className="banner warn">{snrResult.warning}</div>}
+        <SweepLevelBanner
+          warning={sweepLevelAlert?.warning}
+          action={sweepLevelAlert?.action}
+          busy={measuringId !== null}
+          onResweep={sweepLevelAlert ? () => executeMeasure(sweepLevelAlert.channel) : undefined}
+        />
+        {safetyWarnings.map((w, i) => (
+          <div key={`ta-sw-${i}`} className="banner warn">
+            <strong>Sweep Safety Check:</strong> {w}
+          </div>
+        ))}
         {taWarnings.map((w, i) => (
           <div key={`ta-w-${i}`} className="banner warn">
             {w}
@@ -311,7 +403,21 @@ export function Step5ImpulseTa({ session, useMock, onSessionUpdate, onJumpToStep
                   {isMidbass && !midbassSkipped && <span className="badge muted">Optional</span>}
                   {isMidbass && midbassSkipped && <span className="badge warn">Ruler Kept</span>}
                   {tr && !isSub && !(isMidbass && midbassSkipped) && (
-                    <span className="badge ok">Peak {tr.peak_time_ms?.toFixed(2) ?? "?"} ms</span>
+                    <button
+                      type="button"
+                      className={`badge ${selectedChannelId === ch.id ? "info" : "ok"}`}
+                      style={{ cursor: "pointer", border: "none" }}
+                      title="View this channel's ETC and early reflections"
+                      onClick={() => {
+                        const p = plotsByChannel[ch.id];
+                        if (p) {
+                          setSelectedPlot(p);
+                          setSelectedChannelId(ch.id);
+                        }
+                      }}
+                    >
+                      Peak {tr.peak_time_ms?.toFixed(2) ?? "?"} ms
+                    </button>
                   )}
                 </div>
                 <div className="row" style={{ gap: "0.45rem" }}>
@@ -358,7 +464,167 @@ export function Step5ImpulseTa({ session, useMock, onSessionUpdate, onJumpToStep
           </button>
         </div>
 
+        {(() => {
+          const stageFilter = passNum === 1 ? "lp_ta_pass1" : "lp_ta_pass2";
+          const rows = session.channels.flatMap((ch) => {
+            if (ch.driver_type === "subwoofer" || (ch.driver_type === "midbass" && midbassSkipped)) return [];
+            const tr = traces.filter((t) => t.channel_id === ch.id && t.stage === stageFilter).pop();
+            if (!tr || tr.peak_time_ms == null) return [];
+            const rawMs = tr.peak_time_ms;
+            const dInfo = delayDeltas[ch.id];
+            const appliedDelayMs = Math.max(0, dInfo ? dInfo.after_ms : ch.dsp_state.delay_ms);
+            return [{ ch, rawMs, appliedDelayMs }];
+          });
+          if (rows.length === 0) return null;
+
+          const minRaw = Math.min(...rows.map((r) => r.rawMs));
+          const maxRaw = Math.max(...rows.map((r) => r.rawMs));
+          const syncLineVal = Math.max(maxRaw, ...rows.map((r) => r.rawMs + r.appliedDelayMs));
+          const axisMin = Math.min(0, minRaw);
+          const axisSpan = Math.max(0.5, syncLineVal - axisMin) * 1.08;
+          const pct = (v: number) => Math.max(0, Math.min(100, ((v - axisMin) / axisSpan) * 100));
+          const syncPct = pct(syncLineVal);
+
+          return (
+            <div className="card sub" style={{ display: "flex", flexDirection: "column", gap: "0.55rem" }}>
+              <div className="row" style={{ justifyContent: "space-between", flexWrap: "wrap", gap: "0.4rem" }}>
+                <strong style={{ fontSize: "0.86rem", color: "var(--text-heading)" }}>
+                  Time Alignment Arrival Diagram
+                </strong>
+                <span className="muted mono" style={{ fontSize: "0.75rem" }}>
+                  Acoustic Sync Line @ {syncLineVal.toFixed(2)} ms · Teal = Raw Arrival · Amber = Applied DSP Delay
+                </span>
+              </div>
+              <div style={{ position: "relative", display: "flex", flexDirection: "column", gap: "0.45rem" }}>
+                {rows.map(({ ch, rawMs, appliedDelayMs }) => {
+                  const neededSyncMs = Math.max(0, syncLineVal - rawMs);
+                  const shownDelayMs = appliedDelayMs > 0.005 ? appliedDelayMs : neededSyncMs;
+                  const arrivalPct = pct(rawMs);
+                  const totalPct = Math.min(syncPct, pct(rawMs + shownDelayMs));
+                  const delayWidthPct = Math.max(0, totalPct - arrivalPct);
+                  const rawCm = Math.round(rawMs * 34.3 * 10) / 10;
+                  const rawIn = Math.round((rawCm / 2.54) * 10) / 10;
+                  const delayCm = Math.round(shownDelayMs * 34.3 * 10) / 10;
+                  const delayIn = Math.round((delayCm / 2.54) * 10) / 10;
+                  return (
+                    <div key={`ta-diag-${ch.id}`} style={{ display: "flex", flexDirection: "column", gap: "0.18rem" }}>
+                      <div className="row" style={{ justifyContent: "space-between", fontSize: "0.75rem" }}>
+                        <strong>{ch.label}</strong>
+                        <span className="mono muted">
+                          Raw {rawMs.toFixed(2)} ms ({rawCm} cm / {rawIn} in)
+                          {shownDelayMs > 0.01
+                            ? ` · Applied DSP Delay (+${shownDelayMs.toFixed(2)} ms / +${delayCm} cm · +${delayIn} in)`
+                            : " · Farthest Ref (0.00 ms)"}
+                        </span>
+                      </div>
+                      <div
+                        style={{
+                          position: "relative",
+                          height: "14px",
+                          borderRadius: "4px",
+                          background: "rgba(255,255,255,0.06)",
+                          overflow: "hidden",
+                        }}
+                      >
+                        <div
+                          style={{
+                            position: "absolute",
+                            left: 0,
+                            top: 0,
+                            bottom: 0,
+                            width: `${arrivalPct.toFixed(1)}%`,
+                            background: "rgba(92, 225, 230, 0.55)",
+                          }}
+                        />
+                        {delayWidthPct > 0.5 && (
+                          <div
+                            style={{
+                              position: "absolute",
+                              left: `${arrivalPct.toFixed(1)}%`,
+                              top: 0,
+                              bottom: 0,
+                              width: `${delayWidthPct.toFixed(1)}%`,
+                              background: "rgba(229, 169, 59, 0.68)",
+                              borderLeft: "1px solid rgba(255,255,255,0.45)",
+                            }}
+                          />
+                        )}
+                        <div
+                          title={`Acoustic Sync Line (${syncLineVal.toFixed(2)} ms)`}
+                          style={{
+                            position: "absolute",
+                            left: `${syncPct.toFixed(1)}%`,
+                            top: 0,
+                            bottom: 0,
+                            width: "2px",
+                            background: "#7ee2b8",
+                          }}
+                        />
+                      </div>
+                    </div>
+                  );
+                })}
+              </div>
+            </div>
+          );
+        })()}
+
         {selectedPlot && <AcousticChart plot={selectedPlot} mode="impulse" />}
+
+        {(() => {
+          const leftTw = session.channels.find((c) => c.driver_type === "tweeter" && c.side === "left");
+          const rightTw = session.channels.find((c) => c.driver_type === "tweeter" && c.side === "right");
+          const leftDists = leftTw
+            ? formatTweeterReflectionDistances(plotsByChannel[leftTw.id]?.impulse?.early_reflections)
+            : [];
+          const rightDists = rightTw
+            ? formatTweeterReflectionDistances(plotsByChannel[rightTw.id]?.impulse?.early_reflections)
+            : [];
+          const leftMeasured = Boolean(leftTw && plotsByChannel[leftTw.id]?.impulse);
+          const rightMeasured = Boolean(rightTw && plotsByChannel[rightTw.id]?.impulse);
+          if (!leftTw && !rightTw) return null;
+
+          return (
+            <DetailFlap
+              summary="Tweeter Reflections (ADVANCED)"
+              badge={`${leftDists.length + rightDists.length} detected`}
+              defaultOpen={false}
+            >
+              {leftMeasured || rightMeasured ? (
+                leftDists.length === 0 && rightDists.length === 0 ? (
+                  <p style={{ margin: 0, fontSize: "0.82rem", lineHeight: 1.5, color: "#7ee2b8" }}>
+                    No immediate boundary reflections detected within ~8 in (20 cm) of the tweeters—current placement
+                    is clean for stereo imaging.
+                  </p>
+                ) : (
+                  <p style={{ margin: 0, fontSize: "0.82rem", lineHeight: 1.5, color: "var(--text)" }}>
+                    If you want to optimize the placement of your tweeters, we are currently detecting immediate
+                    boundary reflections that can smear imaging at these extra path distances:{" "}
+                    <strong>
+                      {leftDists.length > 0 ? leftDists.join(", ") : leftMeasured ? "none within ~8 in" : "not yet measured"}
+                    </strong>{" "}
+                    for Left and{" "}
+                    <strong>
+                      {rightDists.length > 0
+                        ? rightDists.join(", ")
+                        : rightMeasured
+                        ? "none within ~8 in"
+                        : "not yet measured"}
+                    </strong>{" "}
+                    for Right. Moving or re-aiming your tweeters so reflective surfaces (dash, A-pillar, windshield,
+                    gauge hood) at these distances are farther away could improve imaging.
+                  </p>
+                )
+              ) : (
+                <p className="muted" style={{ margin: 0, fontSize: "0.82rem" }}>
+                  Sweep your Left and Right Tweeters above to detect immediate boundary reflections (0.10–0.60 ms /
+                  ~1.4–8 in, &gt; -15 dB) and calculate extra path distances in cm and inches.
+                </p>
+              )}
+            </DetailFlap>
+          );
+        })()}
+
         {dspCard && <ManualDspCard card={dspCard} />}
 
         <DetailFlap summary="Ear-Check Sanity Loop (Guided Pair Verification)">

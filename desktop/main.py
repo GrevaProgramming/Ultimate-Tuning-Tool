@@ -8,6 +8,7 @@ from __future__ import annotations
 
 import argparse
 import json
+import os
 import socket
 import sys
 import threading
@@ -34,7 +35,19 @@ def _find_free_port() -> int:
         return int(sock.getsockname()[1])
 
 
+def _ensure_loopback_no_proxy() -> None:
+    existing = os.environ.get("NO_PROXY") or os.environ.get("no_proxy") or ""
+    hosts = [h.strip() for h in existing.split(",") if h.strip()]
+    for req in ("127.0.0.1", "localhost", "::1"):
+        if req not in hosts:
+            hosts.append(req)
+    joined = ",".join(hosts)
+    os.environ["NO_PROXY"] = joined
+    os.environ["no_proxy"] = joined
+
+
 def main(argv: list[str] | None = None) -> int:
+    _ensure_loopback_no_proxy()
     install_global_exception_hooks()
     parser = argparse.ArgumentParser(description="REW Car Tuner Desktop")
     parser.add_argument(
@@ -64,15 +77,16 @@ def main(argv: list[str] | None = None) -> int:
 
     base_url = f"http://127.0.0.1:{port}"
     healthy = False
-    for _ in range(80):
-        try:
-            resp = httpx.get(f"{base_url}/api/health", timeout=0.5)
-            if resp.status_code == 200:
-                healthy = True
-                break
-        except Exception:
-            pass
-        time.sleep(0.1)
+    with httpx.Client(trust_env=False) as local_http:
+        for _ in range(80):
+            try:
+                resp = local_http.get(f"{base_url}/api/health", timeout=0.5)
+                if resp.status_code == 200:
+                    healthy = True
+                    break
+            except Exception:
+                pass
+            time.sleep(0.1)
 
     try:
         if not healthy:
@@ -80,8 +94,9 @@ def main(argv: list[str] | None = None) -> int:
             return 1
 
         if args.smoke_test:
-            health_data = httpx.get(f"{base_url}/api/health", timeout=2.0).json()
-            root_resp = httpx.get(f"{base_url}/", timeout=2.0)
+            with httpx.Client(trust_env=False) as local_http:
+                health_data = local_http.get(f"{base_url}/api/health", timeout=2.0).json()
+                root_resp = local_http.get(f"{base_url}/", timeout=2.0)
             if root_resp.status_code != 200 or "Ultimate Tuning Tool" not in root_resp.text:
                 print(
                     f"ERROR: Frontend SPA not served cleanly (status={root_resp.status_code})",

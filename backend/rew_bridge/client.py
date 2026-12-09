@@ -3,6 +3,8 @@
 from __future__ import annotations
 
 import asyncio
+import html
+import re
 import time
 from typing import Any, Optional
 
@@ -15,6 +17,8 @@ from backend.rew_bridge.codec import (
     build_frequency_axis,
     decode_base64_float32,
     parse_distortion_payload,
+    parse_fft_length,
+    resolve_rta_frequency_axis,
 )
 from backend.rew_bridge.models import (
     DistortionData,
@@ -24,6 +28,7 @@ from backend.rew_bridge.models import (
     MeasurementSummary,
     RewAudioDevicesStatus,
     SweepRequest,
+    is_loopback_url,
 )
 
 
@@ -37,6 +42,41 @@ class RewApiError(RuntimeError):
 
 class RewProRequiredError(RewApiError):
     """Raised when an API endpoint requires a REW Pro upgrade license."""
+
+
+REW_OFFLINE_DETAIL = "Please launch REW first in the Setup tab."
+
+
+class RewOfflineError(RewApiError):
+    """Raised when REW's local REST server or window is unreachable / not running."""
+
+    def __init__(self, message: str = REW_OFFLINE_DETAIL, status_code: int = 503) -> None:
+        super().__init__(message, status_code=status_code)
+
+
+_OFFLINE_MSG_NEEDLES = (
+    "connection refused",
+    "all connection attempts failed",
+    "failed to establish a new connection",
+    "could not find an open room eq wizard",
+    "actively refused",
+    "rew_not_running",
+)
+
+
+def is_rew_offline_error(exc: BaseException) -> bool:
+    """Return True if exc (or its cause/context chain) indicates REW is offline/not running."""
+    seen: set[int] = set()
+    cur: Optional[BaseException] = exc
+    while cur is not None and id(cur) not in seen:
+        seen.add(id(cur))
+        if isinstance(cur, (RewOfflineError, httpx.ConnectError, httpx.ConnectTimeout, ConnectionRefusedError)):
+            return True
+        low = str(cur).lower()
+        if any(needle in low for needle in _OFFLINE_MSG_NEEDLES):
+            return True
+        cur = cur.__cause__ or cur.__context__
+    return False
 
 
 def _is_pro_error(response: httpx.Response) -> bool:
@@ -135,6 +175,156 @@ def sanitize_frequency_response(
     return f_arr.tolist(), m_arr.tolist(), out_phases, warnings
 
 
+_BUILTIN_LAPTOP_MIC_HINTS = (
+    "intel",
+    "smart sound",
+    "sst",
+    "laptop mic",
+    "built in",
+    "built-in",
+    "microphone array",
+    "internal mic",
+)
+
+
+def clean_rew_warning_text(text: str) -> str:
+    """Strip HTML wrappers and convert <br> breaks into clean single-spaced plain text."""
+    raw = html.unescape(str(text or ""))
+    cleaned = re.sub(r"(?i)<br\s*/?>", " ", raw)
+    cleaned = re.sub(r"<[^>]+>", " ", cleaned)
+    return re.sub(r"\s+", " ", cleaned).strip()
+
+
+def _is_builtin_laptop_mic(name: str) -> bool:
+    low = (name or "").lower()
+    return any(hint in low for hint in _BUILTIN_LAPTOP_MIC_HINTS)
+
+
+def read_rew_registry_input_level() -> Optional[float]:
+    """Read REW's persisted Java input gain (lastinputlevel in [0.0, 1.0]) on Windows."""
+    import os
+
+    if os.name != "nt":
+        return None
+    try:
+        import winreg
+
+        with winreg.OpenKey(winreg.HKEY_CURRENT_USER, r"Software\JavaSoft\Prefs\room eq wizard") as key:
+            val, _ = winreg.QueryValueEx(key, "lastinputlevel")
+            num = float(str(val).strip())
+            if 0.0 <= num <= 1.0:
+                return num
+    except Exception:
+        pass
+    return None
+
+
+def _normalize_device_tokens(name: str) -> tuple[str, set[str], bool]:
+    """Normalize Windows/REW audio device names into clean string, token set, and WASAPI/EXCL hint."""
+    low = name.lower()
+    wants_excl = "excl:" in low or "exclusive" in low or "wasapi" in low
+    s = low
+    for tok in (
+        "excl:",
+        "wasapi:",
+        "asio:",
+        "(windows wasapi)",
+        "(wasapi)",
+        "(windows directsound)",
+        "(directsound)",
+        "(wdm-ks)",
+        "(mme)",
+    ):
+        s = s.replace(tok, " ")
+    s = re.sub(r"[^a-z0-9]+", " ", s)
+    stop = {"microphone", "speakers", "speaker", "audio", "input", "output", "device", "driver"}
+    words = [w for w in s.split() if w not in stop]
+    return " ".join(words), set(words), wants_excl
+
+
+def match_rew_audio_device(desired: Optional[str], available: list[str]) -> Optional[str]:
+    """Deterministically match UTT's selected audio device string to REW's available device list."""
+    if not desired or not desired.strip() or not available:
+        return None
+    desired_clean = desired.strip()
+    for cand in available:
+        if cand.strip().lower() == desired_clean.lower():
+            return cand
+
+    d_norm, d_tokens, d_excl = _normalize_device_tokens(desired_clean)
+    if not d_norm:
+        return None
+
+    best_score = -1.0
+    best_cand: Optional[str] = None
+    for cand in available:
+        c_norm, c_tokens, c_excl = _normalize_device_tokens(cand)
+        if not c_norm:
+            continue
+        score = 0.0
+        if c_norm == d_norm:
+            score = 100.0
+        elif d_norm in c_norm or c_norm in d_norm:
+            shorter = min(len(d_norm), len(c_norm))
+            longer = max(len(d_norm), len(c_norm))
+            score = 80.0 + 15.0 * (shorter / max(1, longer))
+        elif d_tokens and c_tokens:
+            inter = d_tokens & c_tokens
+            union = d_tokens | c_tokens
+            jaccard = len(inter) / max(1, len(union))
+            recall = len(inter) / max(1, len(d_tokens))
+            if jaccard >= 0.5 or recall >= 0.67:
+                score = 50.0 + 25.0 * jaccard + 10.0 * recall
+
+        if score <= 0.0:
+            continue
+        if _is_builtin_laptop_mic(desired_clean) or _is_builtin_laptop_mic(cand):
+            # Intel SST / built-in laptop mic arrays frequently capture silence under WASAPI EXCL:;
+            # prefer the shared Java device name when available.
+            if c_excl:
+                score -= 4.0
+            else:
+                score += 2.0
+        elif d_excl and c_excl:
+            score += 4.0
+        elif c_excl:
+            score += 1.0
+        if score > best_score:
+            best_score = score
+            best_cand = cand
+
+    return best_cand
+
+
+def extract_measurement_warnings(summary: MeasurementSummary) -> list[str]:
+    """Extract REW-reported SNR, headroom, or clipping warnings from measurement notes/metadata."""
+    found: list[str] = []
+    meta = summary.raw_metadata or {}
+    candidates: list[str] = []
+    for key in ("warnings", "warning", "snrWarning", "headroomWarning", "message", "statusMessage", "notes"):
+        val = meta.get(key)
+        if isinstance(val, str) and val.strip():
+            candidates.append(val.strip())
+        elif isinstance(val, list):
+            for item in val:
+                if isinstance(item, str) and item.strip():
+                    candidates.append(item.strip())
+    if summary.notes and summary.notes.strip():
+        candidates.append(summary.notes.strip())
+
+    seen: set[str] = set()
+    for raw_text in candidates:
+        text = clean_rew_warning_text(raw_text)
+        if not text:
+            continue
+        low = text.lower()
+        if any(k in low for k in ("snr", "headroom", "clip", "too low", "too quiet", "overload")):
+            if text not in seen:
+                seen.add(text)
+                found.append(text)
+    return found
+
+
 class RewApiClient:
     """Typed asynchronous wrapper around REW's local REST API."""
 
@@ -148,12 +338,15 @@ class RewApiClient:
         self.timeout = timeout
         self._transport = transport
         self._client: Optional[httpx.AsyncClient] = None
+        self._last_rta_fft_length: Optional[int] = None
+        self._last_sample_rate_hz: Optional[float] = None
 
     async def __aenter__(self) -> "RewApiClient":
         self._client = httpx.AsyncClient(
             base_url=self.base_url,
             timeout=self.timeout,
             transport=self._transport,
+            trust_env=not is_loopback_url(self.base_url),
         )
         return self
 
@@ -339,13 +532,31 @@ class RewApiClient:
         freq_step_raw = data.get("freqStep", data.get("freqStepHz"))
         freq_step = float(freq_step_raw) if freq_step_raw is not None else None
 
-        freqs = build_frequency_axis(
+        freqs, axis_mode = resolve_rta_frequency_axis(
             count=len(magnitudes),
             start_freq_hz=start_freq,
             ppo=ppo,
             freq_step_hz=freq_step,
+            sample_rate_hz=self._last_sample_rate_hz,
+            fft_length=self._last_rta_fft_length,
         )
         freqs, magnitudes, phases, _ = sanitize_frequency_response(freqs, magnitudes, phases)
+        record_event(
+            "rew_bridge",
+            "rta_captured_meta",
+            {
+                "startFreq": start_freq,
+                "ppo": ppo,
+                "freqStep": freq_step,
+                "axis_mode": axis_mode,
+                "unit": str(data.get("unit") or "SPL"),
+                "smoothing": str(data.get("smoothing") or "None"),
+                "totalSamplesProcessed": data.get("totalSamplesProcessed"),
+                "points": len(freqs),
+                "f_min": round(float(freqs[0]), 3) if freqs else None,
+                "f_max": round(float(freqs[-1]), 2) if freqs else None,
+            },
+        )
         return FrequencyResponseData(
             frequencies_hz=freqs,
             magnitude_db=magnitudes,
@@ -733,19 +944,22 @@ class RewApiClient:
             pass
 
         if sample_rate is None:
-            try:
-                sr_resp = await self._get_with_retry("/audio/sample-rate")
-                if sr_resp.status_code == 200 and sr_resp.content:
-                    reachable = True
-                    sr_data = sr_resp.json()
-                    if isinstance(sr_data, (int, float)) and sr_data > 0:
-                        sample_rate = float(sr_data)
-                    elif isinstance(sr_data, dict):
-                        sr_val = sr_data.get("sampleRate") or sr_data.get("sampleRateHz") or sr_data.get("value")
-                        if isinstance(sr_val, (int, float)) and sr_val > 0:
-                            sample_rate = float(sr_val)
-            except Exception:
-                pass
+            for sr_path in ("/audio/samplerate", "/audio/sample-rate"):
+                try:
+                    sr_resp = await self._get_with_retry(sr_path, retries=0)
+                    if sr_resp.status_code == 200 and sr_resp.content:
+                        reachable = True
+                        sr_data = sr_resp.json()
+                        if isinstance(sr_data, (int, float)) and sr_data > 0:
+                            sample_rate = float(sr_data)
+                        elif isinstance(sr_data, dict):
+                            sr_val = sr_data.get("sampleRate") or sr_data.get("sampleRateHz") or sr_data.get("value")
+                            if isinstance(sr_val, (int, float)) and sr_val > 0:
+                                sample_rate = float(sr_val)
+                        if sample_rate is not None:
+                            break
+                except Exception:
+                    pass
 
         is_asio = bool(driver and "asio" in driver.lower())
         if is_asio:
@@ -787,6 +1001,8 @@ class RewApiClient:
             except Exception:
                 pass
 
+        if sample_rate is not None:
+            self._last_sample_rate_hz = float(sample_rate)
         return RewAudioDevicesStatus(
             reachable=reachable,
             driver=driver,
@@ -795,19 +1011,133 @@ class RewApiClient:
             sample_rate_hz=sample_rate,
         )
 
+    async def get_application_info(self) -> Optional[dict[str, Any]]:
+        """Query REW's /application endpoint gracefully for version, Pro status, and warnings."""
+        try:
+            resp = await self._get_with_retry("/application")
+            if resp.status_code == 200 and resp.content:
+                data = resp.json()
+                return dict(data) if isinstance(data, dict) else None
+        except Exception:
+            pass
+        return None
+
+    @staticmethod
+    def _texts_from_payload(payload: Any) -> list[str]:
+        """Flatten REW warning/error payloads ({} / [] / {'message': ..} / [{'message': ..}] / ['..'])."""
+        out: list[str] = []
+        if isinstance(payload, str):
+            if payload.strip():
+                out.append(payload.strip())
+        elif isinstance(payload, list):
+            for item in payload:
+                out.extend(RewApiClient._texts_from_payload(item))
+        elif isinstance(payload, dict):
+            for key in ("message", "warning", "warnings", "error", "text", "description", "statusMessage", "lastWarning"):
+                if key in payload:
+                    out.extend(RewApiClient._texts_from_payload(payload[key]))
+        return out
+
+    async def get_application_warnings(self) -> list[str]:
+        """Collect SNR, headroom, clipping or level warnings from REW's real warning/error endpoints.
+
+        Verified live on REW 5.40 beta 152 (API 0.9.9): GET /application/warnings, /application/last-warning,
+        /application/errors and /application/last-error exist (empty [] / {} when idle); there is no bare
+        GET /application endpoint (404).
+        """
+        texts: list[str] = []
+        for path in (
+            "/application/warnings",
+            "/application/last-warning",
+            "/application/errors",
+            "/application/last-error",
+        ):
+            try:
+                resp = await self._get_with_retry(path, retries=0)
+                if resp.status_code == 200 and resp.content:
+                    texts.extend(self._texts_from_payload(resp.json()))
+            except Exception:
+                pass
+
+        app_info = await self.get_application_info()
+        if isinstance(app_info, dict):
+            texts.extend(self._texts_from_payload({k: app_info[k] for k in ("warnings", "warning", "messages") if k in app_info}))
+
+        out: list[str] = []
+        seen: set[str] = set()
+        for raw_t in texts:
+            t = clean_rew_warning_text(raw_t)
+            if not t:
+                continue
+            low = t.lower()
+            if any(k in low for k in ("snr", "headroom", "clip", "too low", "too quiet", "overload", "level")):
+                if t not in seen:
+                    seen.add(t)
+                    out.append(t)
+        return out
+
+    @staticmethod
+    def _extract_device_list(payload: Any) -> list[str]:
+        items: list[Any] = []
+        if isinstance(payload, list):
+            items = payload
+        elif isinstance(payload, dict):
+            for key in ("devices", "inputDevices", "outputDevices", "items", "names"):
+                val = payload.get(key)
+                if isinstance(val, list):
+                    items = val
+                    break
+        out: list[str] = []
+        for item in items:
+            if isinstance(item, str) and item.strip():
+                out.append(item.strip())
+            elif isinstance(item, dict):
+                name = item.get("name") or item.get("device") or item.get("label")
+                if isinstance(name, str) and name.strip():
+                    out.append(name.strip())
+        return out
+
+    async def get_available_audio_devices(self, is_asio: bool = False) -> tuple[list[str], list[str]]:
+        """Query REW's available input & output device lists cleanly."""
+        if is_asio:
+            asio_devs: list[str] = []
+            for path in ("/audio/asio/devices", "/audio/asio/input-devices"):
+                try:
+                    resp = await self._get_with_retry(path, retries=0)
+                    if resp.status_code == 200 and resp.content:
+                        asio_devs = self._extract_device_list(resp.json())
+                        if asio_devs:
+                            break
+                except Exception:
+                    pass
+            return asio_devs, asio_devs
+
+        avail_in: list[str] = []
+        avail_out: list[str] = []
+        for target_list, path in ((avail_in, "/audio/java/input-devices"), (avail_out, "/audio/java/output-devices")):
+            try:
+                resp = await self._get_with_retry(path, retries=0)
+                if resp.status_code == 200 and resp.content:
+                    target_list.extend(self._extract_device_list(resp.json()))
+            except Exception:
+                pass
+        return avail_in, avail_out
+
     async def set_active_audio_devices(
         self,
         input_device: Optional[str] = None,
         output_device: Optional[str] = None,
     ) -> tuple[bool, list[str]]:
-        """Best-effort push of UTT's selected input/output devices to REW."""
+        """Best-effort push of UTT's selected input/output devices to REW using fuzzy REW matching."""
         warnings: list[str] = []
         pushed_any = False
         cur = await self.get_active_audio_devices()
         use_asio = bool(cur.driver and "asio" in cur.driver.lower())
+        avail_in, avail_out = await self.get_available_audio_devices(is_asio=use_asio)
 
         if use_asio:
-            asio_target = output_device or input_device
+            desired_asio = output_device or input_device
+            asio_target = match_rew_audio_device(desired_asio, avail_in) or desired_asio
             if asio_target:
                 try:
                     resp = await self.client.post("/audio/asio/device", json={"device": asio_target})
@@ -821,19 +1151,214 @@ class RewApiClient:
                     warnings.append(f"Could not push ASIO device '{asio_target}' to REW: {exc}")
             return pushed_any, warnings
 
-        for kind, val in (("input", input_device), ("output", output_device)):
+        matched_in = match_rew_audio_device(input_device, avail_in) or input_device
+        matched_out = match_rew_audio_device(output_device, avail_out) or output_device
+        for kind, val in (("input", matched_in), ("output", matched_out)):
             if not val:
                 continue
             path = f"/audio/java/{kind}-device"
             try:
-                resp = await self.client.post(path, json={"device": val})
-                if 200 <= resp.status_code < 300:
-                    pushed_any = True
-                else:
+                # Verified live on REW 5.40 beta 152 (/doc.json #/definitions/Device):
+                # POST /audio/java/{input,output}-device expects {"device": "<exact string>"} -> 202 Accepted.
+                resp = None
+                for body in ({"device": val}, {"name": val}, val):
+                    resp = await self.client.post(path, json=body)
+                    if 200 <= resp.status_code < 300:
+                        pushed_any = True
+                        break
+                    if resp.status_code == 400 and "validValues" in (resp.text or ""):
+                        break
+                    if resp.status_code not in (400, 415, 422):
+                        break
+                if resp is not None and not (200 <= resp.status_code < 300):
                     warnings.append(f"REW did not switch {kind} device to '{val}' (HTTP {resp.status_code}).")
             except Exception as exc:
                 warnings.append(f"Could not push {kind} device '{val}' to REW: {exc}")
         return pushed_any, warnings
+
+    async def sync_audio_devices(
+        self,
+        input_device: Optional[str] = None,
+        output_device: Optional[str] = None,
+        registry_level_fn: Optional[Any] = None,
+    ) -> RewAudioDevicesStatus:
+        """Fuzzy-match, apply, and verify active input/output devices in REW."""
+        from backend.audio.devices import audio_device_names_match
+
+        cur = await self.get_active_audio_devices()
+        use_asio = bool(cur.driver and "asio" in cur.driver.lower())
+        avail_in, avail_out = await self.get_available_audio_devices(is_asio=use_asio)
+        matched_in = match_rew_audio_device(input_device, avail_in) or input_device
+        matched_out = match_rew_audio_device(output_device, avail_out) or output_device
+
+        pushed, warnings = await self.set_active_audio_devices(
+            input_device=matched_in,
+            output_device=matched_out,
+        )
+        verified = await self.get_active_audio_devices()
+        # REW returns 202 Accepted and switches audio devices asynchronously when blocking=false;
+        # briefly re-read so slower drivers settle before flagging a mismatch.
+        if pushed and self._transport is None:
+            for _ in range(3):
+                in_ok = not input_device or not verified.input_device or audio_device_names_match(input_device, verified.input_device)
+                out_ok = not output_device or not verified.output_device or audio_device_names_match(output_device, verified.output_device)
+                if in_ok and out_ok:
+                    break
+                await asyncio.sleep(0.15)
+                verified = await self.get_active_audio_devices()
+        if input_device and verified.input_device and not audio_device_names_match(input_device, verified.input_device):
+            warnings.append(
+                f"REW input remained '{verified.input_device}' after trying '{matched_in}'."
+            )
+        if output_device and verified.output_device and not audio_device_names_match(output_device, verified.output_device):
+            warnings.append(
+                f"REW output remained '{verified.output_device}' after trying '{matched_out}'."
+            )
+
+        if not use_asio:
+            await self._ensure_java_io_channels_selected()
+
+        live_rms, live_peak = await self.probe_live_input_levels()
+        level_source: Optional[str] = "rew_api" if (live_rms is not None or live_peak is not None) else None
+        if live_rms is None and live_peak is None and self._transport is None and input_device:
+            try:
+                from backend.audio.monitor import probe_local_input_levels_dbfs
+
+                loc_rms, loc_peak = await asyncio.to_thread(probe_local_input_levels_dbfs, input_device)
+                if loc_rms is not None or loc_peak is not None:
+                    live_rms, live_peak = loc_rms, loc_peak
+                    level_source = "local_sounddevice"
+            except Exception:
+                pass
+
+        verified.live_input_rms_dbfs = live_rms
+        verified.live_input_peak_dbfs = live_peak
+        if (live_peak is not None and live_peak <= -88.0) or (live_rms is not None and live_rms <= -90.0):
+            lvl_num = live_peak if live_peak is not None else live_rms
+            verified.live_input_dead = True
+            verified.live_input_warning = (
+                f"REW is receiving near-silence ({lvl_num:.1f} dBFS) on '{verified.input_device or matched_in or 'Input'}'. "
+                "Check that the mic is unmuted, Windows Audio Enhancements / Noise Suppression are disabled, "
+                "or try another mic input."
+            )
+
+        if not use_asio and (self._transport is None or registry_level_fn is not None):
+            reg_level = (registry_level_fn or read_rew_registry_input_level)()
+            if reg_level is not None and 0.0 <= reg_level <= 1.0:
+                pct = int(round(reg_level * 100.0))
+                verified.rew_input_level_pct = pct
+
+        record_event(
+            "rew_bridge",
+            "device_sync_result",
+            {
+                "input_device": verified.input_device,
+                "output_device": verified.output_device,
+                "live_rms_dbfs": live_rms,
+                "live_peak_dbfs": live_peak,
+                "live_level_source": level_source,
+                "live_input_dead": verified.live_input_dead,
+                "rew_input_level_pct": verified.rew_input_level_pct,
+                "warnings": warnings,
+            },
+        )
+
+        verified.available_inputs = avail_in
+        verified.available_outputs = avail_out
+        verified.synced_input = matched_in
+        verified.synced_output = matched_out
+        verified.sync_warnings = warnings
+        return verified
+
+    async def probe_live_input_levels(self, sample_seconds: float = 0.45) -> tuple[Optional[float], Optional[float]]:
+        """Start REW's input-level monitor briefly, read RMS/peak dBFS, then stop cleanly."""
+        started = False
+        try:
+            resp = await self.client.post("/input-levels/command", json={"command": "Start"})
+            if resp.status_code in (401, 402, 403, 404, 405):
+                return None, None
+            if 200 <= resp.status_code < 300:
+                started = True
+        except Exception:
+            return None, None
+
+        try:
+            if started and self._transport is None and sample_seconds > 0:
+                await asyncio.sleep(sample_seconds)
+            lvls = await self.get_input_levels()
+            return self._parse_input_levels_dbfs(lvls)
+        finally:
+            if started:
+                try:
+                    await self.client.post("/input-levels/command", json={"command": "Stop"})
+                except Exception:
+                    pass
+
+    @staticmethod
+    def _parse_input_levels_dbfs(lvls: Optional[dict[str, Any]]) -> tuple[Optional[float], Optional[float]]:
+        if not isinstance(lvls, dict):
+            return None, None
+        rms_val: Optional[float] = None
+        peak_val: Optional[float] = None
+
+        raw_rms = lvls.get("rms")
+        if isinstance(raw_rms, list):
+            nums = [float(x) for x in raw_rms if isinstance(x, (int, float))]
+            if nums:
+                rms_val = round(max(nums), 2)
+        elif isinstance(raw_rms, (int, float)):
+            rms_val = round(float(raw_rms), 2)
+
+        raw_peak = lvls.get("peak")
+        if isinstance(raw_peak, list):
+            nums = [float(x) for x in raw_peak if isinstance(x, (int, float))]
+            if nums:
+                peak_val = round(max(nums), 2)
+        else:
+            pk = lvls.get("inputPeakDbfs")
+            if pk is None:
+                pk = lvls.get("peakDbfs")
+            if isinstance(pk, (int, float)):
+                peak_val = round(float(pk), 2)
+
+        return rms_val, peak_val
+
+    async def _ensure_java_io_channels_selected(self) -> None:
+        """Ensure REW Java input/output selector and channel >= 1 are active after device change."""
+        try:
+            in_opts_r = await self._get_with_retry("/audio/java/inputs", retries=0)
+            in_opts = self._extract_device_list(in_opts_r.json()) if in_opts_r.status_code == 200 and in_opts_r.content else []
+            if in_opts:
+                cur_in_r = await self._get_with_retry("/audio/java/input", retries=0)
+                cur_in_val = None
+                if cur_in_r.status_code == 200 and cur_in_r.content:
+                    data = cur_in_r.json()
+                    cur_in_val = data.get("input") if isinstance(data, dict) else (data if isinstance(data, str) else None)
+                if not cur_in_val or cur_in_val not in in_opts:
+                    await self.client.post("/audio/java/input", json={"input": in_opts[0]})
+
+            ch_r = await self._get_with_retry("/audio/java/input-channel", retries=0)
+            if ch_r.status_code == 200 and ch_r.content:
+                ch_data = ch_r.json()
+                ch_val = ch_data.get("channel") if isinstance(ch_data, dict) else ch_data
+                if not isinstance(ch_val, int) or ch_val < 1:
+                    await self.client.post("/audio/java/input-channel", json={"channel": 1})
+        except Exception:
+            pass
+
+        try:
+            out_opts_r = await self._get_with_retry("/audio/java/outputs", retries=0)
+            out_opts = self._extract_device_list(out_opts_r.json()) if out_opts_r.status_code == 200 and out_opts_r.content else []
+            if out_opts:
+                cur_out_r = await self._get_with_retry("/audio/java/output", retries=0)
+                cur_out_val = None
+                if cur_out_r.status_code == 200 and cur_out_r.content:
+                    data = cur_out_r.json()
+                    cur_out_val = data.get("output") if isinstance(data, dict) else (data if isinstance(data, str) else None)
+                if not cur_out_val or cur_out_val not in out_opts:
+                    await self.client.post("/audio/java/output", json={"output": out_opts[0]})
+        except Exception:
+            pass
 
     async def get_input_levels(self) -> Optional[dict[str, Any]]:
         """Query REW's live input peak/headroom telemetry (/input-levels/last-levels, fallback /input-levels)."""
@@ -856,12 +1381,12 @@ class RewApiClient:
         return dict(resp.json())
 
     async def configure_rta_mmm(self, averages: int = 50) -> dict[str, Any]:
-        """Configure REW's RTA for Moving Mic Method (unsmoothed, Spectrum, Forever)."""
+        """Configure REW's RTA for Moving Mic Method (RTA 1/48 octave, 16k FFT, Hann, Forever)."""
         payload = {
-            "mode": "Spectrum",
+            "mode": "RTA 1/48 octave",
             "smoothing": "None",
-            "fftLength": "64k",
-            "window": "Rectangular",
+            "fftLength": "16k",
+            "window": "Hann",
             "averaging": "Forever",
             "stopAt": True,
             "stopAtValue": int(max(10, averages)),
@@ -876,8 +1401,32 @@ class RewApiClient:
                 level="WARN",
             )
             raise RewProRequiredError("Configuring RTA requires REW Pro.", resp.status_code)
+
+        if resp.status_code in (400, 422):
+            try:
+                modes_resp = await self._get_with_retry("/rta/configuration/modes", retries=0)
+                if modes_resp.status_code == 200 and modes_resp.content:
+                    modes_raw = modes_resp.json()
+                    modes_list = [str(m) for m in modes_raw] if isinstance(modes_raw, list) else []
+                    fallback_mode = next(
+                        (m for m in modes_list if "rta 1/48" in m.lower()),
+                        next((m for m in modes_list if "rta 1/24" in m.lower()), None),
+                    )
+                    if fallback_mode and fallback_mode != payload["mode"]:
+                        payload["mode"] = fallback_mode
+                        resp = await self.client.post("/rta/configuration", json=payload)
+                        if _is_pro_error(resp):
+                            raise RewProRequiredError("Configuring RTA requires REW Pro.", resp.status_code)
+            except RewProRequiredError:
+                raise
+            except Exception:
+                pass
+
         resp.raise_for_status()
-        return dict(resp.json()) if resp.content else payload
+        out = dict(resp.json()) if resp.content else dict(payload)
+        out.setdefault("mode", payload["mode"])
+        self._last_rta_fft_length = parse_fft_length(out.get("fftLength") or payload.get("fftLength"))
+        return out
 
     async def run_rta_command(self, command: str) -> dict[str, Any]:
         """Issue an RTA command ('Start', 'Stop', 'Reset averaging', 'Save current', etc.)."""
@@ -892,6 +1441,55 @@ class RewApiClient:
             raise RewProRequiredError(f"RTA command '{command}' requires REW Pro.", resp.status_code)
         resp.raise_for_status()
         return dict(resp.json()) if resp.content else {}
+
+    async def start_pink_noise_generator(
+        self,
+        level_dbfs: float = -20.0,
+        highpass_hz: Optional[float] = None,
+        lowpass_hz: float = 20000.0,
+    ) -> bool:
+        """Select, band-limit, level-set, and play REW's built-in pink noise generator."""
+        try:
+            sig_resp = await self.client.post("/generator/signal", json={"signal": "pinknoise"})
+            if _is_pro_error(sig_resp) or sig_resp.status_code in (401, 402, 403, 404, 405):
+                return False
+            if not (200 <= sig_resp.status_code < 300):
+                return False
+
+            if highpass_hz is not None and float(highpass_hz) > 20.0:
+                cfg_payload: dict[str, Any] = {
+                    "type": "Custom",
+                    "customLowCut": True,
+                    "customLowCutFreq": int(round(highpass_hz)),
+                    "customHighCut": True,
+                    "customHighCutFreq": int(round(lowpass_hz)),
+                    "customFilterOrder": 4,
+                }
+            else:
+                cfg_payload = {"type": "Full range"}
+
+            cfg_resp = await self.client.post("/generator/signals/pinknoise/configuration", json=cfg_payload)
+            if _is_pro_error(cfg_resp) or not (200 <= cfg_resp.status_code < 300):
+                return False
+
+            lvl_resp = await self.client.post(
+                "/generator/level",
+                json={"value": float(min(level_dbfs, -6.0)), "unit": "dBFS"},
+            )
+            if _is_pro_error(lvl_resp) or not (200 <= lvl_resp.status_code < 300):
+                return False
+
+            play_resp = await self.client.post("/generator/command", json={"command": "Play"})
+            return 200 <= play_resp.status_code < 300 and not _is_pro_error(play_resp)
+        except Exception:
+            return False
+
+    async def stop_generator(self) -> None:
+        """Best-effort stop of REW's built-in signal generator."""
+        try:
+            await self.client.post("/generator/command", json={"command": "Stop"})
+        except Exception:
+            pass
 
     async def get_rta_captured_data(self) -> Optional[FrequencyResponseData]:
         """Fetch latest RTA spectrum FR data, or None if REW reports no data yet."""
@@ -917,13 +1515,31 @@ class RewApiClient:
         freq_step_raw = data.get("freqStep", data.get("freqStepHz"))
         freq_step = float(freq_step_raw) if freq_step_raw is not None else None
 
-        freqs = build_frequency_axis(
+        freqs, axis_mode = resolve_rta_frequency_axis(
             count=len(magnitudes),
             start_freq_hz=start_freq,
             ppo=ppo,
             freq_step_hz=freq_step,
+            sample_rate_hz=self._last_sample_rate_hz,
+            fft_length=self._last_rta_fft_length,
         )
         freqs, magnitudes, phases, _ = sanitize_frequency_response(freqs, magnitudes, phases)
+        record_event(
+            "rew_bridge",
+            "rta_captured_meta",
+            {
+                "startFreq": start_freq,
+                "ppo": ppo,
+                "freqStep": freq_step,
+                "axis_mode": axis_mode,
+                "unit": str(data.get("unit") or "SPL"),
+                "smoothing": str(data.get("smoothing") or "None"),
+                "totalSamplesProcessed": data.get("totalSamplesProcessed"),
+                "points": len(freqs),
+                "f_min": round(float(freqs[0]), 3) if freqs else None,
+                "f_max": round(float(freqs[-1]), 2) if freqs else None,
+            },
+        )
         return FrequencyResponseData(
             frequencies_hz=freqs,
             magnitude_db=magnitudes,

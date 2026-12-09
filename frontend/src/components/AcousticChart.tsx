@@ -1,3 +1,4 @@
+import { useState } from "react";
 import {
   CrossoverPlotData,
   NullMaskZone,
@@ -6,6 +7,14 @@ import {
   TargetCurveSpec,
   TracePlotData,
 } from "../api/client";
+
+export interface AcousticChartSeries {
+  id: string;
+  label: string;
+  color: string;
+  frequencies_hz: number[];
+  magnitude_db: number[];
+}
 
 interface Props {
   plot: TracePlotData | null;
@@ -20,6 +29,7 @@ interface Props {
     | "target_compare"
     | "phase_sum"
     | "pair_targets";
+  series?: AcousticChartSeries[];
   markerHz?: number;
   targetDb?: number[];
   unshiftedTargetDb?: number[];
@@ -47,6 +57,63 @@ interface Props {
 }
 
 const PAIR_COLORS = ["#f5f7fa", "#e5a93b", "#7ee2b8", "#7aa2f7", "#ff8ca0"];
+
+function filterAudiblePoints(
+  freqs: number[],
+  mags: number[]
+): Array<{ f: number; db: number }> {
+  const out: Array<{ f: number; db: number }> = [];
+  const n = Math.min(freqs.length, mags.length);
+  for (let i = 0; i < n; i++) {
+    const f = freqs[i];
+    const db = mags[i];
+    if (Number.isFinite(f) && Number.isFinite(db) && f >= 20 && f <= 20000) {
+      out.push({ f, db });
+    }
+  }
+  if (out.length > 0) return out;
+  for (let i = 0; i < n; i++) {
+    const f = freqs[i];
+    const db = mags[i];
+    if (Number.isFinite(f) && Number.isFinite(db)) {
+      out.push({ f, db });
+    }
+  }
+  return out;
+}
+
+function computeAutoYAxis(values: number[]): {
+  minDb: number;
+  maxDb: number;
+  spanDb: number;
+  ticks: number[];
+} {
+  const finite = values.filter((v) => Number.isFinite(v));
+  if (finite.length === 0) {
+    return { minDb: 15, maxDb: 85, spanDb: 70, ticks: [20, 30, 40, 50, 60, 70, 80] };
+  }
+  let rawMin = finite[0];
+  let rawMax = finite[0];
+  for (let i = 1; i < finite.length; i++) {
+    if (finite[i] < rawMin) rawMin = finite[i];
+    if (finite[i] > rawMax) rawMax = finite[i];
+  }
+  let minDb = Math.floor((rawMin - 5) / 5) * 5;
+  let maxDb = Math.ceil((rawMax + 5) / 5) * 5;
+  if (maxDb - minDb < 15) {
+    const mid = Math.round((minDb + maxDb) / 10) * 5;
+    minDb = mid - 10;
+    maxDb = mid + 10;
+  }
+  const spanDb = Math.max(15, maxDb - minDb);
+  const step = spanDb <= 35 ? 5 : spanDb <= 75 ? 10 : 20;
+  const ticks: number[] = [];
+  const firstTick = Math.ceil(minDb / step) * step;
+  for (let t = firstTick; t <= maxDb; t += step) {
+    ticks.push(t);
+  }
+  return { minDb, maxDb, spanDb, ticks };
+}
 
 function interpLogFreq(freqs: number[], values: number[], targetHz: number): number {
   if (!freqs.length || !values.length) return 0;
@@ -137,6 +204,7 @@ export function TargetCurveSparkline({ curve, active }: { curve: TargetCurveSpec
 export function AcousticChart({
   plot,
   mode,
+  series = [],
   markerHz,
   targetDb,
   unshiftedTargetDb,
@@ -155,6 +223,16 @@ export function AcousticChart({
   pairTargets,
   sumSeries,
 }: Props) {
+  const [hoveredRefIdx, setHoveredRefIdx] = useState<number | null>(null);
+  const [etcHoverPt, setEtcHoverPt] = useState<{
+    time_ms: number;
+    level_db: number;
+    distance_delta_cm: number;
+    distance_delta_in: number;
+    x: number;
+    y: number;
+  } | null>(null);
+
   const hasEqOverlay = Boolean(freqsOverrideHz?.length && rawOverrideDb?.length);
   const hasTargetOnly = mode === "fr" && Boolean(freqsOverrideHz?.length && targetDb?.length);
   const hasPhaseDelta = Boolean(freqsOverrideHz?.length && phaseDeltaBefore?.length);
@@ -163,7 +241,8 @@ export function AcousticChart({
     (mode === "target_compare" && targetCurves.length > 0) ||
     (mode === "pair_targets" && Boolean(pairTargets?.pairs?.length)) ||
     (mode === "phase_sum" && Boolean(sumSeries?.freqsHz?.length)) ||
-    (mode === "snr" && Boolean(plot?.fr || ambientPlot?.fr));
+    (mode === "snr" && Boolean(series.length > 0 || plot?.fr || ambientPlot?.fr)) ||
+    (mode === "fr" && series.length > 0);
 
   if (!plot && !hasEqOverlay && !hasTargetOnly && !hasPhaseDelta && !hasSpecial) {
     return (
@@ -195,7 +274,98 @@ export function AcousticChart({
     </g>
   ));
 
-  if ((mode === "fr" || mode === "delta") && (hasEqOverlay || hasTargetOnly || plot?.fr)) {
+  const PAD_LEFT = 48;
+  const PAD_RIGHT = 16;
+  const PAD_TOP = 26;
+  const PAD_BOTTOM = 26;
+  const xOfWide = (f: number) =>
+    PAD_LEFT + ((Math.log10(Math.max(20, Math.min(20000, f))) - Math.log10(20)) / 3) * (W - PAD_LEFT - PAD_RIGHT);
+  const freqGridWide = [20, 50, 100, 200, 500, 1000, 2000, 5000, 10000, 20000].map((hz) => (
+    <g key={`wg-${hz}`}>
+      <line x1={xOfWide(hz)} y1={PAD_TOP} x2={xOfWide(hz)} y2={H - PAD_BOTTOM} stroke="#1b1f26" strokeDasharray="2 3" />
+      <text
+        x={xOfWide(hz)}
+        y={H - 9}
+        fill="#6c7480"
+        fontSize="10"
+        fontFamily="Cascadia Mono, Consolas, monospace"
+        textAnchor="middle"
+      >
+        {hz >= 1000 ? `${hz / 1000}k` : hz}
+      </text>
+    </g>
+  ));
+  const renderDbAxis = (ticks: number[], yOfWide: (db: number) => number) => (
+    <>
+      {ticks.map((db) => (
+        <g key={`y-${db}`}>
+          <line
+            x1={PAD_LEFT}
+            y1={yOfWide(db)}
+            x2={W - PAD_RIGHT}
+            y2={yOfWide(db)}
+            stroke="rgba(255,255,255,0.06)"
+            strokeDasharray="2 3"
+          />
+          <text
+            x={PAD_LEFT - 6}
+            y={yOfWide(db) + 3}
+            fill="#8b94a3"
+            fontSize="9.5"
+            fontFamily="Cascadia Mono, Consolas, monospace"
+            textAnchor="end"
+          >
+            {db} dB
+          </text>
+        </g>
+      ))}
+      <line x1={PAD_LEFT} y1={PAD_TOP} x2={PAD_LEFT} y2={H - PAD_BOTTOM} stroke="rgba(255,255,255,0.12)" />
+    </>
+  );
+
+  if ((mode === "fr" || mode === "delta") && (hasEqOverlay || hasTargetOnly || plot?.fr || series.length > 0)) {
+    const useWideLayout = mode === "fr" && series.length > 0 && !hasEqOverlay && !hasTargetOnly;
+    if (useWideLayout) {
+      const seriesPoints = series.map((s) => ({
+        ...s,
+        ptsArr: filterAudiblePoints(s.frequencies_hz, s.magnitude_db),
+      }));
+      const allY = seriesPoints.flatMap((s) => s.ptsArr.map((p) => p.db));
+      const { minDb, maxDb, spanDb, ticks } = computeAutoYAxis(allY);
+      const yOfWide = (db: number) =>
+        H - PAD_BOTTOM - ((db - minDb) / spanDb) * (H - PAD_TOP - PAD_BOTTOM);
+
+      return (
+        <div className="chart-box">
+          <svg viewBox={`0 0 ${W} ${H}`} style={{ width: "100%", height: "auto" }}>
+            {renderDbAxis(ticks, yOfWide)}
+            {freqGridWide}
+            {seriesPoints.map((s) => {
+              const pts = s.ptsArr
+                .map((p) => `${xOfWide(p.f).toFixed(1)},${yOfWide(p.db).toFixed(1)}`)
+                .join(" ");
+              return (
+                <polyline
+                  key={s.id}
+                  fill="none"
+                  stroke={s.color}
+                  strokeWidth={seriesPoints.length === 1 ? "2.3" : "2.0"}
+                  strokeLinecap="round"
+                  strokeLinejoin="round"
+                  points={pts}
+                />
+              );
+            })}
+            <text x={PAD_LEFT} y={16} fill="#e4e8ee" fontSize="11" fontFamily="Cascadia Mono, Consolas, monospace">
+              {seriesPoints.length === 1
+                ? `${seriesPoints[0].label} Raw FR (${minDb}..${maxDb} dB SPL)`
+                : `Raw Frequency Response — ${seriesPoints.length} Speakers (${minDb}..${maxDb} dB SPL)`}
+            </text>
+          </svg>
+        </div>
+      );
+    }
+
     const frequencies_hz = freqsOverrideHz ?? plot!.fr!.frequencies_hz;
     const magnitude_db = rawOverrideDb ?? plot?.fr?.magnitude_db ?? null;
     const oppResampled =
@@ -464,7 +634,237 @@ export function AcousticChart({
   }
 
   if (mode === "impulse" && plot?.impulse) {
-    const { times_ms, samples, peak_time_ms } = plot.impulse;
+    const {
+      times_ms,
+      samples,
+      peak_time_ms,
+      polarity = "+",
+      distance_cm,
+      distance_in,
+      etc_times_ms,
+      etc_db,
+      early_reflections = [],
+    } = plot.impulse;
+    const hasEtc = Boolean(etc_times_ms?.length && etc_db?.length);
+
+    if (hasEtc) {
+      const tArr = etc_times_ms!;
+      const dbArr = etc_db!;
+      const maxMs = 15.0;
+      const xMs = (t: number) =>
+        PAD_LEFT + (Math.max(0, Math.min(maxMs, t)) / maxMs) * (W - PAD_LEFT - PAD_RIGHT);
+      const yDb = (db: number) =>
+        H - PAD_BOTTOM - ((Math.max(-40, Math.min(0, db)) - -40) / 40) * (H - PAD_TOP - PAD_BOTTOM);
+
+      const etcPts = tArr.map((t, i) => `${xMs(t).toFixed(1)},${yDb(dbArr[i]).toFixed(1)}`).join(" ");
+      const effDistCm = distance_cm ?? Math.round(Math.max(0, peak_time_ms) * 34.3 * 10) / 10;
+      const effDistIn = distance_in ?? Math.round((effDistCm / 2.54) * 10) / 10;
+
+      const activeHoveredRef =
+        hoveredRefIdx !== null && early_reflections[hoveredRefIdx] ? early_reflections[hoveredRefIdx] : null;
+      const tooltipData = activeHoveredRef
+        ? {
+            time_ms: activeHoveredRef.time_ms,
+            level_db: activeHoveredRef.level_db,
+            distance_delta_cm:
+              activeHoveredRef.distance_delta_cm ?? Math.round(activeHoveredRef.time_ms * 34.3 * 10) / 10,
+            distance_delta_in:
+              activeHoveredRef.distance_delta_in ??
+              Math.round(((activeHoveredRef.distance_delta_cm ?? activeHoveredRef.time_ms * 34.3) / 2.54) * 10) / 10,
+            x: xMs(activeHoveredRef.time_ms),
+            y: yDb(activeHoveredRef.level_db),
+          }
+        : etcHoverPt;
+
+      const handleEtcMouseMove = (e: React.MouseEvent<SVGSVGElement>) => {
+        if (!tArr.length) return;
+        const rect = e.currentTarget.getBoundingClientRect();
+        if (rect.width <= 0) return;
+        const svgX = ((e.clientX - rect.left) / rect.width) * W;
+        const clampedX = Math.max(PAD_LEFT, Math.min(W - PAD_RIGHT, svgX));
+        const targetMs = ((clampedX - PAD_LEFT) / (W - PAD_LEFT - PAD_RIGHT)) * maxMs;
+        let bestIdx = 0;
+        let bestDiff = Math.abs(tArr[0] - targetMs);
+        for (let i = 1; i < tArr.length; i++) {
+          const d = Math.abs(tArr[i] - targetMs);
+          if (d < bestDiff) {
+            bestDiff = d;
+            bestIdx = i;
+          }
+        }
+        const tm = tArr[bestIdx];
+        const lvl = dbArr[bestIdx];
+        const dCm = Math.round(tm * 34.3 * 10) / 10;
+        const dIn = Math.round((dCm / 2.54) * 10) / 10;
+        setEtcHoverPt({
+          time_ms: tm,
+          level_db: lvl,
+          distance_delta_cm: dCm,
+          distance_delta_in: dIn,
+          x: xMs(tm),
+          y: yDb(lvl),
+        });
+      };
+
+      return (
+        <div className="chart-box">
+          <svg
+            viewBox={`0 0 ${W} ${H}`}
+            style={{ width: "100%", height: "auto" }}
+            onMouseMove={handleEtcMouseMove}
+            onMouseLeave={() => {
+              setEtcHoverPt(null);
+              setHoveredRefIdx(null);
+            }}
+          >
+            {[0, -10, -20, -30, -40].map((db) => {
+              const isThresh = db === -10 || db === -20;
+              return (
+                <g key={`etc-y-${db}`}>
+                  <line
+                    x1={PAD_LEFT}
+                    y1={yDb(db)}
+                    x2={W - PAD_RIGHT}
+                    y2={yDb(db)}
+                    stroke={db === -10 ? "rgba(229, 169, 59, 0.35)" : isThresh ? "rgba(148, 163, 184, 0.28)" : "rgba(255,255,255,0.06)"}
+                    strokeDasharray={isThresh ? "4 3" : "2 3"}
+                  />
+                  <text
+                    x={PAD_LEFT - 6}
+                    y={yDb(db) + 3}
+                    fill="#8b94a3"
+                    fontSize="9.5"
+                    fontFamily="Cascadia Mono, Consolas, monospace"
+                    textAnchor="end"
+                  >
+                    {db} dB
+                  </text>
+                </g>
+              );
+            })}
+            {[0, 2, 4, 6, 8, 10, 12, 15].map((ms) => (
+              <g key={`etc-x-${ms}`}>
+                <line x1={xMs(ms)} y1={PAD_TOP} x2={xMs(ms)} y2={H - PAD_BOTTOM} stroke="#1b1f26" strokeDasharray="2 3" />
+                <text
+                  x={xMs(ms)}
+                  y={H - 9}
+                  fill="#6c7480"
+                  fontSize="10"
+                  fontFamily="Cascadia Mono, Consolas, monospace"
+                  textAnchor="middle"
+                >
+                  {ms}ms
+                </text>
+              </g>
+            ))}
+            <line x1={PAD_LEFT} y1={PAD_TOP} x2={PAD_LEFT} y2={H - PAD_BOTTOM} stroke="rgba(255,255,255,0.12)" />
+            <polyline fill="none" stroke="#5ce1e6" strokeWidth="2.1" strokeLinejoin="round" points={etcPts} />
+            <circle cx={xMs(0)} cy={yDb(0)} r={4} fill="#7ee2b8" stroke="#090a0c" strokeWidth="1.2" />
+            {early_reflections.map((rf, idx) => {
+              const isHovered = hoveredRefIdx === idx;
+              return (
+                <circle
+                  key={`ref-${idx}`}
+                  cx={xMs(rf.time_ms)}
+                  cy={yDb(rf.level_db)}
+                  r={isHovered ? 5.2 : 3.0}
+                  fill="#e5a93b"
+                  fillOpacity={isHovered ? 1 : 0.65}
+                  stroke="#090a0c"
+                  strokeWidth="1.1"
+                  style={{ cursor: "pointer" }}
+                  onMouseEnter={() => setHoveredRefIdx(idx)}
+                  onMouseLeave={() => setHoveredRefIdx((prev) => (prev === idx ? null : prev))}
+                />
+              );
+            })}
+            {tooltipData && (
+              <g pointerEvents="none">
+                <line
+                  x1={tooltipData.x}
+                  y1={PAD_TOP}
+                  x2={tooltipData.x}
+                  y2={H - PAD_BOTTOM}
+                  stroke="rgba(229, 169, 59, 0.35)"
+                  strokeDasharray="2 2"
+                />
+                <circle cx={tooltipData.x} cy={tooltipData.y} r={4.5} fill="#e5a93b" stroke="#090a0c" strokeWidth="1.2" />
+                {(() => {
+                  const boxW = 204;
+                  const boxH = 22;
+                  const boxX = tooltipData.x > W - boxW - 24 ? tooltipData.x - boxW - 8 : tooltipData.x + 8;
+                  const boxY = Math.max(PAD_TOP + 2, tooltipData.y - boxH - 6);
+                  return (
+                    <>
+                      <rect
+                        x={boxX}
+                        y={boxY}
+                        width={boxW}
+                        height={boxH}
+                        rx={4}
+                        fill="rgba(12, 15, 22, 0.94)"
+                        stroke="rgba(229, 169, 59, 0.55)"
+                      />
+                      <text
+                        x={boxX + 8}
+                        y={boxY + 14.5}
+                        fill="#f5f7fa"
+                        fontSize="9.5"
+                        fontFamily="Cascadia Mono, Consolas, monospace"
+                      >
+                        +{tooltipData.time_ms.toFixed(2)}ms · {tooltipData.level_db.toFixed(1)}dB · +{tooltipData.distance_delta_cm}cm ({tooltipData.distance_delta_in}&quot;)
+                      </text>
+                    </>
+                  );
+                })()}
+              </g>
+            )}
+            <text x={PAD_LEFT} y={16} fill="#e4e8ee" fontSize="11" fontFamily="Cascadia Mono, Consolas, monospace">
+              Energy-Time Curve (ETC 0–15 ms) | Peak {peak_time_ms.toFixed(2)} ms ({effDistCm} cm / {effDistIn} in) · Pol {polarity}
+            </text>
+          </svg>
+          <div
+            className="row"
+            style={{
+              gap: "0.5rem",
+              flexWrap: "wrap",
+              alignItems: "center",
+              fontSize: "0.75rem",
+              padding: "0.25rem 0.5rem 0.1rem",
+              borderTop: "1px solid rgba(255,255,255,0.06)",
+              marginTop: "0.2rem",
+            }}
+          >
+            <span className="badge ok">
+              Direct Arrival: {peak_time_ms.toFixed(2)} ms ({effDistCm} cm / {effDistIn} in)
+            </span>
+            <span className="badge info">Polarity: {polarity}</span>
+            {early_reflections.length > 0 ? (
+              early_reflections.map((rf, idx) => {
+                const dIn = rf.distance_delta_in ?? Math.round((rf.distance_delta_cm / 2.54) * 10) / 10;
+                return (
+                  <span
+                    key={`refb-${idx}`}
+                    className="badge warn"
+                    style={{
+                      cursor: "pointer",
+                      outline: hoveredRefIdx === idx ? "1px solid #e5a93b" : undefined,
+                    }}
+                    onMouseEnter={() => setHoveredRefIdx(idx)}
+                    onMouseLeave={() => setHoveredRefIdx((prev) => (prev === idx ? null : prev))}
+                  >
+                    Reflection +{rf.time_ms.toFixed(1)} ms ({rf.level_db.toFixed(1)} dB · +{rf.distance_delta_cm} cm / {dIn} in)
+                  </span>
+                );
+              })
+            ) : (
+              <span className="badge ok">No strong reflections &gt; -15 dB (0.10–10 ms)</span>
+            )}
+          </div>
+        </div>
+      );
+    }
+
     const minT = times_ms[0] ?? 0;
     const maxT = times_ms[times_ms.length - 1] ?? 1;
     const maxAmp = Math.max(1, ...samples.map((s) => Math.abs(s)));
@@ -485,30 +885,68 @@ export function AcousticChart({
     );
   }
 
-  if (mode === "snr" && (plot?.fr || ambientPlot?.fr)) {
-    const active = plot?.fr;
-    const amb = ambientPlot?.fr;
-    const allY = [...(active?.magnitude_db || []), ...(amb?.magnitude_db || [])];
-    const minDb = Math.floor(Math.min(...allY, 15) / 5) * 5;
-    const maxDb = Math.ceil(Math.max(...allY, 85) / 5) * 5 + 2;
-    const spanDb = Math.max(10, maxDb - minDb);
-    const yOf = (db: number) => H - PAD - ((db - minDb) / spanDb) * (H - 2 * PAD);
-    const ambPts = amb
-      ? amb.frequencies_hz.map((f, i) => `${xOf(f).toFixed(1)},${yOf(amb.magnitude_db[i]).toFixed(1)}`).join(" ")
-      : null;
-    const actPts = active
-      ? active.frequencies_hz.map((f, i) => `${xOf(f).toFixed(1)},${yOf(active.magnitude_db[i]).toFixed(1)}`).join(" ")
+  if (mode === "snr" && (series.length > 0 || plot?.fr || ambientPlot?.fr)) {
+    const activeSeries =
+      series.length > 0
+        ? series
+        : plot?.fr
+        ? [
+            {
+              id: "active",
+              label: "Active MMM",
+              color: "#f5f7fa",
+              frequencies_hz: plot.fr.frequencies_hz,
+              magnitude_db: plot.fr.magnitude_db,
+            },
+          ]
+        : [];
+    const ambPtsArr = ambientPlot?.fr
+      ? filterAudiblePoints(ambientPlot.fr.frequencies_hz, ambientPlot.fr.magnitude_db)
+      : [];
+    const seriesPtsArr = activeSeries.map((s) => ({
+      ...s,
+      ptsArr: filterAudiblePoints(s.frequencies_hz, s.magnitude_db),
+    }));
+    const allY = [
+      ...ambPtsArr.map((p) => p.db),
+      ...seriesPtsArr.flatMap((s) => s.ptsArr.map((p) => p.db)),
+    ];
+    const { minDb, maxDb, spanDb, ticks } = computeAutoYAxis(allY);
+    const yOfWide = (db: number) =>
+      H - PAD_BOTTOM - ((db - minDb) / spanDb) * (H - PAD_TOP - PAD_BOTTOM);
+    const ambPts = ambPtsArr.length
+      ? ambPtsArr.map((p) => `${xOfWide(p.f).toFixed(1)},${yOfWide(p.db).toFixed(1)}`).join(" ")
       : null;
 
     return (
       <div className="chart-box">
         <svg viewBox={`0 0 ${W} ${H}`} style={{ width: "100%", height: "auto" }}>
-          {freqGrid}
+          {renderDbAxis(ticks, yOfWide)}
+          {freqGridWide}
           {ambPts && <polyline fill="none" stroke="#6c7480" strokeWidth="1.6" strokeDasharray="4 3" points={ambPts} />}
-          {actPts && <polyline fill="none" stroke="#f5f7fa" strokeWidth="2.2" points={actPts} />}
-          <text x={PAD} y={18} fill="#e4e8ee" fontSize="11" fontFamily="Cascadia Mono, Consolas, monospace">
-            {actPts && ambPts
-              ? `Active MMM (White) vs Cabin Noise Floor (Dashed) | ${minDb}..${maxDb} dB`
+          {seriesPtsArr.map((s) => {
+            const pts = s.ptsArr
+              .map((p) => `${xOfWide(p.f).toFixed(1)},${yOfWide(p.db).toFixed(1)}`)
+              .join(" ");
+            return (
+              <polyline
+                key={s.id}
+                fill="none"
+                stroke={s.color}
+                strokeWidth={seriesPtsArr.length === 1 ? "2.3" : "2.0"}
+                strokeLinecap="round"
+                strokeLinejoin="round"
+                points={pts}
+              />
+            );
+          })}
+          <text x={PAD_LEFT} y={16} fill="#e4e8ee" fontSize="11" fontFamily="Cascadia Mono, Consolas, monospace">
+            {seriesPtsArr.length > 1 && ambPts
+              ? `Measured MMM (${seriesPtsArr.length} Speakers) vs Cabin Noise Floor (Dashed) | ${minDb}..${maxDb} dB`
+              : seriesPtsArr.length === 1 && ambPts
+              ? `${seriesPtsArr[0].label} vs Cabin Noise Floor (Dashed) | ${minDb}..${maxDb} dB`
+              : seriesPtsArr.length > 0
+              ? `${seriesPtsArr.length === 1 ? seriesPtsArr[0].label : `${seriesPtsArr.length} Speakers`} MMM (${minDb}..${maxDb} dB SPL)`
               : `Silent Cabin Ambient Floor (${minDb}..${maxDb} dB)`}
           </text>
         </svg>

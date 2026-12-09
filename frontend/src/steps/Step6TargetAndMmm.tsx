@@ -15,6 +15,7 @@ import { ChannelMutePrompt, isFastModeEnabled, MutePromptTarget } from "../compo
 import { DetailFlap, InfoTip } from "../components/Disclosure";
 import { ManualDspCard } from "../components/ManualDspCard";
 import { StepShell } from "../components/StepShell";
+import { SweepLevelBanner } from "../components/SweepLevelBanner";
 import { VisualGuide } from "../components/VisualGuide";
 
 interface Props {
@@ -59,6 +60,11 @@ export function Step6TargetAndMmm({ session, useMock, onSessionUpdate, onNext }:
   const [plotsByCh, setPlotsByCh] = useState<Record<string, TracePlotData>>({});
   const [measuringId, setMeasuringId] = useState<string | null>(null);
   const [snrResult, setSnrResult] = useState<SnrCheckResult | null>(null);
+  const [sweepLevelAlert, setSweepLevelAlert] = useState<{
+    warning: string;
+    action: "turn_up" | "turn_down" | null;
+    channelId: string;
+  } | null>(null);
   const [safetyWarnings, setSafetyWarnings] = useState<string[]>([]);
   const [rewFreeChecklist, setRewFreeChecklist] = useState<string | null>(null);
   const [lpfCard, setLpfCard] = useState<DspInstructionCard | null>(null);
@@ -134,6 +140,7 @@ export function Step6TargetAndMmm({ session, useMock, onSessionUpdate, onNext }:
 
   const executeMmmCapture = async (channelId: string) => {
     setErr(null);
+    setSweepLevelAlert(null);
     setMeasuringId(channelId);
     setSelectedChannelId(channelId);
     try {
@@ -144,6 +151,13 @@ export function Step6TargetAndMmm({ session, useMock, onSessionUpdate, onNext }:
         use_mock: useMock,
       });
       setSnrResult(res.snr_check || null);
+      if (res.sweep_level_warning) {
+        setSweepLevelAlert({
+          warning: res.sweep_level_warning,
+          action: res.recommended_volume_action ?? null,
+          channelId,
+        });
+      }
       if (res.rew_free_manual_rta_required && res.rew_free_rta_checklist) {
         setRewFreeChecklist(res.rew_free_rta_checklist);
       }
@@ -292,7 +306,13 @@ export function Step6TargetAndMmm({ session, useMock, onSessionUpdate, onNext }:
       >
         {err && <div className="banner danger">{err}</div>}
         {rewFreeChecklist && <div className="banner warn">{rewFreeChecklist}</div>}
-        {snrResult?.warning && <div className="banner warn">{snrResult.warning}</div>}
+        {!sweepLevelAlert?.warning && snrResult?.warning && <div className="banner warn">{snrResult.warning}</div>}
+        <SweepLevelBanner
+          warning={sweepLevelAlert?.warning}
+          action={sweepLevelAlert?.action}
+          busy={measuringId !== null}
+          onResweep={sweepLevelAlert ? () => executeMmmCapture(sweepLevelAlert.channelId) : undefined}
+        />
         {safetyWarnings.map((w, i) => (
           <div key={`s6-sw-${i}`} className="banner warn">
             <strong>Sweep Safety Check:</strong> {w}

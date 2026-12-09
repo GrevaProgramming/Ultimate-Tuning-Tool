@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import asyncio
+import inspect
 import os
 import re
 import shutil
@@ -13,8 +14,9 @@ from typing import Optional
 
 import httpx
 
-from backend.config import AppConfig, REW_DOWNLOAD_URL, save_config
-from backend.rew_bridge.models import MIN_REW_API_VERSION, RewDetectionStatus
+from backend.config import AppConfig, REW_DOWNLOAD_URL, TriggerMode, save_config
+from backend.rew_bridge.models import MIN_REW_API_VERSION, RewDetectionStatus, is_loopback_url
+from backend.rew_bridge.version_guard import evaluate_rew_version
 
 
 class RewNotFoundError(FileNotFoundError):
@@ -47,6 +49,14 @@ def _clean_child_env() -> dict[str, str]:
 
     for var in ("LD_LIBRARY_PATH", "_MEIPASS", "_MEIPASS2"):
         env.pop(var, None)
+
+    no_proxy_raw = env.get("NO_PROXY") or env.get("no_proxy") or ""
+    items = [item.strip() for item in no_proxy_raw.split(",") if item.strip()]
+    for host in ("127.0.0.1", "localhost", "::1"):
+        if host not in items:
+            items.append(host)
+    env["NO_PROXY"] = ",".join(items)
+    env["no_proxy"] = env["NO_PROXY"]
     return env
 
 
@@ -199,7 +209,12 @@ async def probe_rew_api(
 ) -> tuple[bool, Optional[str]]:
     """Check if REW's REST API is responding and return (reachable, version)."""
     try:
-        async with httpx.AsyncClient(base_url=base_url, timeout=timeout, transport=transport) as client:
+        async with httpx.AsyncClient(
+            base_url=base_url,
+            timeout=timeout,
+            transport=transport,
+            trust_env=not is_loopback_url(base_url),
+        ) as client:
             resp = await client.get("/version")
             if resp.status_code == 200:
                 data = resp.json()
@@ -208,6 +223,35 @@ async def probe_rew_api(
     except Exception:
         pass
     return False, None
+
+
+async def probe_rew_application_details(
+    base_url: str,
+    timeout: float = 1.5,
+    transport: Optional[httpx.AsyncBaseTransport] = None,
+) -> tuple[Optional[str], Optional[bool]]:
+    """Best-effort query of /application for detailed REW version and Pro license status."""
+    try:
+        async with httpx.AsyncClient(
+            base_url=base_url,
+            timeout=timeout,
+            transport=transport,
+            trust_env=not is_loopback_url(base_url),
+        ) as client:
+            resp = await client.get("/application")
+            if resp.status_code == 200 and resp.content:
+                data = resp.json()
+                if isinstance(data, dict):
+                    ver = data.get("version") or data.get("rewVersion") or data.get("appVersion")
+                    pro_val = None
+                    for key in ("pro", "proLicensed", "isPro", "proUpgrade", "licensed"):
+                        if key in data and isinstance(data[key], bool):
+                            pro_val = data[key]
+                            break
+                    return (str(ver).strip() if ver else None), pro_val
+    except Exception:
+        pass
+    return None, None
 
 
 async def wait_for_rew_api(
@@ -241,9 +285,20 @@ async def check_rew_status(
     installed_version = get_windows_exe_version(exe_path) if exe_path else None
     probe_url = "http://rew.sim" if transport is not None else config.rew_base_url
     reachable, api_version = await probe_rew_api(probe_url, transport=transport)
+    pro_detected: Optional[bool] = config.rew_pro_detected
+    if reachable:
+        app_ver, app_pro = await probe_rew_application_details(probe_url, transport=transport)
+        if app_ver and (not api_version or "beta" in app_ver.lower()):
+            api_version = app_ver
+        if app_pro is not None:
+            pro_detected = app_pro
+            if persist_if_discovered and config.rew_pro_detected != app_pro:
+                config.rew_pro_detected = app_pro
+                save_config(config)
 
     effective_version = api_version or installed_version
     api_supported = True if reachable else is_api_version_supported(effective_version)
+    ver_eval = evaluate_rew_version(effective_version, config.dismissed_rew_version)
 
     prompt_message = None
     if not exe_path and not reachable:
@@ -266,15 +321,143 @@ async def check_rew_status(
         api_reachable=reachable,
         api_url=probe_url,
         rew_version=api_version,
+        pro_license_detected=pro_detected,
+        verified_rew_version=ver_eval.verified_version,
+        version_mismatch=ver_eval.mismatch,
+        version_warning=ver_eval.warning,
+        version_warning_dismissed=ver_eval.dismissed,
         download_url=REW_DOWNLOAD_URL,
         prompt_message=prompt_message,
     )
 
 
+def prepare_rew_registry_before_launch(reg_module: Optional[object] = None) -> dict[str, bool]:
+    """Ensure REW Windows Java Preferences suppress update popups, maximize state, and low input gain before launch."""
+    changes = {"checkforupdates": False, "lastinputlevel": False, "framestate": False}
+    if reg_module is None and os.name != "nt":
+        return changes
+    try:
+        if reg_module is None:
+            import winreg as reg
+        else:
+            reg = reg_module  # type: ignore[assignment]
+
+        with reg.CreateKeyEx(  # type: ignore[attr-defined]
+            reg.HKEY_CURRENT_USER,  # type: ignore[attr-defined]
+            r"Software\JavaSoft\Prefs\room eq wizard",
+            0,
+            reg.KEY_READ | reg.KEY_SET_VALUE,  # type: ignore[attr-defined]
+        ) as key:
+            def _read_str(name: str) -> Optional[str]:
+                try:
+                    val, _ = reg.QueryValueEx(key, name)  # type: ignore[attr-defined]
+                    return str(val).strip()
+                except OSError:
+                    return None
+
+            if (_read_str("checkforupdates") or "").lower() != "false":
+                reg.SetValueEx(key, "checkforupdates", 0, reg.REG_SZ, "false")  # type: ignore[attr-defined]
+                changes["checkforupdates"] = True
+
+            raw_lvl = _read_str("lastinputlevel")
+            need_lvl_fix = raw_lvl is None
+            if raw_lvl is not None:
+                try:
+                    lvl_num = float(raw_lvl.replace("/", ""))
+                    need_lvl_fix = lvl_num < 0.8
+                except ValueError:
+                    need_lvl_fix = True
+            if need_lvl_fix:
+                reg.SetValueEx(key, "lastinputlevel", 0, reg.REG_SZ, "1.0")  # type: ignore[attr-defined]
+                changes["lastinputlevel"] = True
+
+            raw_frame = _read_str("framestate")
+            if raw_frame is not None and raw_frame != "0":
+                reg.SetValueEx(key, "framestate", 0, reg.REG_SZ, "0")  # type: ignore[attr-defined]
+                changes["framestate"] = True
+    except Exception:
+        pass
+    return changes
+
+
+def _disable_rew_startup_update_check_if_present() -> bool:
+    """Backwards-compatible helper that prepares REW registry prefs before launch."""
+    res = prepare_rew_registry_before_launch()
+    return any(res.values())
+
+
+_startup_watcher_task: Optional[asyncio.Task[None]] = None
+
+
+async def _watch_rew_startup_dialogs(
+    caller_hwnd: Optional[int],
+    duration_s: float = 5.0,
+    interval_s: float = 1.0,
+    check_fn: Optional[object] = None,
+) -> None:
+    """Poll briefly in the background after launch so delayed Update popups are dismissed cleanly."""
+    steps = max(1, int(round(max(0.1, duration_s) / max(0.05, interval_s))))
+    for _ in range(steps):
+        await asyncio.sleep(max(0.02, interval_s))
+        try:
+            if check_fn is not None:
+                if inspect.iscoroutinefunction(check_fn):
+                    await check_fn(caller_hwnd)  # type: ignore[misc]
+                else:
+                    res = await asyncio.to_thread(check_fn, caller_hwnd)  # type: ignore[arg-type]
+                    if asyncio.iscoroutine(res):
+                        await res
+            else:
+                from backend.rew_bridge.automation import finalize_rew_startup_window
+
+                # Never yank focus back to UTT during background startup dialog polling.
+                await asyncio.to_thread(finalize_rew_startup_window, None, restore_caller=False)
+        except asyncio.CancelledError:
+            raise
+        except Exception:
+            pass
+
+
+def schedule_rew_startup_watcher(
+    caller_hwnd: Optional[int],
+    duration_s: float = 5.0,
+    interval_s: float = 1.0,
+    check_fn: Optional[object] = None,
+) -> asyncio.Task[None]:
+    """Cancel any prior REW startup dialog watcher, start a new one, and clear its reference on finish."""
+    global _startup_watcher_task
+    prev = _startup_watcher_task
+    if prev is not None and not prev.done():
+        prev.cancel()
+
+    task: asyncio.Task[None] = asyncio.create_task(
+        _watch_rew_startup_dialogs(
+            caller_hwnd=caller_hwnd,
+            duration_s=duration_s,
+            interval_s=interval_s,
+            check_fn=check_fn,
+        )
+    )
+    _startup_watcher_task = task
+
+    def _on_done(done_task: asyncio.Task[None]) -> None:
+        global _startup_watcher_task
+        if _startup_watcher_task is done_task:
+            _startup_watcher_task = None
+        if not done_task.cancelled():
+            try:
+                done_task.exception()
+            except Exception:
+                pass
+
+    task.add_done_callback(_on_done)
+    return task
+
+
 async def ensure_rew_running(
     config: AppConfig,
     launch_if_needed: bool = True,
-    startup_timeout_seconds: float = 40.0,
+    startup_timeout_seconds: float = 60.0,
     transport: Optional[httpx.AsyncBaseTransport] = None,
     poll_interval_s: Optional[float] = None,
 ) -> RewDetectionStatus:
@@ -315,12 +498,30 @@ async def ensure_rew_running(
 
     exe = Path(status.executable_path)
     args = [str(exe), "-api", "-port", str(config.rew_port)]
+    if config.trigger_mode == TriggerMode.PRO_API or config.rew_pro_detected is True:
+        args.append("-nogui")
     if config.rew_host not in ("127.0.0.1", "localhost"):
         args.extend(["-host", config.rew_host])
 
     creationflags = 0
+    startupinfo = None
     if os.name == "nt":
         creationflags = getattr(subprocess, "DETACHED_PROCESS", 0) | getattr(subprocess, "CREATE_NEW_PROCESS_GROUP", 0)
+        startupinfo = subprocess.STARTUPINFO()
+        startupinfo.dwFlags |= subprocess.STARTF_USESHOWWINDOW
+        startupinfo.wShowWindow = 7  # SW_SHOWMINNOACTIVE — keep REW minimized and non-activating
+
+    if os.name == "nt":
+        prepare_rew_registry_before_launch()
+
+    caller_hwnd: Optional[int] = None
+    if os.name == "nt":
+        try:
+            from backend.rew_bridge.automation import WindowsUiaSweepTrigger
+
+            caller_hwnd = WindowsUiaSweepTrigger._get_foreground_hwnd()
+        except Exception:
+            caller_hwnd = None
 
     subprocess.Popen(
         args,
@@ -329,6 +530,7 @@ async def ensure_rew_running(
         stdout=subprocess.DEVNULL,
         stderr=subprocess.DEVNULL,
         creationflags=creationflags,
+        startupinfo=startupinfo,
     )
 
     reachable, version = await wait_for_rew_api(
@@ -337,10 +539,15 @@ async def ensure_rew_running(
         poll_interval_s=poll_interval_s or 0.5,
     )
     if reachable:
-        status.api_reachable = True
-        status.api_supported = True
-        status.rew_version = version
-        return status
+        if os.name == "nt":
+            try:
+                from backend.rew_bridge.automation import finalize_rew_startup_window
+
+                await asyncio.to_thread(finalize_rew_startup_window, caller_hwnd)
+                schedule_rew_startup_watcher(caller_hwnd)
+            except Exception:
+                pass
+        return await check_rew_status(config, persist_if_discovered=True, transport=transport)
 
     raise TimeoutError(
         f"Launched REW from {exe}, but REST API at {config.rew_base_url} did not respond within {startup_timeout_seconds:.0f}s."

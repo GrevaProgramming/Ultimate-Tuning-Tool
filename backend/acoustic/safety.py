@@ -3,6 +3,9 @@
 from __future__ import annotations
 
 from dataclasses import dataclass, field
+import html
+import math
+import re
 from typing import Optional
 
 import numpy as np
@@ -21,6 +24,118 @@ STARTER_HPF_HZ: dict[DriverType, float] = {
     DriverType.FULL_RANGE: 80.0,
     DriverType.SUBWOOFER: 25.0,
 }
+
+
+@dataclass(slots=True)
+class SweepLevelSnrReport:
+    """Deterministic SNR, peak level, headroom, and REW warning assessment for sweeps."""
+
+    low_snr: bool = False
+    low_headroom_or_clipped: bool = False
+    ir_snr_db: Optional[float] = None
+    peak_dbfs: Optional[float] = None
+    headroom_db: Optional[float] = None
+    recommended_action: Optional[str] = None  # "turn_up" | "turn_down" | None
+    warnings: list[str] = field(default_factory=list)
+
+
+def _clean_html_text(text: str) -> str:
+    raw = html.unescape(str(text or ""))
+    cleaned = re.sub(r"(?i)<br\s*/?>", " ", raw)
+    cleaned = re.sub(r"<[^>]+>", " ", cleaned)
+    return re.sub(r"\s+", " ", cleaned).strip()
+
+
+def evaluate_sweep_snr_and_headroom(
+    *,
+    channel_label: str = "speaker",
+    impulse_samples: Optional[list[float]] = None,
+    peak_dbfs: Optional[float] = None,
+    headroom_db: Optional[float] = None,
+    clipped: Optional[bool] = None,
+    rew_warnings: Optional[list[str]] = None,
+) -> SweepLevelSnrReport:
+    """Evaluate pre-arrival IR SNR, input peak/headroom, and REW-reported warnings on every sweep."""
+    ir_snr_db: Optional[float] = None
+    if impulse_samples and len(impulse_samples) >= 56:
+        arr = np.asarray(impulse_samples, dtype=np.float64)
+        arr = arr[np.isfinite(arr)]
+        if len(arr) >= 56:
+            abs_arr = np.abs(arr)
+            peak_idx = int(np.argmax(abs_arr))
+            peak_abs = float(abs_arr[peak_idx])
+            if peak_idx >= 40 and peak_abs > 1e-12:
+                pre = arr[: max(16, peak_idx - 24)]
+                if len(pre) >= 16:
+                    rms_pre = float(np.sqrt(np.mean(pre**2)))
+                    ir_snr_db = round(20.0 * math.log10(peak_abs / max(rms_pre, 1e-12)), 1)
+
+    eff_peak = peak_dbfs
+    if eff_peak is None and headroom_db is not None and math.isfinite(float(headroom_db)):
+        eff_peak = round(-float(headroom_db), 1)
+    eff_headroom = headroom_db
+    if eff_headroom is None and eff_peak is not None and math.isfinite(float(eff_peak)):
+        eff_headroom = round(-float(eff_peak), 1)
+
+    low_snr = bool(ir_snr_db is not None and ir_snr_db < 25.0)
+    if eff_peak is not None and eff_peak < -45.0:
+        low_snr = True
+
+    low_headroom_or_clipped = bool(clipped is True)
+    if eff_peak is not None and eff_peak > -3.0:
+        low_headroom_or_clipped = True
+    if eff_headroom is not None and eff_headroom < 3.0:
+        low_headroom_or_clipped = True
+
+    rew_list: list[str] = []
+    for raw_w in rew_warnings or []:
+        cleaned = _clean_html_text(str(raw_w))
+        if cleaned and cleaned not in rew_list:
+            rew_list.append(cleaned)
+    for rw in rew_list:
+        low = rw.lower()
+        if any(k in low for k in ("snr", "too low", "too quiet", "low level")):
+            low_snr = True
+        if any(k in low for k in ("headroom", "clip", "overload")):
+            low_headroom_or_clipped = True
+
+    warnings: list[str] = []
+    rew_note = f" (REW: {'; '.join(rew_list)})" if rew_list else ""
+    if low_headroom_or_clipped:
+        pk_txt = f" ({eff_peak:.1f} dBFS peak)" if eff_peak is not None else ""
+        warnings.append(
+            f"Input headroom too low / near clipping on {channel_label}{pk_txt} — "
+            f"turn your head unit / amp volume down slightly and re-sweep.{rew_note}"
+        )
+    elif low_snr:
+        details: list[str] = []
+        if ir_snr_db is not None:
+            details.append(f"IR SNR {ir_snr_db:.1f} dB")
+        if eff_peak is not None:
+            details.append(f"peak {eff_peak:.1f} dBFS")
+        detail_str = f" ({', '.join(details)})" if details else ""
+        warnings.append(
+            f"Sweep SNR too low on {channel_label}{detail_str} — "
+            f"Please turn your volume up and repeat all sweeps so relative levels stay matched.{rew_note}"
+        )
+    elif rew_list:
+        warnings.append(f"REW sweep alert on {channel_label}: {'; '.join(rew_list)}")
+
+    action: Optional[str] = None
+    if low_headroom_or_clipped:
+        action = "turn_down"
+    elif low_snr:
+        action = "turn_up"
+
+    return SweepLevelSnrReport(
+        low_snr=low_snr,
+        low_headroom_or_clipped=low_headroom_or_clipped,
+        ir_snr_db=ir_snr_db,
+        peak_dbfs=round(float(eff_peak), 1) if eff_peak is not None else None,
+        headroom_db=round(float(eff_headroom), 1) if eff_headroom is not None else None,
+        recommended_action=action,
+        warnings=warnings,
+    )
 
 
 @dataclass(slots=True)

@@ -16,6 +16,7 @@ import { ChannelMutePrompt, isFastModeEnabled, MutePromptTarget } from "../compo
 import { DetailFlap, InfoTip } from "../components/Disclosure";
 import { ManualDspCard } from "../components/ManualDspCard";
 import { StepShell } from "../components/StepShell";
+import { SweepLevelBanner } from "../components/SweepLevelBanner";
 
 interface Props {
   session: TuningSession;
@@ -170,6 +171,11 @@ export function Step8PhaseAlignment({ session, useMock, onSessionUpdate, onNext 
   const [timingRefId, setTimingRefId] = useState<string>(initialRefId);
 
   const [snrResult, setSnrResult] = useState<SnrCheckResult | null>(null);
+  const [sweepLevelAlert, setSweepLevelAlert] = useState<{
+    warning: string;
+    action: "turn_up" | "turn_down" | null;
+    channel: ChannelConfig;
+  } | null>(null);
   const [safetyWarnings, setSafetyWarnings] = useState<string[]>([]);
   const [phaseReport, setPhaseReport] = useState<SolvePhaseResponse | null>(null);
   const [mutePrompt, setMutePrompt] = useState<MutePromptTarget | null>(null);
@@ -241,6 +247,7 @@ export function Step8PhaseAlignment({ session, useMock, onSessionUpdate, onNext 
 
   const executeMeasurePhase = async (ch: ChannelConfig) => {
     setErr(null);
+    setSweepLevelAlert(null);
     setSafetyWarnings([]);
     setMeasuringId(ch.id);
     try {
@@ -253,6 +260,13 @@ export function Step8PhaseAlignment({ session, useMock, onSessionUpdate, onNext 
         use_mock: useMock,
       });
       setSnrResult(res.snr_check || null);
+      if (res.sweep_level_warning) {
+        setSweepLevelAlert({
+          warning: res.sweep_level_warning,
+          action: res.recommended_volume_action ?? null,
+          channel: ch,
+        });
+      }
       if (res.safety_warnings?.length) {
         setSafetyWarnings(res.safety_warnings);
       } else if (res.wrong_speaker_suspected) {
@@ -438,7 +452,13 @@ export function Step8PhaseAlignment({ session, useMock, onSessionUpdate, onNext 
         </div>
 
         {err && <div className="banner danger">{err}</div>}
-        {snrResult?.warning && <div className="banner warn">{snrResult.warning}</div>}
+        {!sweepLevelAlert?.warning && snrResult?.warning && <div className="banner warn">{snrResult.warning}</div>}
+        <SweepLevelBanner
+          warning={sweepLevelAlert?.warning}
+          action={sweepLevelAlert?.action}
+          busy={measuringId !== null}
+          onResweep={sweepLevelAlert ? () => executeMeasurePhase(sweepLevelAlert.channel) : undefined}
+        />
         {safetyWarnings.map((w, i) => (
           <div key={`ph-sw-${i}`} className="banner warn">
             <strong>Sweep Safety Check:</strong> {w}

@@ -513,6 +513,9 @@ export function App() {
             <Step2RawSweeps
               session={activeSession}
               useMock={useMock}
+              rewStatus={rewStatus}
+              onRewStatusChange={setRewStatus}
+              onGoToSetup={() => requestStepNavigation(1, "enter")}
               onSessionUpdate={handleSessionUpdate}
               onNext={() => requestStepNavigation(3, "complete")}
             />
@@ -521,6 +524,9 @@ export function App() {
             <Step3NearfieldCrossover
               session={activeSession}
               useMock={useMock}
+              rewStatus={rewStatus}
+              onRewStatusChange={setRewStatus}
+              onGoToSetup={() => requestStepNavigation(1, "enter")}
               onSessionUpdate={handleSessionUpdate}
               onNext={() => requestStepNavigation(4, "complete")}
             />
@@ -537,6 +543,9 @@ export function App() {
             <Step5ImpulseTa
               session={activeSession}
               useMock={useMock}
+              rewStatus={rewStatus}
+              onRewStatusChange={setRewStatus}
+              onGoToSetup={() => requestStepNavigation(1, "enter")}
               onSessionUpdate={handleSessionUpdate}
               onJumpToStep={(s) => requestStepNavigation(s, s === 6 ? "complete" : "enter")}
             />
@@ -576,6 +585,9 @@ export function App() {
             <Step10VerificationHub
               session={activeSession}
               useMock={useMock}
+              rewStatus={rewStatus}
+              onRewStatusChange={setRewStatus}
+              onGoToSetup={() => requestStepNavigation(1, "enter")}
               initialTab={step10TabReq}
               onSessionUpdate={handleSessionUpdate}
               onJumpToStep={(s) => requestStepNavigation(s, "enter")}

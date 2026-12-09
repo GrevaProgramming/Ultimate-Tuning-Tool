@@ -169,6 +169,11 @@ class TraceRecord(BaseModel):
     has_impulse: bool = False
     has_distortion: bool = False
     peak_time_ms: Optional[float] = None
+    current_hpf_hz: Optional[float] = None
+    crossover_thd_pct: Optional[float] = None
+    snr_passed: Optional[bool] = None
+    snr_margin_db: Optional[float] = None
+    snr_warning: Optional[str] = None
     created_at: str = Field(default_factory=lambda: datetime.now(timezone.utc).isoformat())
 
 

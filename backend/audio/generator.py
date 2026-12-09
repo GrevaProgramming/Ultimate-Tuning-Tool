@@ -220,7 +220,9 @@ class TestSignalPlayer:
         except Exception as exc:
             raise RuntimeError(f"Audio playback unavailable: {exc}") from exc
 
-        dev = int(output_device) if isinstance(output_device, str) and output_device.isdigit() else output_device
+        from backend.audio.devices import resolve_sd_device
+
+        dev = resolve_sd_device(sd, output_device, "output")
         native_sr: Optional[int] = None
         try:
             dev_info = sd.query_devices(dev, kind="output")

@@ -200,8 +200,8 @@ def collect_environment_snapshot(config: Optional[AppConfig] = None) -> dict[str
             "available": True,
             "input_count": len(inputs),
             "output_count": len(outputs),
-            "inputs": [str(d.get("name", "")) for d in inputs[:12]],
-            "outputs": [str(d.get("name", "")) for d in outputs[:12]],
+            "inputs": [str(getattr(d, "name", None) or (d.get("name", "") if isinstance(d, dict) else "")) for d in inputs[:12]],
+            "outputs": [str(getattr(d, "name", None) or (d.get("name", "") if isinstance(d, dict) else "")) for d in outputs[:12]],
         }
     except Exception as exc:
         audio_info = {"available": False, "error": str(exc)}
