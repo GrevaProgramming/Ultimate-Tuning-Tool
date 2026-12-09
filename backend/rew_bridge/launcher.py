@@ -3,14 +3,17 @@
 from __future__ import annotations
 
 import asyncio
+import atexit
 import inspect
 import os
 import re
 import shutil
 import subprocess
 import sys
+import threading
+import time
 from pathlib import Path
-from typing import Optional
+from typing import Any, Callable, Optional
 
 import httpx
 
@@ -387,6 +390,83 @@ def _disable_rew_startup_update_check_if_present() -> bool:
 
 
 _startup_watcher_task: Optional[asyncio.Task[None]] = None
+_owned_rew_lock = threading.Lock()
+_owned_rew_process: Optional[subprocess.Popen[Any]] = None
+_owned_rew_pid: Optional[int] = None
+_WM_CLOSE = 0x0010
+
+
+def close_owned_rew(
+    timeout_s: float = 2.5,
+    enum_fn: Optional[Callable[[], list[tuple[int, int, str]]]] = None,
+    post_close_fn: Optional[Callable[[int], None]] = None,
+) -> bool:
+    """Gracefully close ONLY a REW process spawned by UTT, atomically and strictly idempotently."""
+    global _owned_rew_process, _owned_rew_pid
+    with _owned_rew_lock:
+        proc = _owned_rew_process
+        pid = _owned_rew_pid
+        _owned_rew_process = None
+        _owned_rew_pid = None
+    if proc is None and pid is None:
+        return False
+
+    try:
+        if pid and os.name == "nt":
+            try:
+                from backend.rew_bridge.automation import _enum_visible_windows
+
+                fetcher = enum_fn or _enum_visible_windows
+
+                def _default_post_close(h: int) -> None:
+                    import ctypes
+
+                    ctypes.windll.user32.PostMessageW(h, _WM_CLOSE, 0, 0)
+
+                closer = post_close_fn or _default_post_close
+                for hwnd, win_pid, _title in fetcher():
+                    if win_pid == pid:
+                        closer(hwnd)
+            except Exception:
+                pass
+
+        if proc is not None:
+            deadline = time.monotonic() + max(0.1, float(timeout_s))
+            while proc.poll() is None and time.monotonic() < deadline:
+                if os.name == "nt":
+                    try:
+                        from backend.rew_bridge.automation import _enum_visible_windows
+
+                        fetcher = enum_fn or _enum_visible_windows
+                        for hwnd, win_pid, title in fetcher():
+                            if win_pid == pid and title.strip():
+                                low = title.lower()
+                                if any(k in low for k in ("save", "confirm", "exit", "quit", "warning")):
+                                    import ctypes
+
+                                    ctypes.windll.user32.PostMessageW(hwnd, _WM_CLOSE, 0, 0)
+                    except Exception:
+                        pass
+                time.sleep(0.1)
+            if proc.poll() is None:
+                try:
+                    proc.terminate()
+                    proc.wait(timeout=1.5)
+                except Exception:
+                    try:
+                        proc.kill()
+                    except Exception:
+                        pass
+        return True
+    finally:
+        with _owned_rew_lock:
+            if _owned_rew_process is proc:
+                _owned_rew_process = None
+            if _owned_rew_pid == pid:
+                _owned_rew_pid = None
+
+
+atexit.register(close_owned_rew)
 
 
 async def _watch_rew_startup_dialogs(
@@ -523,7 +603,7 @@ async def ensure_rew_running(
         except Exception:
             caller_hwnd = None
 
-    subprocess.Popen(
+    proc = subprocess.Popen(
         args,
         cwd=str(exe.parent),
         env=_clean_child_env(),
@@ -532,6 +612,10 @@ async def ensure_rew_running(
         creationflags=creationflags,
         startupinfo=startupinfo,
     )
+    global _owned_rew_process, _owned_rew_pid
+    with _owned_rew_lock:
+        _owned_rew_process = proc
+        _owned_rew_pid = getattr(proc, "pid", None)
 
     reachable, version = await wait_for_rew_api(
         config.rew_base_url,

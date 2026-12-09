@@ -75,7 +75,7 @@ async def test_mmm_coordinator_free_tier_rta_fallback() -> None:
 
 def test_target_curves_ranked_and_interpolated() -> None:
     curves = list_target_curves()
-    assert [c.rank for c in curves] == [1, 2, 3, 4, 5, 6, 7]
+    assert [c.rank for c in curves] == [1, 2, 3, 4, 5, 6, 7, 8]
     ids = [c.id for c in curves]
     assert ids == [
         "audiofrog_wehmeyer",
@@ -85,6 +85,7 @@ def test_target_curves_ranked_and_interpolated() -> None:
         "harman_car",
         "raw_cat",
         "half_whitledge",
+        "flat_studio",
     ]
     with pytest.raises(ValueError):
         get_target_curve("neutral_studio")

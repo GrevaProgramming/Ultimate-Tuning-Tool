@@ -106,6 +106,17 @@ TARGET_CURVES: tuple[TargetCurveSpec, ...] = (
         anchor_freqs_hz=(20, 30, 50, 80, 125, 200, 350, 600, 1000, 2000, 4000, 8000, 16000, 20000),
         anchor_offsets_db=(9.0, 9.0, 8.3, 6.5, 4.2, 2.2, 0.9, 0.3, 0.0, -0.6, -1.3, -2.6, -4.4, -5.4),
     ),
+    TargetCurveSpec(
+        id="flat_studio",
+        name="Flat / Studio Monitor",
+        rank=8,
+        sound_tag="Neutral 0 dB reference response across 20 Hz – 20 kHz",
+        description=(
+            "Flat 0.0 dB target contour suited for studio monitors, near-field desk setups, and EQ-only room flattening."
+        ),
+        anchor_freqs_hz=(20, 50, 100, 250, 500, 1000, 2000, 5000, 10000, 20000),
+        anchor_offsets_db=(0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0),
+    ),
 )
 
 _CURVES_BY_ID = {c.id: c for c in TARGET_CURVES}

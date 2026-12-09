@@ -345,11 +345,28 @@ def format_equalizer_apo_txt(
             else:
                 lines.append(f"Filter: ON LPQ Fc {st.lpf_hz:.1f} Hz Q {q_val:.4f}")
 
-    for b in bands:
-        freq = float(b.get("freq_hz", 1000.0))
-        gain = float(b.get("gain_db", 0.0))
-        q_val = float(b.get("q", 1.0))
-        lines.append(f"Filter: ON PK Fc {freq:.1f} Hz Gain {gain:+.2f} dB Q {q_val:.2f}")
+    distinct_passes = sorted({int(b.get("pass_number") or 1) for b in bands}) if bands else []
+    if len(distinct_passes) > 1:
+        for pass_num in distinct_passes:
+            header = (
+                f"# --- Pass {pass_num} ---"
+                if pass_num == 1
+                else f"# --- Pass {pass_num} (Additive Refinement) ---"
+            )
+            lines.append(header)
+            for b in bands:
+                if int(b.get("pass_number") or 1) != pass_num:
+                    continue
+                freq = float(b.get("freq_hz", 1000.0))
+                gain = float(b.get("gain_db", 0.0))
+                q_val = float(b.get("q", 1.0))
+                lines.append(f"Filter: ON PK Fc {freq:.1f} Hz Gain {gain:+.2f} dB Q {q_val:.2f}")
+    else:
+        for b in bands:
+            freq = float(b.get("freq_hz", 1000.0))
+            gain = float(b.get("gain_db", 0.0))
+            q_val = float(b.get("q", 1.0))
+            lines.append(f"Filter: ON PK Fc {freq:.1f} Hz Gain {gain:+.2f} dB Q {q_val:.2f}")
 
     for apf in _beneficial_apfs_for_channel(channel.id, apf_recommendations):
         freq = float(apf.get("freq_hz", 500.0))
@@ -358,6 +375,40 @@ def format_equalizer_apo_txt(
 
     lines.append("")
     return "\n".join(lines)
+
+
+def _equalizer_apo_channel_name(channel: ChannelConfig) -> str:
+    """Map a UTT channel onto a valid Equalizer APO Channel directive."""
+    if channel.driver_type.value == "subwoofer":
+        return "LFE"
+    if channel.side.value == "left":
+        return "L"
+    if channel.side.value == "right":
+        return "R"
+    if channel.side.value == "center":
+        return "C"
+    return "all"
+
+
+def format_equalizer_apo_session_txt(session: TuningSession) -> str:
+    """Format a combined Equalizer APO configuration covering every active channel in the session."""
+    sections = [
+        f"# Ultimate Tuning Tool (UTT) Equalizer APO Combined Config — {session.name}",
+        f"# Target: {session.selected_target_curve_id} · Mode: {session.tuning_mode.value}",
+        "",
+    ]
+    for ch in session.channels:
+        sections.append(f"Channel: {_equalizer_apo_channel_name(ch)}")
+        sections.append(
+            format_equalizer_apo_txt(
+                ch,
+                session.peq_bands_by_channel.get(ch.id, []),
+                apf_recommendations=session.apf_recommendations,
+                session_name=session.name,
+            ).rstrip()
+        )
+        sections.append("")
+    return "\n".join(sections)
 
 
 def format_full_car_tuning_sheet(session: TuningSession) -> str:

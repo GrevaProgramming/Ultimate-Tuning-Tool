@@ -14,6 +14,7 @@ import sys
 import threading
 import time
 from pathlib import Path
+from typing import Any, Optional
 
 import httpx
 import uvicorn
@@ -26,7 +27,83 @@ if str(ROOT_DIR) not in sys.path:
 from backend.app import create_app
 from backend.config import load_config
 from backend.diagnostics import export_diagnostic_bundle, install_global_exception_hooks
+from backend.rew_bridge.launcher import close_owned_rew
 from backend.session.store import SessionStore
+
+
+def _is_dir_writable(path: Path) -> bool:
+    """Return True if path is an existing directory writable by the current user."""
+    if not path.is_dir():
+        return False
+    probe = path / f".utt_write_probe_{os.getpid()}"
+    try:
+        probe.write_text("", encoding="utf-8")
+        probe.unlink(missing_ok=True)
+        return True
+    except OSError:
+        try:
+            probe.unlink(missing_ok=True)
+        except OSError:
+            pass
+        return False
+
+
+class DesktopJsApi:
+    """JS bridge exposed via pywebview for native Windows Save File dialogs."""
+
+    def __init__(self) -> None:
+        self._window: webview.Window | None = None
+
+    def save_text_file(
+        self,
+        default_filename: str = "EqualizerAPO_UTT.txt",
+        content: str = "",
+        default_dir: Optional[str] = None,
+    ) -> dict[str, Any]:
+        if self._window is None:
+            return {"saved": False, "cancelled": False, "error": "Desktop window handle is unavailable."}
+        candidates: list[Path] = []
+        if default_dir:
+            candidates.append(Path(default_dir))
+        eqapo_dir = Path("C:/Program Files/EqualizerAPO/config")
+        if os.name == "nt" and _is_dir_writable(eqapo_dir):
+            candidates.append(eqapo_dir)
+        downloads = Path.home() / "Downloads"
+        if downloads.is_dir():
+            candidates.append(downloads)
+        resolved_dir = str(next((p for p in candidates if p.is_dir()), Path.home()))
+        dialog_type = getattr(getattr(webview, "FileDialog", None), "SAVE", getattr(webview, "SAVE_DIALOG", 30))
+        try:
+            selected = self._window.create_file_dialog(
+                dialog_type,
+                directory=resolved_dir,
+                save_filename=default_filename or "EqualizerAPO_UTT.txt",
+                file_types=("Equalizer APO config (*.txt)", "All files (*.*)"),
+            )
+        except Exception as exc:
+            return {"saved": False, "cancelled": False, "error": str(exc)}
+        if not selected:
+            return {"saved": False, "cancelled": True}
+        raw_path = selected[0] if isinstance(selected, (list, tuple)) else selected
+        if not raw_path or not str(raw_path).strip():
+            return {"saved": False, "cancelled": True}
+        dest = Path(str(raw_path))
+        try:
+            dest.parent.mkdir(parents=True, exist_ok=True)
+            dest.write_text(content, encoding="utf-8")
+            return {"saved": True, "cancelled": False, "path": str(dest)}
+        except PermissionError as exc:
+            return {
+                "saved": False,
+                "cancelled": False,
+                "permission_denied": True,
+                "error": (
+                    f"Permission denied writing to '{dest}' (folder requires Administrator privileges). "
+                    f"Choose Downloads or another writable folder ({exc})."
+                ),
+            }
+        except Exception as exc:
+            return {"saved": False, "cancelled": False, "error": str(exc)}
 
 
 def _find_free_port() -> int:
@@ -148,17 +225,24 @@ def main(argv: list[str] | None = None) -> int:
             )
             return 0
 
-        webview.create_window(
+        js_api = DesktopJsApi()
+        win = webview.create_window(
             title="Ultimate Tuning Tool (UTT)",
             url=base_url,
             width=1360,
             height=880,
             min_size=(1024, 700),
+            js_api=js_api,
         )
+        js_api._window = win
         webview.start(gui="edgechromium")
     finally:
         try:
             app.state.signal_player.stop()
+        except Exception:
+            pass
+        try:
+            close_owned_rew()
         except Exception:
             pass
         server.should_exit = True

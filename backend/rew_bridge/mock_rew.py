@@ -161,6 +161,12 @@ def create_mock_rew_app(pro_licensed: bool = False) -> FastAPI:
             "hasMinimumPhase": False,
         }
 
+    @app.delete("/measurements/{measurement_id}")
+    def delete_measurement(measurement_id: str) -> dict[str, Any]:
+        key, _ = _find(measurement_id)
+        measurements.pop(key, None)
+        return {"deleted": True, "id": key}
+
     @app.get("/measurements/{measurement_id}/frequency-response")
     def get_fr(
         measurement_id: str,

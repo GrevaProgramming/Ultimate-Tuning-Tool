@@ -114,6 +114,7 @@ class SessionStore:
         topology_preset: str = "2way_front_sub",
         dsp_mode: DspMode = DspMode.MANUAL,
         tuning_mode: TuningMode = TuningMode.FRESH,
+        eq_only_submode: str = "fresh",
     ) -> TuningSession:
         session = TuningSession(
             name=name.strip() or "New Car Audio Tune",
@@ -121,6 +122,9 @@ class SessionStore:
             topology_preset=topology_preset,
             dsp_mode=dsp_mode,
             tuning_mode=tuning_mode,
+            eq_only_submode=eq_only_submode if eq_only_submode in ("fresh", "iterate") else "fresh",
+            selected_target_curve_id="flat_studio" if tuning_mode == TuningMode.EQ_ONLY else "audiofrog_wehmeyer",
+            current_step=0,
             channels=build_topology_channels(topology_preset),
         )
         return self.save_session(session)
@@ -142,6 +146,39 @@ class SessionStore:
             )
         return session
 
+    def _repair_bleed_if_needed(self, session: TuningSession) -> TuningSession:
+        """Auto-heal Normal car sessions whose topology was overwritten by legacy EQ-Only stereo presets."""
+        if session.tuning_mode == TuningMode.EQ_ONLY or session.topology_preset not in ("stereo_2_0", "stereo_2_1"):
+            return session
+        with self._connect() as conn:
+            trace_chs = {
+                str(r["channel_id"])
+                for r in conn.execute(
+                    "SELECT DISTINCT channel_id FROM traces WHERE session_id = ?",
+                    (session.session_id,),
+                ).fetchall()
+            }
+        car_specific = {"FL_Tweeter", "FR_Tweeter", "FL_Midrange", "FR_Midrange", "FL_Midbass", "FR_Midbass"}
+        has_car_evidence = bool(trace_chs & car_specific) or (
+            session.topology_preset == "stereo_2_0" and "Subwoofer" in trace_chs
+        )
+        if not has_car_evidence:
+            return session
+        if "FL_Midrange" in trace_chs or "FR_Midrange" in trace_chs:
+            inferred = "3way_front_sub"
+        elif ("FL_Tweeter" in trace_chs or "FR_Tweeter" in trace_chs) and "Subwoofer" not in trace_chs:
+            inferred = "2way_front"
+        else:
+            inferred = "2way_front_sub"
+        session.topology_preset = inferred
+        session.channels = build_topology_channels(inferred)
+        for stray in ("FL_Main", "FR_Main"):
+            session.peq_bands_by_channel.pop(stray, None)
+            session.imported_peq_by_channel.pop(stray, None)
+        if session.selected_target_curve_id == "flat_studio":
+            session.selected_target_curve_id = "audiofrog_wehmeyer"
+        return self.save_session(session)
+
     def get_session(self, session_id: str) -> Optional[TuningSession]:
         with self._connect() as conn:
             row = conn.execute(
@@ -150,14 +187,14 @@ class SessionStore:
             ).fetchone()
         if not row:
             return None
-        return TuningSession.model_validate_json(row["payload_json"])
+        return self._repair_bleed_if_needed(TuningSession.model_validate_json(row["payload_json"]))
 
     def list_sessions(self) -> list[TuningSession]:
         with self._connect() as conn:
             rows = conn.execute(
                 "SELECT payload_json FROM sessions ORDER BY updated_at DESC"
             ).fetchall()
-        return [TuningSession.model_validate_json(r["payload_json"]) for r in rows]
+        return [self._repair_bleed_if_needed(TuningSession.model_validate_json(r["payload_json"])) for r in rows]
 
     def delete_session(self, session_id: str) -> bool:
         with self._connect() as conn:

@@ -36,6 +36,7 @@ class DspMode(str, Enum):
 class TuningMode(str, Enum):
     FRESH = "fresh"
     ITERATE = "iterate"
+    EQ_ONLY = "eq_only"
 
 
 class PresetSnapshotRecord(BaseModel):
@@ -225,11 +226,19 @@ def build_topology_channels(
     sub = [
         ch("Subwoofer", "Subwoofer", DriverType.SUBWOOFER, SpeakerSide.MONO, "subwoofer"),
     ]
+    mains = [
+        ch("FL_Main", "Left Main Speaker", DriverType.FULL_RANGE, SpeakerSide.LEFT, "main"),
+        ch("FR_Main", "Right Main Speaker", DriverType.FULL_RANGE, SpeakerSide.RIGHT, "main"),
+    ]
 
     if preset == "3way_front_sub":
         return tweeters + midranges + midbasses + sub
     if preset == "2way_front":
         return tweeters + midbasses
+    if preset == "stereo_2_0":
+        return mains
+    if preset == "stereo_2_1":
+        return mains + sub
     if preset == "custom":
         return []
     # Default: "2way_front_sub"
@@ -245,6 +254,7 @@ class TuningSession(BaseModel):
     topology_preset: str = "2way_front_sub"
     dsp_mode: DspMode = DspMode.MANUAL
     tuning_mode: TuningMode = TuningMode.FRESH
+    eq_only_submode: str = "fresh"  # "fresh" | "iterate"
     iterate_eq_strategy: str = "bypass"  # "bypass" | "subtract_imported"
     imported_peq_by_channel: dict[str, list[dict[str, Any]]] = Field(default_factory=dict)
     input_device: Optional[str] = None
@@ -271,6 +281,7 @@ class TuningSession(BaseModel):
     last_phase_solve_sig: Optional[str] = None
     lr_dip_offers_by_pair: dict[str, dict[str, Any]] = Field(default_factory=dict)
     lr_dip_resolution_by_pair: dict[str, dict[str, Any]] = Field(default_factory=dict)
+    mode_snapshots: dict[str, dict[str, Any]] = Field(default_factory=dict)
     notes: str = ""
     created_at: str = Field(default_factory=lambda: datetime.now(timezone.utc).isoformat())
     updated_at: str = Field(default_factory=lambda: datetime.now(timezone.utc).isoformat())

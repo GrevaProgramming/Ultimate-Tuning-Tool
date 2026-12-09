@@ -5,6 +5,14 @@ All notable changes to **Ultimate Tuning Tool (UTT)** are documented in this fil
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [1.5.0] - 2026-12-09
+
+### EQ Only Mode, Zero-Foreground REW Automation & Solve EQ Chart Overhaul
+- **Zero-Foreground Background Sweeps & Clean Exit (`automation.py`, `client.py`, `launcher.py`, `routes_phase2.py`, `routes_phase3.py`, `routes_phase4.py`):** Unified Steps 2, 3, 5, 10, and EQ Only onto non-activating REW triggering (`_show_no_activate` fallback without foreground/focus stealing and immediate `_safe_minimize_rew`), deleted temporary REW measurements immediately after local `.npz` + SQLite persistence, and added strictly idempotent UTT-owned REW process shutdown (`close_owned_rew()`) on exit without touching external REW windows.
+- **Streamlined 5-Step EQ Only Mode (`EqOnlyWorkflow.tsx`, `Step1HardwareSetup.tsx`, `LaunchModeModal.tsx`, `App.tsx`, `store.py`):** Added **EQ Only** (`Fresh` and `Iterate` submodes) with dedicated `[EQ Only]` sessions isolated from normal Car DSP tunes (plus auto-heal for any legacy cross-mode topology bleed): `00 Setup` (hardware & Test Mic), `01 Room Noise Floor`, `02 Target & Topology` (`2.0 Full-Range`, `2.1`, `Flat / Studio Monitor`), `03 Current Crossovers`, and `04 Measure & PEQ Loop` with non-destructive multi-pass additive refinement stacking.
+- **Equalizer APO Directives & Native Desktop Export (`exporter.py`, `desktop/main.py`, `routes_phase4.py`, `client.ts`):** Emits standard `Channel: L`, `Channel: R`, `Channel: LFE`, `Channel: C` directives with stacked pass blocks (`# --- Pass 1 ---`, `# --- Pass N (Additive Refinement) ---`), plus native PyWebView Windows Save File dialog, UAC-aware fallback/error reporting, backend `/export/equalizer-apo/save` fallback, and 1-click **Copy to Clipboard**.
+- **Solve EQ Graph Overhaul (`AcousticChart.tsx`, `eqChartUtils.ts`, `Step7UnsmoothedEq.tsx`, `EqOnlyWorkflow.tsx`):** Added passband-clamped Y-axis auto-scaling with crisp `dB` gridlines, high-contrast color-coded traces (Raw amber `#f59e0b`, Target dashed cyan `#38bdf8`, After-EQ emerald `#34d399`), hover tooltips replacing static Null Mask / Spike labels, per-speaker pills + `Compare All`, and curve visibility toggles.
+
 ## [1.4.3] - 2026-12-09
 
 ### REW Integration, Acoustic Capture & Workflow Fixes

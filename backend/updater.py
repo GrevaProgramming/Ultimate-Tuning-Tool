@@ -15,7 +15,7 @@ from pydantic import BaseModel
 from backend.paths import get_user_data_dir
 from backend.rew_bridge.launcher import _clean_child_env
 
-APP_VERSION = "1.4.3"
+APP_VERSION = "1.5.0"
 GITHUB_REPO = "GrevaProgramming/Ultimate-Tuning-Tool"
 GITHUB_RELEASES_LATEST_URL = f"https://api.github.com/repos/{GITHUB_REPO}/releases/latest"
 

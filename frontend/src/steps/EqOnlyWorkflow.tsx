@@ -1,0 +1,900 @@
+import { ChangeEvent, useEffect, useRef, useState } from "react";
+import {
+  api,
+  exportEqualizerApoFile,
+  isRewNotRunningError,
+  RewDetectionStatus,
+  SolveEqResponse,
+  TargetCurveSpec,
+  TracePlotData,
+  TraceRecord,
+  TuningSession,
+} from "../api/client";
+import { AcousticChart, AcousticChartSeries } from "../components/AcousticChart";
+import { DetailFlap } from "../components/Disclosure";
+import { ManualDspCard } from "../components/ManualDspCard";
+import { RewOfflineBanner } from "../components/RewOfflineBanner";
+import { StepShell } from "../components/StepShell";
+import { SweepLevelBanner } from "../components/SweepLevelBanner";
+import { Step1HardwareSetup } from "./Step1HardwareSetup";
+
+const COMPARE_COLORS = ["#34d399", "#f59e0b", "#38bdf8", "#a78bfa", "#ff8ca0"];
+
+interface Props {
+  step: 0 | 1 | 2 | 3 | 4;
+  session: TuningSession;
+  useMock: boolean;
+  rewStatus?: RewDetectionStatus | null;
+  onRewStatusChange?: (s: RewDetectionStatus) => void;
+  onSessionUpdate: (s: TuningSession) => void;
+  onStepChange: (nextStep: 0 | 1 | 2 | 3 | 4) => void;
+}
+
+export function EqOnlyWorkflow({
+  step,
+  session,
+  useMock,
+  rewStatus,
+  onRewStatusChange,
+  onSessionUpdate,
+  onStepChange,
+}: Props) {
+  const [err, setErr] = useState<string | null>(null);
+  const [statusMsg, setStatusMsg] = useState<string | null>(null);
+  const [rewOfflineErr, setRewOfflineErr] = useState(false);
+
+  // Step 1: Room Noise Floor
+  const [ambientTrace, setAmbientTrace] = useState<TraceRecord | null>(null);
+  const [ambientPlot, setAmbientPlot] = useState<TracePlotData | null>(null);
+  const [capturingAmbient, setCapturingAmbient] = useState(false);
+
+  // Step 2: Target & Topology
+  const [targets, setTargets] = useState<TargetCurveSpec[]>([]);
+  const [selectedCurveId, setSelectedCurveId] = useState(session.selected_target_curve_id);
+  const [maxBoostDb, setMaxBoostDb] = useState(session.max_boost_db);
+  const [preset, setPreset] = useState(session.topology_preset);
+  const customTargetRef = useRef<HTMLInputElement | null>(null);
+
+  // Step 3: Current Crossovers
+  const [xoEdits, setXoEdits] = useState<Record<string, { hpf: string; lpf: string }>>({});
+
+  // Step 4: Measure & Iterative PEQ Loop
+  const [mmmTraces, setMmmTraces] = useState<TraceRecord[]>([]);
+  const [plotsByCh, setPlotsByCh] = useState<Record<string, TracePlotData>>({});
+  const [resultsByCh, setResultsByCh] = useState<Record<string, SolveEqResponse>>({});
+  const [selectedChartCh, setSelectedChartCh] = useState<string>(session.channels[0]?.id || "");
+  const [showRaw, setShowRaw] = useState<boolean>(true);
+  const [showPredicted, setShowPredicted] = useState<boolean>(true);
+  const [showTarget, setShowTarget] = useState<boolean>(true);
+  const [exportMsg, setExportMsg] = useState<string | null>(null);
+  const [measuringId, setMeasuringId] = useState<string | null>(null);
+  const [solvingId, setSolvingId] = useState<string | null>(null);
+  const [activeEq, setActiveEq] = useState<SolveEqResponse | null>(null);
+  const [sweepAlert, setSweepAlert] = useState<{ warning: string; action: "turn_up" | "turn_down" | null } | null>(
+    null
+  );
+  const peqUploadRef = useRef<HTMLInputElement | null>(null);
+  const [peqUploadChId, setPeqUploadChId] = useState<string>(session.channels[0]?.id || "");
+
+  const channelSig = session.channels.map((c) => c.id).join(",");
+
+  const loadTraces = async () => {
+    try {
+      const all = await api.listTraces(session.session_id);
+      const amb = all.filter((t) => t.stage === "ambient_baseline").pop() || null;
+      setAmbientTrace(amb);
+      if (amb) {
+        try {
+          setAmbientPlot(await api.getTracePlot(session.session_id, amb.trace_id));
+        } catch {
+          // ignore plot fetch failure
+        }
+      } else {
+        setAmbientPlot(null);
+      }
+      const mmmList = all.filter((t) => t.stage === "mmm_eq");
+      setMmmTraces(mmmList);
+      const validIds = new Set(session.channels.map((c) => c.id));
+      const latestByCh: Record<string, string> = {};
+      for (const tr of mmmList) {
+        if (tr.channel_id && validIds.has(tr.channel_id)) {
+          latestByCh[tr.channel_id] = tr.trace_id;
+        }
+      }
+      const entries = await Promise.all(
+        Object.entries(latestByCh).map(async ([cid, tid]) => {
+          const p = await api.getTracePlot(session.session_id, tid).catch(() => null);
+          return [cid, p] as const;
+        })
+      );
+      const nextPlots: Record<string, TracePlotData> = {};
+      for (const [cid, p] of entries) {
+        if (p) nextPlots[cid] = p;
+      }
+      setPlotsByCh(nextPlots);
+    } catch {
+      // keep existing local traces on transient reload failure
+    }
+  };
+
+  useEffect(() => {
+    setResultsByCh({});
+    setPlotsByCh({});
+    setActiveEq(null);
+    setExportMsg(null);
+    setSelectedChartCh((prev) =>
+      prev === "__all__" || session.channels.some((c) => c.id === prev) ? prev : session.channels[0]?.id || ""
+    );
+    void loadTraces();
+    api.getTargets().then(setTargets).catch(() => {});
+  }, [session.session_id, session.tuning_mode, channelSig]);
+
+  useEffect(() => {
+    setSelectedCurveId(session.selected_target_curve_id);
+    setMaxBoostDb(session.max_boost_db);
+    setPreset(session.topology_preset);
+    const nextXo: Record<string, { hpf: string; lpf: string }> = {};
+    for (const ch of session.channels) {
+      nextXo[ch.id] = {
+        hpf: ch.dsp_state.hpf_hz != null ? String(ch.dsp_state.hpf_hz) : "",
+        lpf: ch.dsp_state.lpf_hz != null ? String(ch.dsp_state.lpf_hz) : "",
+      };
+    }
+    setXoEdits(nextXo);
+    if (!session.channels.some((c) => c.id === peqUploadChId)) {
+      setPeqUploadChId(session.channels[0]?.id || "");
+    }
+  }, [session]);
+
+  const handleCaptureAmbient = async () => {
+    setErr(null);
+    setRewOfflineErr(false);
+    setCapturingAmbient(true);
+    try {
+      const res = await api.measureAmbient(session.session_id, {
+        duration_s: 4.0,
+        averages: 16,
+        use_mock: useMock,
+      });
+      await loadTraces();
+      setAmbientPlot(await api.getTracePlot(session.session_id, res.trace.trace_id));
+      const sessions = await api.listSessions();
+      const refreshed = sessions.find((s) => s.session_id === session.session_id);
+      if (refreshed) {
+        const done = refreshed.completed_steps.includes(1)
+          ? refreshed.completed_steps
+          : [...refreshed.completed_steps, 1];
+        const saved = await api.updateSession(session.session_id, { completed_steps: done });
+        onSessionUpdate(saved);
+      }
+    } catch (ex) {
+      if (isRewNotRunningError(ex)) {
+        setRewOfflineErr(true);
+      } else {
+        setErr(ex instanceof Error ? ex.message : String(ex));
+      }
+    } finally {
+      setCapturingAmbient(false);
+    }
+  };
+
+  const handleSaveTargetAndTopology = async () => {
+    setErr(null);
+    setStatusMsg(null);
+    try {
+      let updated = session;
+      if (preset !== session.topology_preset) {
+        updated = await api.updateTopology(session.session_id, {
+          topology_preset: preset,
+          dsp_mode: session.dsp_mode,
+          input_device: session.input_device,
+          output_device: session.output_device,
+        });
+      }
+      updated = await api.updateTargetCurve(session.session_id, selectedCurveId, maxBoostDb);
+      if (!updated.completed_steps.includes(2)) {
+        updated = await api.updateSession(session.session_id, {
+          completed_steps: [...updated.completed_steps, 2],
+          current_step: Math.max(updated.current_step, 3),
+        });
+      }
+      onSessionUpdate(updated);
+      onStepChange(3);
+    } catch (ex) {
+      setErr(ex instanceof Error ? ex.message : String(ex));
+    }
+  };
+
+  const handleImportCustomTarget = async (e: ChangeEvent<HTMLInputElement>) => {
+    const file = e.target.files?.[0];
+    if (!file) return;
+    setErr(null);
+    try {
+      const content = await file.text();
+      const res = await api.importTargetCurve(session.session_id, file.name, content, file.name);
+      setTargets((prev) => [...prev.filter((c) => c.id !== res.curve.id), res.curve]);
+      setSelectedCurveId(res.curve.id);
+      onSessionUpdate(res.session);
+      setStatusMsg(`Imported custom target "${res.curve.name}".`);
+    } catch (ex) {
+      setErr(ex instanceof Error ? ex.message : String(ex));
+    } finally {
+      if (customTargetRef.current) customTargetRef.current.value = "";
+    }
+  };
+
+  const handleSaveCrossovers = async (skip = false) => {
+    setErr(null);
+    try {
+      let updated = session;
+      if (!skip) {
+        const items = session.channels.map((ch) => {
+          const ed = xoEdits[ch.id] || { hpf: "", lpf: "" };
+          const hpfNum = ed.hpf.trim() ? Number(ed.hpf) : null;
+          const lpfNum = ed.lpf.trim() ? Number(ed.lpf) : null;
+          return {
+            channel_id: ch.id,
+            hpf_hz: hpfNum,
+            hpf_slope_db: hpfNum ? ch.dsp_state.hpf_slope_db || 24 : 0,
+            lpf_hz: lpfNum,
+            lpf_slope_db: lpfNum ? ch.dsp_state.lpf_slope_db || 24 : 0,
+          };
+        });
+        updated = await api.saveBaselineDsp(session.session_id, items, false);
+      }
+      if (!updated.completed_steps.includes(3)) {
+        updated = await api.updateSession(session.session_id, {
+          completed_steps: [...updated.completed_steps, 3],
+          current_step: 4,
+        });
+      }
+      onSessionUpdate(updated);
+      onStepChange(4);
+    } catch (ex) {
+      setErr(ex instanceof Error ? ex.message : String(ex));
+    }
+  };
+
+  const handleMeasureChannel = async (channelId: string) => {
+    setErr(null);
+    setRewOfflineErr(false);
+    setSweepAlert(null);
+    setMeasuringId(channelId);
+    try {
+      const res = await api.measureMmm(session.session_id, {
+        channel_id: channelId,
+        duration_s: 6.0,
+        averages: 30,
+        use_mock: useMock,
+      });
+      if (res.sweep_level_warning) {
+        setSweepAlert({
+          warning: res.sweep_level_warning,
+          action: res.recommended_volume_action ?? null,
+        });
+      }
+      await loadTraces();
+    } catch (ex) {
+      if (isRewNotRunningError(ex)) {
+        setRewOfflineErr(true);
+      } else {
+        setErr(ex instanceof Error ? ex.message : String(ex));
+      }
+    } finally {
+      setMeasuringId(null);
+    }
+  };
+
+  const handleSolveChannel = async (channelId: string) => {
+    setErr(null);
+    setExportMsg(null);
+    setSolvingId(channelId);
+    try {
+      const res = await api.solveEq(session.session_id, {
+        channel_id: channelId,
+        target_curve_id: selectedCurveId,
+        max_boost_db: maxBoostDb,
+      });
+      setResultsByCh((prev) => ({ ...prev, [channelId]: res }));
+      setSelectedChartCh(channelId);
+      setActiveEq(res);
+      onSessionUpdate(res.session);
+    } catch (ex) {
+      setErr(ex instanceof Error ? ex.message : String(ex));
+    } finally {
+      setSolvingId(null);
+    }
+  };
+
+  const handleRemeasureAndRefine = async () => {
+    setErr(null);
+    setExportMsg(null);
+    setActiveEq(null);
+    const hasExistingBands = Object.values(session.peq_bands_by_channel || {}).some(
+      (b) => Array.isArray(b) && b.length > 0
+    );
+    setStatusMsg(
+      hasExistingBands
+        ? "Measuring fresh room passes & appending additive refinement PEQ (keeping Pass 1 filters)..."
+        : "Measuring fresh room passes & solving Pass 1 PEQ against your target..."
+    );
+    try {
+      for (const ch of session.channels) {
+        await api.resetChannelMmmTraces(session.session_id, ch.id, hasExistingBands);
+      }
+      for (const ch of session.channels) {
+        await handleMeasureChannel(ch.id);
+      }
+      const allRes = await api.solveAllEq(session.session_id, {
+        target_curve_id: selectedCurveId,
+        max_boost_db: maxBoostDb,
+        append_refinement: hasExistingBands,
+      });
+      onSessionUpdate(allRes.session);
+      const nextResults: Record<string, SolveEqResponse> = {};
+      for (const item of allRes.results) {
+        nextResults[item.channel_id] = item;
+      }
+      setResultsByCh(nextResults);
+      if (allRes.results.length > 0) {
+        setActiveEq(allRes.results[0]);
+        setSelectedChartCh((prev) => (prev === "__all__" || nextResults[prev] ? prev : allRes.results[0].channel_id));
+      }
+      setStatusMsg(
+        hasExistingBands
+          ? "Additive refinement pass complete — export Equalizer APO .txt below (Pass 1 + Refinement stacked)."
+          : "Pass 1 complete — export Equalizer APO .txt below, apply it, then click Re-measure & Refine EQ to stack refinements."
+      );
+    } catch (ex) {
+      if (isRewNotRunningError(ex)) {
+        setRewOfflineErr(true);
+      } else {
+        setErr(ex instanceof Error ? ex.message : String(ex));
+      }
+    }
+  };
+
+  const handleExportEqApo = async (channelId?: string) => {
+    setErr(null);
+    setExportMsg(null);
+    try {
+      const res = await exportEqualizerApoFile(session.session_id, channelId);
+      if (res.cancelled) {
+        setExportMsg("Export cancelled.");
+      } else if (res.savedPath) {
+        setExportMsg(`Exported Equalizer APO config to: ${res.savedPath}`);
+      } else {
+        setExportMsg("Exported Equalizer APO config.");
+      }
+    } catch (ex) {
+      setErr(ex instanceof Error ? ex.message : String(ex));
+    }
+  };
+
+  const handleCopyEqApo = async () => {
+    setErr(null);
+    setExportMsg(null);
+    try {
+      const content = await api.getEqualizerApoText(session.session_id);
+      await navigator.clipboard.writeText(content);
+      setExportMsg("Copied combined Equalizer APO config to clipboard.");
+    } catch (ex) {
+      setErr(ex instanceof Error ? ex.message : String(ex));
+    }
+  };
+
+  const handleImportExistingPeq = async (e: ChangeEvent<HTMLInputElement>) => {
+    const file = e.target.files?.[0];
+    if (!file || !peqUploadChId) return;
+    setErr(null);
+    try {
+      const content = await file.text();
+      const updated = await api.importChannelPeq(session.session_id, peqUploadChId, file.name, content);
+      onSessionUpdate(updated);
+      setStatusMsg(`Imported existing PEQ profile for ${peqUploadChId}.`);
+    } catch (ex) {
+      setErr(ex instanceof Error ? ex.message : String(ex));
+    } finally {
+      if (peqUploadRef.current) peqUploadRef.current.value = "";
+    }
+  };
+
+  const submodeLabel = session.eq_only_submode === "iterate" ? "Iterate Existing EQ" : "Fresh EQ";
+  const bannerOffline = (
+    <RewOfflineBanner
+      visible={(!useMock && Boolean(rewStatus && !rewStatus.api_reachable)) || rewOfflineErr}
+      onLaunched={(st) => {
+        setRewOfflineErr(false);
+        onRewStatusChange?.(st);
+      }}
+    />
+  );
+
+  if (step === 0) {
+    return (
+      <Step1HardwareSetup
+        eqOnlyMode
+        session={session}
+        rewStatus={rewStatus ?? null}
+        onRewStatusChange={(st) => onRewStatusChange?.(st)}
+        onSessionUpdate={onSessionUpdate}
+        onNext={() => onStepChange(1)}
+      />
+    );
+  }
+
+  if (step === 1) {
+    return (
+      <StepShell
+        step={1}
+        title="EQ Only · Step 1: Room Noise Floor"
+        subtitle="Capture your silent room noise floor first so PEQ measurements verify clean signal-to-noise ratio."
+        stepTitle="Room Noise Floor"
+        tags={[
+          { label: `EQ Only · ${submodeLabel}`, tone: "info", tooltip: "4-step streamlined EQ-only workflow." },
+          { label: "Mute Speakers", tone: "warn", tooltip: "Turn off or mute all audio so REW measures the room noise floor cleanly." },
+        ]}
+        guideContent={
+          <p style={{ margin: 0, fontSize: "0.84rem" }}>
+            Silence fans and mute all speakers, then capture a short room-only noise floor so UTT verifies clean
+            signal-to-noise ratio when measuring EQ sweeps.
+          </p>
+        }
+      >
+        {bannerOffline}
+        {err && <div className="banner danger">{err}</div>}
+
+        <div className="ch-row">
+          <div className="row" style={{ gap: "0.5rem" }}>
+            <strong>Room Ambient Noise Floor</strong>
+            {ambientTrace && (
+              <span className="badge ok">
+                {session.ambient_noise_floor_db != null ? `${session.ambient_noise_floor_db.toFixed(1)} dB` : "Captured"}
+              </span>
+            )}
+          </div>
+          <button
+            type="button"
+            className={`btn ${ambientTrace ? "" : "primary"}`}
+            disabled={capturingAmbient}
+            onClick={handleCaptureAmbient}
+          >
+            {capturingAmbient ? "Listening..." : ambientTrace ? "Re-capture Noise Floor" : "Capture Room Noise Floor"}
+          </button>
+        </div>
+
+        {ambientPlot && <AcousticChart plot={ambientPlot} ambientPlot={ambientPlot} mode="snr" />}
+
+        <div className="step-footer">
+          <button type="button" className="btn" onClick={() => onStepChange(0)}>
+            ← Back to Setup
+          </button>
+          <button type="button" className="btn primary" onClick={() => onStepChange(2)}>
+            Continue to Step 2 · Target &amp; Topology →
+          </button>
+        </div>
+      </StepShell>
+    );
+  }
+
+  if (step === 2) {
+    return (
+      <StepShell
+        step={2}
+        title="EQ Only · Step 2: Target Curve & System Topology"
+        subtitle="Pick your target response (Flat / Studio Monitor, Harman, or house contour) and speaker layout."
+        stepTitle="Target & Topology"
+        tags={[{ label: `EQ Only · ${submodeLabel}`, tone: "info", tooltip: "Choose your target curve and speaker layout." }]}
+        guideContent={
+          <p style={{ margin: 0, fontSize: "0.84rem" }}>
+            Select 2.0 Full-Range, 2.1, or a multi-way layout along with your preferred target contour (such as Flat /
+            Studio Monitor or Harman).
+          </p>
+        }
+      >
+        {err && <div className="banner danger">{err}</div>}
+        {statusMsg && <div className="banner info">{statusMsg}</div>}
+
+        <div className="grid-2">
+          <label className="field">
+            System Topology
+            <select value={preset} onChange={(e) => setPreset(e.target.value)}>
+              <option value="stereo_2_0">2.0 Full-Range (Left + Right)</option>
+              <option value="stereo_2_1">2.1 (Left + Right + Subwoofer)</option>
+              <option value="2way_front_sub">2-Way Active Front + Sub (5 ch)</option>
+              <option value="3way_front_sub">3-Way Active Front + Sub (7 ch)</option>
+              <option value="2way_front">2-Way Active Front Only (4 ch)</option>
+            </select>
+          </label>
+
+          <label className="field">
+            EQ Workflow Sub-Mode
+            <select
+              value={session.eq_only_submode || "fresh"}
+              onChange={async (e) => {
+                const sub = e.target.value as "fresh" | "iterate";
+                const updated = await api.updateSession(session.session_id, { eq_only_submode: sub });
+                onSessionUpdate(updated);
+              }}
+            >
+              <option value="fresh">Fresh — Blank EQ</option>
+              <option value="iterate">Iterate — Refine Existing EQ Profile</option>
+            </select>
+          </label>
+        </div>
+
+        <div className="grid-2">
+          <label className="field">
+            Target Curve
+            <select value={selectedCurveId} onChange={(e) => setSelectedCurveId(e.target.value)}>
+              {targets.map((c) => (
+                <option key={c.id} value={c.id}>
+                  #{c.rank} · {c.name}
+                </option>
+              ))}
+            </select>
+          </label>
+
+          <label className="field">
+            Max PEQ Boost Cap (dB)
+            <input
+              type="number"
+              min={0}
+              max={6}
+              step={0.5}
+              value={maxBoostDb}
+              onChange={(e) => setMaxBoostDb(Number(e.target.value))}
+            />
+          </label>
+        </div>
+
+        <div className="row" style={{ gap: "0.45rem" }}>
+          <input
+            ref={customTargetRef}
+            type="file"
+            accept=".txt,.cal"
+            style={{ display: "none" }}
+            onChange={handleImportCustomTarget}
+          />
+          <button type="button" className="btn sm" onClick={() => customTargetRef.current?.click()}>
+            Import Custom Target (.txt)
+          </button>
+        </div>
+
+        {targets.length > 0 && (
+          <AcousticChart plot={null} mode="target_compare" targetCurves={targets} selectedCurveId={selectedCurveId} />
+        )}
+
+        <div className="step-footer">
+          <button type="button" className="btn" onClick={() => onStepChange(1)}>
+            ← Back
+          </button>
+          <button type="button" className="btn primary" onClick={handleSaveTargetAndTopology}>
+            Save &amp; Continue to Step 3 →
+          </button>
+        </div>
+      </StepShell>
+    );
+  }
+
+  if (step === 3) {
+    const isFullRange20 = session.topology_preset === "stereo_2_0";
+    return (
+      <StepShell
+        step={3}
+        title="EQ Only · Step 3: Current Crossover Points"
+        subtitle="Enter any existing HPF/LPF frequencies so PEQ cuts and shelves respect driver handoffs without boosting below cutoff."
+        stepTitle="Current Crossovers"
+        tags={[{ label: `EQ Only · ${submodeLabel}`, tone: "info", tooltip: "PEQ solver respects your entered HPF/LPF cutoffs." }]}
+        guideContent={
+          <p style={{ margin: 0, fontSize: "0.84rem" }}>
+            Enter any high-pass or low-pass crossover frequencies already active in your amp/DSP so EQ filters do not
+            boost below your speakers&apos; roll-off. Skip directly if running 2.0 Full-Range.
+          </p>
+        }
+      >
+        {err && <div className="banner danger">{err}</div>}
+
+        {isFullRange20 ? (
+          <div className="banner info" style={{ justifyContent: "space-between", flexWrap: "wrap", gap: "0.5rem" }}>
+            <span>
+              <strong>2.0 Full-Range Selected:</strong> No active crossover split required — you can skip directly to EQ
+              measurement.
+            </span>
+            <button type="button" className="btn sm primary" onClick={() => handleSaveCrossovers(true)}>
+              Skip — Full-Range 2.0 →
+            </button>
+          </div>
+        ) : (
+          <div style={{ display: "flex", flexDirection: "column", gap: "0.45rem" }}>
+            {session.channels.map((ch) => {
+              const ed = xoEdits[ch.id] || { hpf: "", lpf: "" };
+              return (
+                <div key={ch.id} className="ch-row">
+                  <strong>{ch.label}</strong>
+                  <div className="row" style={{ gap: "0.55rem" }}>
+                    <label className="row" style={{ gap: "0.25rem", fontSize: "0.78rem", color: "var(--text-muted)" }}>
+                      <span>HPF (Hz)</span>
+                      <input
+                        type="number"
+                        placeholder="Bypass"
+                        value={ed.hpf}
+                        onChange={(e) => setXoEdits({ ...xoEdits, [ch.id]: { ...ed, hpf: e.target.value } })}
+                        style={{ width: "80px" }}
+                      />
+                    </label>
+                    <label className="row" style={{ gap: "0.25rem", fontSize: "0.78rem", color: "var(--text-muted)" }}>
+                      <span>LPF (Hz)</span>
+                      <input
+                        type="number"
+                        placeholder="Bypass"
+                        value={ed.lpf}
+                        onChange={(e) => setXoEdits({ ...xoEdits, [ch.id]: { ...ed, lpf: e.target.value } })}
+                        style={{ width: "80px" }}
+                      />
+                    </label>
+                  </div>
+                </div>
+              );
+            })}
+          </div>
+        )}
+
+        <div className="step-footer">
+          <button type="button" className="btn" onClick={() => onStepChange(2)}>
+            ← Back
+          </button>
+          <button type="button" className="btn primary" onClick={() => handleSaveCrossovers(isFullRange20)}>
+            {isFullRange20 ? "Continue to Measure & PEQ →" : "Save Crossovers & Continue →"}
+          </button>
+        </div>
+      </StepShell>
+    );
+  }
+
+  return (
+    <StepShell
+      step={4}
+      title="EQ Only · Step 4: Measure & Iterative PEQ Loop"
+      subtitle="Measure each channel silently in the background, solve PEQ filters, export Equalizer APO (.txt), and re-measure anytime."
+      stepTitle="Measure & PEQ Loop"
+      tags={[{ label: `EQ Only · ${submodeLabel}`, tone: "info", tooltip: "Measure, solve PEQ, export Equalizer APO, and re-measure iteratively." }]}
+      guideContent={
+        <p style={{ margin: 0, fontSize: "0.84rem" }}>
+          Measure each channel silently in the background, solve PEQ against your target curve, download the combined
+          Equalizer APO (.txt) file, apply it, and click Re-measure &amp; Refine EQ to verify.
+        </p>
+      }
+    >
+      {bannerOffline}
+      {err && <div className="banner danger">{err}</div>}
+      {exportMsg && <div className="banner ok">{exportMsg}</div>}
+      {statusMsg && <div className="banner info">{statusMsg}</div>}
+      <SweepLevelBanner warning={sweepAlert?.warning} action={sweepAlert?.action} busy={measuringId !== null} />
+
+      <div style={{ display: "flex", flexDirection: "column", gap: "0.45rem" }}>
+        {session.channels.map((ch) => {
+          const count = mmmTraces.filter((t) => t.channel_id === ch.id).length;
+          const bands = session.peq_bands_by_channel?.[ch.id] || [];
+          return (
+            <div key={ch.id} className="ch-row">
+              <div className="row" style={{ gap: "0.45rem", flexWrap: "wrap" }}>
+                <strong>{ch.label}</strong>
+                {count > 0 && <span className="badge ok">{count} measured</span>}
+                {bands.length > 0 && <span className="badge info">{bands.length} PEQ bands</span>}
+              </div>
+              <div className="row" style={{ gap: "0.45rem" }}>
+                <button
+                  type="button"
+                  className={`btn ${count > 0 ? "" : "primary"}`}
+                  disabled={measuringId !== null}
+                  onClick={() => handleMeasureChannel(ch.id)}
+                >
+                  {measuringId === ch.id ? "Measuring..." : count > 0 ? "Measure Again" : "Measure"}
+                </button>
+                <button
+                  type="button"
+                  className="btn primary"
+                  disabled={count === 0 || solvingId !== null}
+                  onClick={() => handleSolveChannel(ch.id)}
+                >
+                  {solvingId === ch.id ? "Solving..." : "Solve EQ"}
+                </button>
+                <button type="button" className="btn sm" onClick={() => handleExportEqApo(ch.id)}>
+                  {ch.id}_EQAPO.txt
+                </button>
+              </div>
+            </div>
+          );
+        })}
+      </div>
+
+      <div className="row" style={{ justifyContent: "space-between", flexWrap: "wrap", gap: "0.5rem" }}>
+        <div className="row" style={{ gap: "0.45rem", flexWrap: "wrap" }}>
+          <button type="button" className="btn primary" onClick={() => handleExportEqApo()}>
+            Export Equalizer APO (.txt)
+          </button>
+          <button type="button" className="btn" onClick={handleCopyEqApo}>
+            Copy to Clipboard
+          </button>
+          {(() => {
+            const maxPass = Object.values(session.peq_bands_by_channel || {}).reduce((mx, bs) => {
+              for (const b of bs || []) {
+                mx = Math.max(mx, b.pass_number || 1);
+              }
+              return mx;
+            }, 0);
+            return maxPass > 1 ? <span className="badge ok">{maxPass} Passes Stacked</span> : null;
+          })()}
+        </div>
+        <button
+          type="button"
+          className="btn primary"
+          disabled={measuringId !== null || solvingId !== null}
+          onClick={handleRemeasureAndRefine}
+        >
+          Re-measure &amp; Refine EQ
+        </button>
+      </div>
+
+      {session.eq_only_submode === "iterate" && (
+        <DetailFlap summary="Optional: Import Existing PEQ (.txt) Before Refining" defaultOpen={false}>
+          <div className="row" style={{ gap: "0.45rem", flexWrap: "wrap" }}>
+            <select value={peqUploadChId} onChange={(e) => setPeqUploadChId(e.target.value)}>
+              {session.channels.map((c) => (
+                <option key={c.id} value={c.id}>
+                  {c.label}
+                </option>
+              ))}
+            </select>
+            <input
+              ref={peqUploadRef}
+              type="file"
+              accept=".txt"
+              style={{ display: "none" }}
+              onChange={handleImportExistingPeq}
+            />
+            <button type="button" className="btn sm" onClick={() => peqUploadRef.current?.click()}>
+              Upload REW / Equalizer APO (.txt)
+            </button>
+          </div>
+        </DetailFlap>
+      )}
+
+      {(() => {
+        const chWithData = session.channels.filter((c) => Boolean(resultsByCh[c.id] || plotsByCh[c.id]?.fr));
+        if (chWithData.length === 0 && !activeEq) return null;
+        const effectiveSelected =
+          selectedChartCh === "__all__" && chWithData.length >= 2
+            ? "__all__"
+            : chWithData.some((c) => c.id === selectedChartCh)
+            ? selectedChartCh
+            : activeEq?.channel_id || chWithData[0]?.id || "";
+        const selChannel = session.channels.find((c) => c.id === effectiveSelected) || null;
+        const selEq = (selChannel && resultsByCh[selChannel.id]) || (activeEq?.channel_id === selChannel?.id ? activeEq : null);
+        const selPlot = selChannel ? plotsByCh[selChannel.id] : null;
+        const compareSeries: AcousticChartSeries[] =
+          effectiveSelected === "__all__"
+            ? chWithData
+                .map((c, idx): AcousticChartSeries | null => {
+                  const r = resultsByCh[c.id];
+                  const p = plotsByCh[c.id]?.fr;
+                  if (r) {
+                    const useAfter = showPredicted && r.predicted_db.length > 0;
+                    return {
+                      id: c.id,
+                      label: `${c.label} (${useAfter ? "After-EQ" : "Raw"})`,
+                      color: COMPARE_COLORS[idx % COMPARE_COLORS.length],
+                      frequencies_hz: r.frequencies_hz,
+                      magnitude_db: useAfter ? r.predicted_db : r.raw_db,
+                    };
+                  }
+                  if (p && showRaw) {
+                    return {
+                      id: c.id,
+                      label: `${c.label} (Raw)`,
+                      color: COMPARE_COLORS[idx % COMPARE_COLORS.length],
+                      frequencies_hz: p.frequencies_hz,
+                      magnitude_db: p.magnitude_db,
+                    };
+                  }
+                  return null;
+                })
+                .filter((s): s is AcousticChartSeries => s !== null)
+            : [];
+        const refEq = chWithData.map((c) => resultsByCh[c.id]).find(Boolean) || activeEq;
+
+        return (
+          <div style={{ display: "flex", flexDirection: "column", gap: "0.65rem" }}>
+            <div className="row" style={{ justifyContent: "space-between", flexWrap: "wrap", gap: "0.45rem" }}>
+              <div className="row" style={{ gap: "0.35rem", flexWrap: "wrap" }}>
+                {session.channels.map((ch) => (
+                  <button
+                    key={`pill-${ch.id}`}
+                    type="button"
+                    className={`btn sm ${effectiveSelected === ch.id ? "primary" : ""}`}
+                    onClick={() => setSelectedChartCh(ch.id)}
+                  >
+                    {ch.label}
+                  </button>
+                ))}
+                {chWithData.length >= 2 && (
+                  <button
+                    type="button"
+                    className={`btn sm ${effectiveSelected === "__all__" ? "primary" : ""}`}
+                    onClick={() => setSelectedChartCh("__all__")}
+                  >
+                    Compare All
+                  </button>
+                )}
+              </div>
+              <div className="row" style={{ gap: "0.6rem", fontSize: "0.78rem" }}>
+                <label className="row" style={{ gap: "0.25rem", cursor: "pointer" }}>
+                  <input type="checkbox" checked={showRaw} onChange={(e) => setShowRaw(e.target.checked)} />
+                  <span>Raw</span>
+                </label>
+                <label className="row" style={{ gap: "0.25rem", cursor: "pointer" }}>
+                  <input type="checkbox" checked={showPredicted} onChange={(e) => setShowPredicted(e.target.checked)} />
+                  <span>After-EQ</span>
+                </label>
+                <label className="row" style={{ gap: "0.25rem", cursor: "pointer" }}>
+                  <input type="checkbox" checked={showTarget} onChange={(e) => setShowTarget(e.target.checked)} />
+                  <span>Target</span>
+                </label>
+              </div>
+            </div>
+
+            {effectiveSelected === "__all__" && compareSeries.length > 0 ? (
+              <AcousticChart
+                plot={null}
+                mode="fr"
+                series={compareSeries}
+                freqsOverrideHz={refEq?.frequencies_hz}
+                targetDb={refEq?.target_db}
+                showRaw={showRaw}
+                showPredicted={showPredicted}
+                showTarget={showTarget}
+              />
+            ) : selEq ? (
+              <>
+                <AcousticChart
+                  plot={null}
+                  mode="fr"
+                  freqsOverrideHz={selEq.frequencies_hz}
+                  rawOverrideDb={selEq.raw_db}
+                  targetDb={selEq.target_db}
+                  predictedDb={selEq.predicted_db}
+                  nullMasks={selEq.null_masks}
+                  reflectionSpikes={selEq.reflection_spikes}
+                  passbandHz={[selChannel?.dsp_state.hpf_hz ?? null, selChannel?.dsp_state.lpf_hz ?? null]}
+                  showRaw={showRaw}
+                  showPredicted={showPredicted}
+                  showTarget={showTarget}
+                  titleOverride={`${selChannel?.label || selEq.channel_id} — Solve EQ`}
+                />
+                <ManualDspCard card={selEq.dsp_card} />
+              </>
+            ) : selPlot?.fr ? (
+              <AcousticChart
+                plot={selPlot}
+                mode="fr"
+                passbandHz={[selChannel?.dsp_state.hpf_hz ?? null, selChannel?.dsp_state.lpf_hz ?? null]}
+                showRaw={showRaw}
+                showPredicted={false}
+                showTarget={false}
+                titleOverride={`${selChannel?.label || ""} — Measured FR`}
+              />
+            ) : null}
+          </div>
+        );
+      })()}
+
+      <div className="step-footer">
+        <button type="button" className="btn" onClick={() => onStepChange(3)}>
+          ← Back to Step 3
+        </button>
+        <span />
+      </div>
+    </StepShell>
+  );
+}

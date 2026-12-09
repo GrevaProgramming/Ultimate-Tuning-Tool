@@ -29,6 +29,7 @@ _VK_M = 0x4D
 _VK_S = 0x53
 _VK_T = 0x54
 _KEYEVENTF_KEYUP = 0x0002
+_SW_SHOWNOACTIVATE = 4
 _SW_MINIMIZE = 6
 _SW_SHOWMINNOACTIVE = 7
 _SW_RESTORE = 9
@@ -302,11 +303,21 @@ def _default_minimize_hwnd(hwnd: int) -> None:
         user32.ShowWindow(hwnd, _SW_MINIMIZE)
 
 
+def _show_no_activate(hwnd: int) -> None:
+    """Reveal a minimized window strictly without activating or stealing foreground focus."""
+    if os.name != "nt" or not hwnd:
+        return
+    user32 = ctypes.windll.user32
+    if hasattr(user32, "ShowWindow"):
+        user32.ShowWindow(hwnd, _SW_SHOWNOACTIVATE)
+
+
 def minimize_rew_window(
     rew_hwnd: Optional[int] = None,
     *,
     retries: int = 3,
     delay_s: float = 0.12,
+    ignore_non_blocking_dialogs: bool = False,
     discover_fn: Optional[Callable[[], tuple[Optional[int], set[int], list[tuple[int, int, str]]]]] = None,
     minimize_fn: Optional[Callable[[int], None]] = None,
     is_iconic_fn: Optional[Callable[[int], bool]] = None,
@@ -322,7 +333,8 @@ def minimize_rew_window(
             return False
         for hwnd, pid, title in windows:
             if pid in rew_pids and hwnd != target and title.strip():
-                return False
+                if not ignore_non_blocking_dialogs or _is_blocking_dialog_title(title):
+                    return False
 
         do_min = minimize_fn or _default_minimize_hwnd
         check_iconic = is_iconic_fn or (
@@ -343,11 +355,11 @@ def minimize_rew_window(
         return False
 
 
-def _safe_minimize_rew(rew_hwnd: int) -> bool:
-    """Minimize REW's main window only when no REW dialog is still open."""
+def _safe_minimize_rew(rew_hwnd: int, ignore_non_blocking_dialogs: bool = False) -> bool:
+    """Minimize REW's main window when no blocking REW dialog is still open."""
     if not rew_hwnd:
         return False
-    return minimize_rew_window(rew_hwnd)
+    return minimize_rew_window(rew_hwnd, ignore_non_blocking_dialogs=ignore_non_blocking_dialogs)
 
 
 _VK_F24 = 0x87
@@ -478,19 +490,39 @@ class WindowsUiaSweepTrigger:
             win = app.window(title_re=title_regex)
             if not win.exists(timeout=0.3):
                 return False
-            # Try non-activating background InvokePattern first so REW stays out of the foreground
+            # Strictly non-activating InvokePattern so REW never enters the foreground
             for btn_title in button_titles:
                 btn = win.child_window(title_re=f".*{btn_title}.*", control_type="Button")
                 if btn.exists(timeout=0.15):
-                    try:
-                        btn.invoke()
-                        return True
-                    except Exception:
-                        win.set_focus()
-                        btn.invoke()
-                        return True
+                    btn.invoke()
+                    return True
         except Exception:
             return False
+        return False
+
+    def _invoke_with_minimized_fallback(
+        self,
+        pid: int,
+        title_regex: str,
+        button_titles: tuple[str, ...],
+        hwnd: Optional[int],
+    ) -> bool:
+        """Invoke via UIA; if Java Swing fails while iconic, reveal via SW_SHOWNOACTIVATE and retry."""
+        if self._try_pywinauto_invoke(pid, title_regex, button_titles):
+            return True
+        if os.name != "nt" or not hwnd:
+            return False
+        user32 = ctypes.windll.user32
+        if hasattr(user32, "IsIconic") and bool(user32.IsIconic(hwnd)):
+            _show_no_activate(hwnd)
+            time.sleep(0.08)
+            ok = self._try_pywinauto_invoke(pid, title_regex, button_titles)
+            record_event(
+                "rew_bridge",
+                "uia_minimized_fallback",
+                {"hwnd": hwnd, "title_re": title_regex, "buttons": list(button_titles), "succeeded": ok},
+            )
+            return ok
         return False
 
     def _try_dismiss_dialog_buttons(self, pid: int, title: str, button_titles: tuple[str, ...]) -> bool:
@@ -613,36 +645,23 @@ class WindowsUiaSweepTrigger:
         if os.name != "nt":
             raise RuntimeError("WindowsUiaSweepTrigger is only supported on Windows.")
 
-        caller_hwnd = self._get_foreground_hwnd()
         rew_hwnd_to_minimize: Optional[int] = None
-        brought_rew_forward = False
         try:
             if self.dismiss_blocking_dialogs():
-                time.sleep(0.15)
+                time.sleep(0.12)
 
             rew_hwnd, rew_pids = self._find_rew_context()
             rew_pid = next(iter(rew_pids))
+            rew_hwnd_to_minimize = rew_hwnd
             was_iconic = bool(ctypes.windll.user32.IsIconic(rew_hwnd))
             known_before = {h for h, p, _t in _enum_visible_windows() if p in rew_pids and h != rew_hwnd}
             measure_hwnd = _find_measure_window(rew_pids, rew_hwnd, known_before, timeout_s=0.06)
 
             if measure_hwnd is None:
-                # A minimized Java/Swing REW ignores keyboard shortcuts until it is restored AND focused.
-                if not _ensure_foreground(rew_hwnd):
-                    record_event(
-                        "rew_bridge",
-                        "free_trigger_failed",
-                        {"step": "focus_main", "was_minimized": was_iconic},
-                        level="ERROR",
-                    )
-                    raise RuntimeError(
-                        "UTT could not bring REW forward to start the sweep (Windows blocked the focus change). "
-                        "Click once on the REW window, then press Re-Sweep."
-                    )
-                brought_rew_forward = True
-                time.sleep(0.08)
-                _press_combo(_VK_CONTROL, _VK_M)
-                # Poll briefly while dismissing any blocker (e.g. "SPL not calibrated") before locking Measure dialog.
+                # Strictly non-activating UIA button invocation on REW's main window, with SW_SHOWNOACTIVATE fallback if iconic.
+                self._invoke_with_minimized_fallback(
+                    rew_pid, "(?i).*(rew|room eq wizard).*", ("Measure",), rew_hwnd
+                )
                 poll_deadline = time.monotonic() + max(self.post_open_delay_s, 1.5)
                 while time.monotonic() < poll_deadline:
                     if self.dismiss_blocking_dialogs():
@@ -662,73 +681,52 @@ class WindowsUiaSweepTrigger:
             )
 
             if measure_hwnd is None:
-                rew_hwnd_to_minimize = rew_hwnd
                 raise RuntimeError(
-                    "Could not open REW's 'Make a measurement' dialog automatically. "
-                    "Open REW, click Measure, verify settings, then click Re-Sweep."
+                    "Could not open REW's 'Make a measurement' dialog cleanly in the background. "
+                    "Click 'Measure' once inside REW, then click Re-Sweep."
                 )
 
-            # Try non-activating UIA InvokePattern first so REW stays out of the foreground whenever possible.
-            invoked = self._try_pywinauto_invoke(rew_pid, "(?i).*(make a measurement|measure).*", ("Start Measuring", "Start"))
+            invoked = self._invoke_with_minimized_fallback(
+                rew_pid,
+                "(?i).*(make a measurement|measure).*",
+                ("Start Measuring", "Start"),
+                measure_hwnd,
+            )
             if not invoked:
-                brought_rew_forward = True
-                if not _ensure_foreground(measure_hwnd):
-                    record_event(
-                        "rew_bridge",
-                        "free_trigger_failed",
-                        {"step": "focus_measure", "measure_window_found": True},
-                        level="ERROR",
-                    )
-                    raise RuntimeError(
-                        "UTT could not focus REW's Measure window to press Start. "
-                        "Click Start inside REW's Measure window."
-                    )
-                time.sleep(0.10)
-                _press_combo(_VK_MENU, _VK_S)
-                time.sleep(min(0.25, self.post_start_delay_s))
+                record_event(
+                    "rew_bridge",
+                    "free_trigger_failed",
+                    {"step": "uia_invoke_start", "measure_window_found": True},
+                    level="ERROR",
+                )
+                raise RuntimeError(
+                    "UTT could not trigger REW's Start button silently in the background. "
+                    "Verify REW's Measure dialog is not blocked by an open popup."
+                )
 
-            rew_hwnd_to_minimize = rew_hwnd
-            time.sleep(0.15)
+            time.sleep(0.12)
             self.dismiss_blocking_dialogs()
-
-            still_open = _find_measure_window(rew_pids, rew_hwnd, known_before, timeout_s=0.08) is not None
-            if still_open and not invoked:
-                _press_key(_VK_SPACE)
-                time.sleep(min(0.25, self.post_start_delay_s))
-                self.dismiss_blocking_dialogs()
         finally:
             if rew_hwnd_to_minimize:
                 _safe_minimize_rew(rew_hwnd_to_minimize)
-            if brought_rew_forward:
-                self._restore_foreground_hwnd(caller_hwnd)
 
     def trigger_rew_rta(self, action: str = "toggle") -> None:
-        """Open REW's PID-scoped RTA window (Ctrl+Shift+T) and send Alt+T / Alt+S, then restore focus."""
+        """Trigger REW's RTA window via strictly non-activating UIA InvokePattern, keeping REW minimized."""
         if os.name != "nt":
             raise RuntimeError("WindowsUiaSweepTrigger is only supported on Windows.")
 
-        caller_hwnd = self._get_foreground_hwnd()
         rew_hwnd_to_minimize: Optional[int] = None
         try:
             self.dismiss_blocking_dialogs()
             rew_hwnd, rew_pids = self._find_rew_context()
             rew_pid = next(iter(rew_pids))
+            rew_hwnd_to_minimize = rew_hwnd
             rta_hwnd = (
                 _wait_for_pid_window(rew_pids, "rta", timeout_s=0.06)
                 or _wait_for_pid_window(rew_pids, "spectrum", timeout_s=0.06)
             )
             if rta_hwnd is None:
-                rew_hwnd_to_minimize = rew_hwnd
-                _focus_hwnd(rew_hwnd)
-                time.sleep(0.15)
-                user32 = ctypes.windll.user32
-                user32.keybd_event(_VK_CONTROL, 0, 0, 0)
-                user32.keybd_event(_VK_SHIFT, 0, 0, 0)
-                user32.keybd_event(_VK_T, 0, 0, 0)
-                time.sleep(0.03)
-                user32.keybd_event(_VK_T, 0, _KEYEVENTF_KEYUP, 0)
-                user32.keybd_event(_VK_SHIFT, 0, _KEYEVENTF_KEYUP, 0)
-                user32.keybd_event(_VK_CONTROL, 0, _KEYEVENTF_KEYUP, 0)
+                self._invoke_with_minimized_fallback(rew_pid, "(?i).*(rew|room eq wizard).*", ("RTA",), rew_hwnd)
                 rta_hwnd = (
                     _wait_for_pid_window(rew_pids, "rta", timeout_s=self.post_open_delay_s)
                     or _wait_for_pid_window(rew_pids, "spectrum", timeout_s=0.08)
@@ -737,21 +735,12 @@ class WindowsUiaSweepTrigger:
 
             norm = action.strip().lower()
             btn_titles = ("Save",) if norm == "save" else ("Start", "Stop")
-            if self._try_pywinauto_invoke(rew_pid, "(?i).*(rta|spectrum).*", btn_titles):
+            if self._invoke_with_minimized_fallback(rew_pid, "(?i).*(rta|spectrum).*", btn_titles, rta_hwnd):
                 return
-
-            rew_hwnd_to_minimize = rew_hwnd
-            _focus_hwnd(rta_hwnd)
-            time.sleep(0.15)
-            if norm == "save":
-                _press_combo(_VK_MENU, _VK_S)
-            else:
-                _press_combo(_VK_MENU, _VK_T)
-            time.sleep(0.2)
+            raise RuntimeError(f"Could not trigger REW RTA '{norm}' via background UIA InvokePattern.")
         finally:
             if rew_hwnd_to_minimize:
                 _safe_minimize_rew(rew_hwnd_to_minimize)
-            self._restore_foreground_hwnd(caller_hwnd)
 
 
 class SweepCoordinator:
@@ -810,6 +799,8 @@ class SweepCoordinator:
 
         if on_status:
             on_status("Waiting for REW sweep measurement to finish...")
+        if self.client._transport is None and os.name == "nt":
+            await asyncio.to_thread(minimize_rew_window, ignore_non_blocking_dialogs=True)
 
         timeout = request.timeout_seconds or self.config.sweep_timeout_seconds
         deadline = time.monotonic() + timeout
@@ -818,6 +809,8 @@ class SweepCoordinator:
 
         while time.monotonic() < deadline:
             await asyncio.to_thread(self.uia_trigger.dismiss_blocking_dialogs)
+            if self.client._transport is None and os.name == "nt":
+                await asyncio.to_thread(minimize_rew_window, ignore_non_blocking_dialogs=True)
             current = await self.client.list_measurements()
             added = [m for m in current if m.id not in known_ids]
             if added:
@@ -844,12 +837,12 @@ class SweepCoordinator:
 
         await asyncio.to_thread(self.uia_trigger.dismiss_blocking_dialogs)
         if self.client._transport is None:
-            await asyncio.to_thread(minimize_rew_window)
+            await asyncio.to_thread(minimize_rew_window, ignore_non_blocking_dialogs=True)
 
         bundle = await self.client.pull_measurement_bundle(new_id)
         await asyncio.to_thread(self.uia_trigger.dismiss_blocking_dialogs)
         if self.client._transport is None:
-            await asyncio.to_thread(minimize_rew_window)
+            await asyncio.to_thread(minimize_rew_window, ignore_non_blocking_dialogs=True)
 
         app_warns = await self.client.get_application_warnings()
         meas_warns = extract_measurement_warnings(bundle.summary)
@@ -1053,6 +1046,8 @@ class MmmCoordinator:
             deadline = time.monotonic() + max(0.05, duration_s)
             while time.monotonic() < deadline:
                 await asyncio.sleep(min(0.25, max(0.02, duration_s / 4.0)))
+                if self.client._transport is None and os.name == "nt":
+                    await asyncio.to_thread(minimize_rew_window, ignore_non_blocking_dialogs=True)
                 try:
                     _merge_input_levels(await self.client.get_input_levels())
                 except Exception:

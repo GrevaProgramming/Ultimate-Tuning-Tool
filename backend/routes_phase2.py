@@ -109,6 +109,7 @@ class CreateSessionRequest(BaseModel):
     topology_preset: str = "2way_front_sub"
     dsp_mode: DspMode = DspMode.MANUAL
     tuning_mode: TuningMode = TuningMode.FRESH
+    eq_only_submode: str = "fresh"
 
 
 class UpdateSessionRequest(BaseModel):
@@ -118,6 +119,7 @@ class UpdateSessionRequest(BaseModel):
     completed_steps: Optional[list[int]] = None
     timing_ref_channel_id: Optional[str] = None
     tuning_mode: Optional[TuningMode] = None
+    eq_only_submode: Optional[str] = None
     iterate_eq_strategy: Optional[str] = None
     notes: Optional[str] = None
 
@@ -411,6 +413,18 @@ def raise_rew_http_error(exc: BaseException, fallback_prefix: str) -> NoReturn:
     if is_rew_offline_error(exc):
         raise RewOfflineError() from exc
     raise HTTPException(status_code=502, detail=f"{fallback_prefix}: {exc}") from exc
+
+
+async def _cleanup_rew_measurement(request: Request, measurement_id: Optional[str]) -> bool:
+    """Delete temporary measurement from REW strictly after local .npz + SQLite persistence."""
+    mid = (measurement_id or "").strip()
+    if not mid or mid.startswith("rta_"):
+        return False
+    try:
+        async with _make_rew_client(request, timeout=3.0) as client:
+            return await client.delete_measurement(mid)
+    except Exception:
+        return False
 
 
 def _require_session(store: SessionStore, session_id: str) -> TuningSession:
@@ -903,6 +917,8 @@ async def _capture_channel_measurement(
         pass_number=pass_num,
         current_hpf_hz=req.current_hpf_hz if stage == TraceStage.NEARFIELD_DISTORTION else None,
     )
+    if not req.use_mock:
+        await _cleanup_rew_measurement(request, trace.rew_measurement_id)
     safety_rep = (
         detect_sweep_safety_issues(
             channel=channel,
@@ -1058,12 +1074,15 @@ async def list_sessions(request: Request) -> list[TuningSession]:
 
 @router.post("/sessions", response_model=TuningSession)
 async def create_session(request: Request, payload: CreateSessionRequest) -> TuningSession:
+    if payload.eq_only_submode not in ("fresh", "iterate"):
+        raise HTTPException(status_code=422, detail="eq_only_submode must be 'fresh' or 'iterate'.")
     return _get_store(request).create_session(
         name=payload.name,
         vehicle=payload.vehicle,
         topology_preset=payload.topology_preset,
         dsp_mode=payload.dsp_mode,
         tuning_mode=payload.tuning_mode,
+        eq_only_submode=payload.eq_only_submode,
     )
 
 
@@ -1084,6 +1103,57 @@ async def update_session(
         session.name = payload.name
     if payload.vehicle is not None:
         session.vehicle = payload.vehicle
+    if payload.tuning_mode is not None and payload.tuning_mode != session.tuning_mode:
+        old_bucket = "eq_only" if session.tuning_mode == TuningMode.EQ_ONLY else "normal"
+        new_bucket = "eq_only" if payload.tuning_mode == TuningMode.EQ_ONLY else "normal"
+        if old_bucket != new_bucket:
+            session.mode_snapshots[old_bucket] = {
+                "topology_preset": session.topology_preset,
+                "channels": [c.model_dump(mode="json") for c in session.channels],
+                "peq_bands_by_channel": {k: list(v) for k, v in session.peq_bands_by_channel.items()},
+                "selected_target_curve_id": session.selected_target_curve_id,
+                "current_step": session.current_step,
+                "completed_steps": list(session.completed_steps),
+                "dirty_steps": list(session.dirty_steps),
+            }
+            restored = session.mode_snapshots.get(new_bucket)
+            if isinstance(restored, dict) and restored.get("channels"):
+                session.topology_preset = str(restored.get("topology_preset") or session.topology_preset)
+                session.channels = [ChannelConfig.model_validate(c) for c in restored["channels"]]
+                session.peq_bands_by_channel = {
+                    str(k): list(v) for k, v in (restored.get("peq_bands_by_channel") or {}).items()
+                }
+                if restored.get("selected_target_curve_id"):
+                    session.selected_target_curve_id = str(restored["selected_target_curve_id"])
+                if payload.current_step is None and restored.get("current_step") is not None:
+                    session.current_step = int(restored["current_step"])
+                if payload.completed_steps is None and restored.get("completed_steps") is not None:
+                    session.completed_steps = [int(s) for s in restored["completed_steps"]]
+                if restored.get("dirty_steps") is not None:
+                    session.dirty_steps = [int(s) for s in restored["dirty_steps"]]
+            elif new_bucket == "eq_only":
+                session.topology_preset = "stereo_2_0"
+                session.channels = build_topology_channels("stereo_2_0")
+                session.peq_bands_by_channel = {}
+                session.selected_target_curve_id = "flat_studio"
+                if payload.current_step is None:
+                    session.current_step = 0
+                if payload.completed_steps is None:
+                    session.completed_steps = []
+                session.dirty_steps = []
+            elif new_bucket == "normal" and session.topology_preset in ("stereo_2_0", "stereo_2_1"):
+                session.topology_preset = "2way_front_sub"
+                session.channels = build_topology_channels("2way_front_sub")
+                session.peq_bands_by_channel = {}
+                session.selected_target_curve_id = "audiofrog_wehmeyer"
+                if payload.current_step is None:
+                    session.current_step = 0
+                if payload.completed_steps is None:
+                    session.completed_steps = []
+                session.dirty_steps = []
+        session.tuning_mode = payload.tuning_mode
+    elif payload.tuning_mode is not None:
+        session.tuning_mode = payload.tuning_mode
     if payload.current_step is not None:
         session.current_step = payload.current_step
     if payload.completed_steps is not None:
@@ -1105,8 +1175,10 @@ async def update_session(
                     detail="Timing reference must be a tweeter (recommended) or midrange — subwoofers and midbass drivers are not valid acoustic timing references.",
                 )
         session.timing_ref_channel_id = payload.timing_ref_channel_id
-    if payload.tuning_mode is not None:
-        session.tuning_mode = payload.tuning_mode
+    if payload.eq_only_submode is not None:
+        if payload.eq_only_submode not in ("fresh", "iterate"):
+            raise HTTPException(status_code=422, detail="eq_only_submode must be 'fresh' or 'iterate'.")
+        session.eq_only_submode = payload.eq_only_submode
     if payload.iterate_eq_strategy is not None:
         if payload.iterate_eq_strategy not in ("bypass", "subtract_imported"):
             raise HTTPException(
@@ -1476,9 +1548,15 @@ async def update_topology(
         except Exception:
             pass
 
-    if 1 not in session.completed_steps:
-        session.completed_steps.append(1)
-    session.current_step = max(session.current_step, 2)
+    if session.tuning_mode == TuningMode.EQ_ONLY:
+        if payload.channels is not None:
+            if 0 not in session.completed_steps:
+                session.completed_steps.append(0)
+            session.current_step = max(session.current_step, 1)
+    else:
+        if 1 not in session.completed_steps:
+            session.completed_steps.append(1)
+        session.current_step = max(session.current_step, 2)
     return store.save_session(session)
 
 
@@ -1543,6 +1621,8 @@ async def measure_ambient_baseline(
         trigger_method=trigger_method,
         pass_number=pass_num,
     )
+    if not payload.use_mock:
+        await _cleanup_rew_measurement(request, trace.rew_measurement_id)
     if bundle.frequency_response and bundle.frequency_response.magnitude_db:
         session.ambient_noise_floor_db = round(float(np.median(bundle.frequency_response.magnitude_db)), 2)
     session.ambient_baseline_trace_id = trace.trace_id
@@ -1646,6 +1726,8 @@ async def measure_raw_driver(
         trigger_method=trigger_method,
         pass_number=pass_num,
     )
+    if not payload.use_mock:
+        await _cleanup_rew_measurement(request, trace.rew_measurement_id)
     safety_rep = (
         detect_sweep_safety_issues(
             channel=channel,
@@ -2219,6 +2301,8 @@ async def measure_channel_level(
         trigger_method=trigger_method,
         pass_number=pass_num,
     )
+    if not payload.use_mock:
+        await _cleanup_rew_measurement(request, trace.rew_measurement_id)
     snr_check = _check_trace_snr(store, session, bundle, channel)
     spl_db = (
         _compute_passband_spl(
@@ -2615,8 +2699,16 @@ async def submit_ear_check(
 @router.get("/sessions/{session_id}/traces", response_model=list[TraceRecord])
 async def list_session_traces(request: Request, session_id: str) -> list[TraceRecord]:
     store = _get_store(request)
-    _require_session(store, session_id)
-    return store.list_traces(session_id)
+    session = _require_session(store, session_id)
+    traces = store.list_traces(session_id)
+    if session.tuning_mode != TuningMode.EQ_ONLY:
+        active_ids = {c.id for c in session.channels}
+        traces = [
+            t
+            for t in traces
+            if not (t.channel_id in ("FL_Main", "FR_Main") and t.channel_id not in active_ids)
+        ]
+    return traces
 
 
 @router.get("/sessions/{session_id}/traces/{trace_id}/plot")

@@ -25,7 +25,7 @@ test.describe("Ultimate Tuning Tool E2E (Steps 00-10 + Resilience)", () => {
     interceptSessions = false;
     await page.getByRole("button", { name: "Retry Connection" }).click();
 
-    await expect(page.getByRole("dialog", { name: "Is this system already tuned?" })).toBeVisible();
+    await expect(page.getByRole("dialog", { name: "Select Tuning Mode" })).toBeVisible();
     expect(pageErrors).toEqual([]);
   });
 
@@ -100,9 +100,9 @@ test.describe("Ultimate Tuning Tool E2E (Steps 00-10 + Resilience)", () => {
     };
 
     // LaunchModeModal: Fresh Tune
-    const launchDialog = page.getByRole("dialog", { name: "Is this system already tuned?" });
+    const launchDialog = page.getByRole("dialog", { name: "Select Tuning Mode" });
     await expect(launchDialog).toBeVisible();
-    await launchDialog.getByRole("button", { name: /No — Fresh Tune/i }).click();
+    await launchDialog.getByRole("button", { name: /Fresh Tune/i }).click();
     await expect(launchDialog).toBeHidden();
 
     // Step 00: Gain Staging
@@ -164,6 +164,7 @@ test.describe("Ultimate Tuning Tool E2E (Steps 00-10 + Resilience)", () => {
     await openStepAccordion(/^2\./);
     await page.getByRole("button", { name: "Calculate Baseline Delays" }).click();
     await page.locator("summary", { hasText: "2. Level Set with Mic" }).click();
+    await expect(page.getByRole("button", { name: "Measure Level (Mic)", exact: true }).first()).toBeVisible();
     while ((await page.getByRole("button", { name: "Measure Level (Mic)", exact: true }).count()) > 0) {
       await page.getByRole("button", { name: "Measure Level (Mic)", exact: true }).first().click();
       await expect(page.getByRole("button", { name: "Measuring..." })).toHaveCount(0);
@@ -212,7 +213,7 @@ test.describe("Ultimate Tuning Tool E2E (Steps 00-10 + Resilience)", () => {
     await expect(page.getByText(/Solved EQ for/i)).toBeVisible();
     await expect(page.getByText("Helix .afpx")).toHaveCount(0);
     await expect(page.getByRole("link", { name: "Helix REQ .txt" })).toBeVisible();
-    await expect(page.getByRole("link", { name: "EqAPO .txt" })).toBeVisible();
+    await expect(page.getByRole("button", { name: "EqAPO .txt" })).toBeVisible();
     await page.getByRole("button", { name: /Continue to Step 8/i }).click();
 
     // Step 08: Phase Alignment & Sub-to-Midbass Wizard
@@ -263,9 +264,9 @@ test.describe("Ultimate Tuning Tool E2E (Steps 00-10 + Resilience)", () => {
 
     await page.goto("/");
 
-    const launchDialog = page.getByRole("dialog", { name: "Is this system already tuned?" });
+    const launchDialog = page.getByRole("dialog", { name: "Select Tuning Mode" });
     await expect(launchDialog).toBeVisible();
-    await launchDialog.getByRole("button", { name: /No — Fresh Tune/i }).click();
+    await launchDialog.getByRole("button", { name: /Fresh Tune/i }).click();
     await expect(launchDialog).toBeHidden();
 
     // Jump to Step 07 via sidebar navigation

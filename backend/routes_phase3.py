@@ -68,6 +68,7 @@ from backend.routes_phase2 import (
     MeasureResponse,
     SnrCheckResult,
     _check_trace_snr,
+    _cleanup_rew_measurement,
     _finalize_sweep_snr_and_warnings,
     _get_player,
     _get_store,
@@ -138,6 +139,7 @@ class SolveEqRequest(BaseModel):
     higher_accuracy: Optional[bool] = None
     power_averages: Optional[int] = Field(default=None, ge=1, le=12)
     use_weakest_speaker_leveling: bool = True
+    append_refinement: bool = False
 
 
 class NullMaskDto(BaseModel):
@@ -162,6 +164,7 @@ class PeqBandDto(BaseModel):
     q: float
     role: str
     notes: str
+    pass_number: Optional[int] = None
 
 
 class ChannelHeadroomDto(BaseModel):
@@ -665,6 +668,8 @@ async def measure_mmm(
         trigger_method=trigger_method,
         pass_number=pass_num,
     )
+    if not payload.use_mock:
+        await _cleanup_rew_measurement(request, trace.rew_measurement_id)
     if channel.pair_key in session.lr_dip_resolution_by_pair or channel.pair_key in session.lr_dip_offers_by_pair:
         session.lr_dip_resolution_by_pair.pop(channel.pair_key, None)
         session.lr_dip_offers_by_pair.pop(channel.pair_key, None)
@@ -706,18 +711,33 @@ async def measure_mmm(
     )
 
 
+def _merge_peq_pass_bands(
+    existing_bands: list[dict[str, Any]],
+    new_bands: list[dict[str, Any]],
+    append_refinement: bool,
+) -> list[dict[str, Any]]:
+    """Preserve earlier PEQ passes as pass blocks when append_refinement=True, else emit Pass 1."""
+    if not append_refinement or not existing_bands:
+        return [{**b, "pass_number": 1} for b in new_bands]
+    prior = [{**b, "pass_number": int(b.get("pass_number") or 1)} for b in existing_bands]
+    next_pass = max(int(b.get("pass_number") or 1) for b in prior) + 1
+    return prior + [{**b, "pass_number": next_pass} for b in new_bands]
+
+
 @router.delete("/sessions/{session_id}/channels/{channel_id}/mmm-traces")
 async def reset_channel_mmm_traces(
     request: Request,
     session_id: str,
     channel_id: str,
+    preserve_peq: bool = False,
 ) -> dict[str, Any]:
-    """Discard saved MMM_EQ traces (and solved PEQ bands) for one channel so it can be re-measured cleanly."""
+    """Discard saved MMM_EQ traces for one channel; clears PEQ bands unless preserve_peq=True."""
     store = _get_store(request)
     session = _require_session(store, session_id)
     ch = _require_channel(session, channel_id)
     deleted = store.delete_channel_traces(session_id, ch.id, TraceStage.MMM_EQ)
-    session.peq_bands_by_channel.pop(ch.id, None)
+    if not preserve_peq:
+        session.peq_bands_by_channel.pop(ch.id, None)
     session.lr_dip_resolution_by_pair.pop(ch.pair_key, None)
     session.lr_dip_offers_by_pair.pop(ch.pair_key, None)
     store.save_session(session)
@@ -995,10 +1015,15 @@ async def solve_unsmoothed_eq(
                     max_divergence_db=6.0,
                 )
                 if peer_saved is not None:
-                    session.peq_bands_by_channel[peer_ch.id] = [
+                    peer_new_dicts = [
                         {"freq_hz": b.freq_hz, "gain_db": b.gain_db, "q": b.q, "role": b.role, "notes": b.notes}
                         for b in peer_res.bands
                     ]
+                    session.peq_bands_by_channel[peer_ch.id] = _merge_peq_pass_bands(
+                        session.peq_bands_by_channel.get(peer_ch.id, []),
+                        peer_new_dicts,
+                        payload.append_refinement,
+                    )
                 if peer_chosen is not None:
                     left_ch = channel if channel.side == SpeakerSide.LEFT else peer_ch
                     right_ch = peer_ch if channel.side == SpeakerSide.LEFT else channel
@@ -1027,7 +1052,7 @@ async def solve_unsmoothed_eq(
                         else:
                             session.lr_dip_offers_by_pair.pop(channel.pair_key, None)
 
-    band_dicts = [
+    raw_band_dicts = [
         {
             "freq_hz": b.freq_hz,
             "gain_db": b.gain_db,
@@ -1037,6 +1062,11 @@ async def solve_unsmoothed_eq(
         }
         for b in eq_res.bands
     ]
+    band_dicts = _merge_peq_pass_bands(
+        session.peq_bands_by_channel.get(channel.id, []),
+        raw_band_dicts,
+        payload.append_refinement,
+    )
     session.selected_target_curve_id = curve_id
     session.max_boost_db = eq_res.max_boost_db
     session.peq_bands_by_channel[channel.id] = band_dicts
@@ -1189,6 +1219,7 @@ class SolveAllEqRequest(BaseModel):
     higher_accuracy: Optional[bool] = None
     power_averages: Optional[int] = Field(default=None, ge=1, le=12)
     use_weakest_speaker_leveling: bool = True
+    append_refinement: bool = False
 
 
 class SolveAllEqResponse(BaseModel):
@@ -1289,6 +1320,9 @@ async def solve_all_eq(
     results: list[SolveEqResponse] = []
     eq_results_by_id: dict[str, EqEngineResult] = {}
     solved_ids: list[str] = []
+    prior_bands_snapshot: dict[str, list[dict[str, Any]]] = {
+        c.id: list(session.peq_bands_by_channel.get(c.id, [])) for c in session.channels
+    }
     session.selected_target_curve_id = curve_id
     adapter = ManualDspAdapter()
 
@@ -1316,10 +1350,15 @@ async def solve_all_eq(
         )
         eq_results_by_id[ch.id] = eq_res
         session.max_boost_db = eq_res.max_boost_db
-        band_dicts = [
+        raw_band_dicts = [
             {"freq_hz": b.freq_hz, "gain_db": b.gain_db, "q": b.q, "role": b.role, "notes": b.notes}
             for b in eq_res.bands
         ]
+        band_dicts = _merge_peq_pass_bands(
+            prior_bands_snapshot.get(ch.id, []),
+            raw_band_dicts,
+            payload.append_refinement,
+        )
         session.peq_bands_by_channel[ch.id] = band_dicts
         solved_ids.append(ch.id)
         card = adapter.format_peq_bands(ch.label, ch.id, band_dicts, max_boost_db=eq_res.max_boost_db)
@@ -1407,10 +1446,15 @@ async def solve_all_eq(
             max_divergence_db=6.0,
         )
         for ch_pair, eq_pair in ((left_ch, eq_l), (right_ch, eq_r)):
-            new_dicts = [
+            raw_pair_dicts = [
                 {"freq_hz": b.freq_hz, "gain_db": b.gain_db, "q": b.q, "role": b.role, "notes": b.notes}
                 for b in eq_pair.bands
             ]
+            new_dicts = _merge_peq_pass_bands(
+                prior_bands_snapshot.get(ch_pair.id, []),
+                raw_pair_dicts,
+                payload.append_refinement,
+            )
             session.peq_bands_by_channel[ch_pair.id] = new_dicts
             r_dto = res_by_id[ch_pair.id]
             r_dto.bands = [PeqBandDto(**bd) for bd in new_dicts]
@@ -1903,6 +1947,8 @@ async def measure_phase(
         trigger_method=trigger_method,
         pass_number=pass_num,
     )
+    if not payload.use_mock:
+        await _cleanup_rew_measurement(request, trace.rew_measurement_id)
     safety_rep = (
         detect_sweep_safety_issues(
             channel=channel,
@@ -2283,6 +2329,7 @@ async def measure_sub_midbass_align(
         snr_check = _check_trace_snr(store, session, bundle, sub_ch)
         if bundle.frequency_response is None or not bundle.frequency_response.frequencies_hz:
             raise HTTPException(status_code=502, detail="Sub-align sweep returned no frequency response data.")
+        await _cleanup_rew_measurement(request, bundle.summary.id)
         freqs = np.asarray(bundle.frequency_response.frequencies_hz, dtype=np.float64)
         mags = np.asarray(bundle.frequency_response.magnitude_db, dtype=np.float64)
         band_lo = xo_hz * (2.0 ** (-1.0 / 3.0))

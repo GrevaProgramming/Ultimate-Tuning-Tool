@@ -48,6 +48,7 @@ class PeqBand:
     q: float
     role: str  # "surgical_cut" | "tonal_shape"
     notes: str = ""
+    pass_number: int = 1
 
 
 @dataclass(slots=True)

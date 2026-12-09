@@ -27,6 +27,7 @@ interface Props {
   onRewStatusChange: (status: RewDetectionStatus) => void;
   onSessionUpdate: (s: TuningSession) => void;
   onNext: () => void;
+  eqOnlyMode?: boolean;
 }
 
 export function Step1HardwareSetup({
@@ -35,6 +36,7 @@ export function Step1HardwareSetup({
   onRewStatusChange,
   onSessionUpdate,
   onNext,
+  eqOnlyMode = false,
 }: Props) {
   const [inputs, setInputs] = useState<AudioDeviceInfo[]>([]);
   const [outputs, setOutputs] = useState<AudioDeviceInfo[]>([]);
@@ -171,6 +173,10 @@ export function Step1HardwareSetup({
   }, [inputDev]);
 
   useEffect(() => {
+    setPreset(session.topology_preset);
+    setDspMode(session.dsp_mode);
+    if (session.input_device) setInputDev(session.input_device);
+    if (session.output_device) setOutputDev(session.output_device);
     const init: Record<
       string,
       {
@@ -289,12 +295,20 @@ export function Step1HardwareSetup({
   const handleSave = async (advance: boolean) => {
     setErr(null);
     try {
-      const updated = await api.updateTopology(session.session_id, {
-        topology_preset: preset,
-        dsp_mode: dspMode,
-        input_device: inputDev || null,
-        output_device: outputDev || null,
-      });
+      const updated = eqOnlyMode
+        ? await api.updateTopology(session.session_id, {
+            topology_preset: session.topology_preset,
+            dsp_mode: session.dsp_mode,
+            input_device: inputDev || null,
+            output_device: outputDev || null,
+            channels: session.channels,
+          })
+        : await api.updateTopology(session.session_id, {
+            topology_preset: preset,
+            dsp_mode: dspMode,
+            input_device: inputDev || null,
+            output_device: outputDev || null,
+          });
       onSessionUpdate(updated);
       if (rewStatus?.api_reachable) {
         api.getRewAudioDevices().then(setRewAudio).catch(() => {});
@@ -310,9 +324,13 @@ export function Step1HardwareSetup({
 
   return (
     <StepShell
-      step={1}
-      title="Setup: REW, Mic & Topology"
-      subtitle="Connect REW, select your Recommended WASAPI mic input + serial .cal file, and set speaker topology."
+      step={eqOnlyMode ? 0 : 1}
+      title={eqOnlyMode ? "EQ Only · Step 0: Hardware & REW Setup" : "Setup: REW, Mic & Topology"}
+      subtitle={
+        eqOnlyMode
+          ? "Connect REW, select your measurement mic & output interface, run Test Mic, and load your .cal file."
+          : "Connect REW, select your Recommended WASAPI mic input + serial .cal file, and set speaker topology."
+      }
       stepTitle="Hardware & REW Setup"
       tags={[
         {
@@ -326,9 +344,13 @@ export function Step1HardwareSetup({
           tooltip: "Windows lists each USB mic multiple times; choose WASAPI Exclusive to bypass Windows audio processing.",
         },
         {
-          label: session.tuning_mode === "iterate" ? "Iterate Mode" : "Fresh Tune",
+          label: eqOnlyMode
+            ? `EQ Only · ${session.eq_only_submode === "iterate" ? "Iterate" : "Fresh"}`
+            : session.tuning_mode === "iterate"
+            ? "Iterate Mode"
+            : "Fresh Tune",
           tone: "info",
-          tooltip: "Click the FRESH / ITERATE badge in the top-left brand header anytime to switch modes.",
+          tooltip: "Click the mode badge in the top-left brand header anytime to switch modes.",
         },
       ]}
       guideContent={
@@ -388,28 +410,32 @@ export function Step1HardwareSetup({
         );
       })()}
 
-      <div className="banner info" style={{ flexDirection: "column", alignItems: "stretch", gap: "0.3rem" }}>
-        <div className="row" style={{ justifyContent: "space-between", flexWrap: "wrap", gap: "0.4rem" }}>
-          <strong style={{ color: "var(--text-heading)" }}>Cabin &amp; Power Prep (Before Measuring)</strong>
-          <span className="badge info">Engine OFF / ACC</span>
+      {!eqOnlyMode && (
+        <div className="banner info" style={{ flexDirection: "column", alignItems: "stretch", gap: "0.3rem" }}>
+          <div className="row" style={{ justifyContent: "space-between", flexWrap: "wrap", gap: "0.4rem" }}>
+            <strong style={{ color: "var(--text-heading)" }}>Cabin &amp; Power Prep (Before Measuring)</strong>
+            <span className="badge info">Engine OFF / ACC</span>
+          </div>
+          <div style={{ fontSize: "0.82rem", color: "#cfd6e2" }}>
+            • <strong>Turn AC / HVAC fans completely OFF</strong> and roll all windows up for a quiet noise floor.
+            <br />• Use <strong>Engine OFF / Accessory (ACC) mode</strong> for the cleanest low-end cabin baseline —{" "}
+            <strong>Battery Warning:</strong> do not stay in ACC longer than ~20 minutes without a battery charger/tender
+            (or run the engine for a few minutes between tuning steps).
+          </div>
         </div>
-        <div style={{ fontSize: "0.82rem", color: "#cfd6e2" }}>
-          • <strong>Turn AC / HVAC fans completely OFF</strong> and roll all windows up for a quiet noise floor.
-          <br />• Use <strong>Engine OFF / Accessory (ACC) mode</strong> for the cleanest low-end cabin baseline —{" "}
-          <strong>Battery Warning:</strong> do not stay in ACC longer than ~20 minutes without a battery charger/tender
-          (or run the engine for a few minutes between tuning steps).
-        </div>
-      </div>
+      )}
 
       <div className="grid-2">
-        <label className="field">
-          Speaker Topology Preset
-          <select value={preset} onChange={(e) => setPreset(e.target.value)}>
-            <option value="2way_front_sub">2-Way Active Front + Subwoofer (5 ch)</option>
-            <option value="3way_front_sub">3-Way Active Front + Subwoofer (7 ch)</option>
-            <option value="2way_front">2-Way Active Front Only (4 ch)</option>
-          </select>
-        </label>
+        {!eqOnlyMode && (
+          <label className="field">
+            Speaker Topology Preset
+            <select value={preset} onChange={(e) => setPreset(e.target.value)}>
+              <option value="2way_front_sub">2-Way Active Front + Subwoofer (5 ch)</option>
+              <option value="3way_front_sub">3-Way Active Front + Subwoofer (7 ch)</option>
+              <option value="2way_front">2-Way Active Front Only (4 ch)</option>
+            </select>
+          </label>
+        )}
 
         <div className="field" style={{ minWidth: 0 }}>
           <div className="row" style={{ justifyContent: "space-between", gap: "0.35rem" }}>
@@ -642,7 +668,7 @@ export function Step1HardwareSetup({
         </div>
       )}
 
-      {session.tuning_mode === "iterate" && (
+      {!eqOnlyMode && session.tuning_mode === "iterate" && (
         <DetailFlap
           summary="Existing DSP Baseline (Required for Accurate Iterate Deltas)"
           badge={`${Object.keys(session.imported_peq_by_channel || {}).length} PEQ imported`}
@@ -837,7 +863,7 @@ export function Step1HardwareSetup({
         </DetailFlap>
       )}
 
-      {preset !== session.topology_preset && session.completed_steps.some((s) => s >= 2) && (
+      {!eqOnlyMode && preset !== session.topology_preset && session.completed_steps.some((s) => s >= 2) && (
         <div className="banner warn">
           Switching topology resets existing channel crossovers, delays, and calibration assignments.
         </div>
@@ -846,16 +872,18 @@ export function Step1HardwareSetup({
       {statusMsg && <div className="status-line">{statusMsg}</div>}
       {err && <div className="banner danger">{err}</div>}
 
-      <DetailFlap summary="Advanced DSP Target" badge={dspMode.toUpperCase()}>
-        <label className="field">
-          DSP Workflow Mode
-          <select value={dspMode} onChange={(e) => setDspMode(e.target.value as DspMode)}>
-            <option value="manual">Manual / Standard DSP (Full Export Support in Step 10)</option>
-            <option value="helix">Helix DSP PC-Tool Pack (REW PEQ .txt + Setup Sheet)</option>
-            <option value="minidsp">MiniDSP Biquad Preset Export</option>
-          </select>
-        </label>
-      </DetailFlap>
+      {!eqOnlyMode && (
+        <DetailFlap summary="Advanced DSP Target" badge={dspMode.toUpperCase()}>
+          <label className="field">
+            DSP Workflow Mode
+            <select value={dspMode} onChange={(e) => setDspMode(e.target.value as DspMode)}>
+              <option value="manual">Manual / Standard DSP (Full Export Support in Step 10)</option>
+              <option value="helix">Helix DSP PC-Tool Pack (REW PEQ .txt + Setup Sheet)</option>
+              <option value="minidsp">MiniDSP Biquad Preset Export</option>
+            </select>
+          </label>
+        </DetailFlap>
+      )}
 
       <div className="step-footer">
         <button className="btn" onClick={() => handleSave(false)}>

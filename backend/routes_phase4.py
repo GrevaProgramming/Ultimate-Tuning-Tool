@@ -5,7 +5,8 @@ from __future__ import annotations
 import base64
 from dataclasses import asdict
 from datetime import datetime, timezone
-from typing import Optional
+from pathlib import Path
+from typing import Any, Optional
 import uuid
 
 from fastapi import APIRouter, HTTPException, Request
@@ -20,9 +21,11 @@ from backend.acoustic.snr import SnrCheckResult
 from backend.acoustic.targets import evaluate_target_curve
 from backend.audio.generator import SignalType
 from backend.diagnostics import record_event
+from backend.paths import get_user_data_dir
 from backend.dsp_targets.base import DspInstructionCard, DspInstructionRow
 from backend.dsp_targets.exporter import (
     build_peq_export_zip,
+    format_equalizer_apo_session_txt,
     format_equalizer_apo_txt,
     format_full_car_tuning_sheet,
     format_helix_manual_sheet,
@@ -37,6 +40,7 @@ from backend.rew_bridge.mock_rew import create_mock_rew_app
 from backend.rew_bridge.models import FrequencyResponseData, MeasurementBundle, MeasurementSummary
 from backend.routes_phase2 import (
     _check_trace_snr,
+    _cleanup_rew_measurement,
     _finalize_sweep_snr_and_warnings,
     _get_player,
     _get_store,
@@ -547,6 +551,18 @@ async def export_helix_manual_sheet(request: Request, session_id: str) -> PlainT
     )
 
 
+@router.get("/sessions/{session_id}/export/equalizer-apo")
+async def export_equalizer_apo_session(request: Request, session_id: str) -> PlainTextResponse:
+    store = _get_store(request)
+    session = _require_session(store, session_id)
+    safe_sess = "".join(c if c.isalnum() or c in "-_" else "_" for c in session.name).strip("_") or "utt_tune"
+    content = format_equalizer_apo_session_txt(session)
+    return PlainTextResponse(
+        content=content,
+        headers={"Content-Disposition": f'attachment; filename="{safe_sess}_EqualizerAPO.txt"'},
+    )
+
+
 @router.get("/sessions/{session_id}/export/equalizer-apo/{channel_id}")
 async def export_equalizer_apo(request: Request, session_id: str, channel_id: str) -> PlainTextResponse:
     store = _get_store(request)
@@ -563,6 +579,66 @@ async def export_equalizer_apo(request: Request, session_id: str, channel_id: st
         content=content,
         headers={"Content-Disposition": f'attachment; filename="{ch.id}_EQAPO.txt"'},
     )
+
+
+class SaveEqualizerApoRequest(BaseModel):
+    channel_id: Optional[str] = None
+    target_path: Optional[str] = None
+    filename: Optional[str] = None
+
+
+@router.post("/sessions/{session_id}/export/equalizer-apo/save")
+async def save_equalizer_apo_to_disk(
+    request: Request,
+    session_id: str,
+    payload: SaveEqualizerApoRequest,
+) -> dict[str, Any]:
+    """Write Equalizer APO config to disk (defaulting to EqualizerAPO/config if writable, Downloads, or app exports)."""
+    store = _get_store(request)
+    session = _require_session(store, session_id)
+    if payload.channel_id:
+        ch = _require_channel(session, payload.channel_id)
+        content = format_equalizer_apo_txt(
+            ch,
+            session.peq_bands_by_channel.get(ch.id, []),
+            apf_recommendations=session.apf_recommendations,
+            session_name=session.name,
+        )
+        default_name = payload.filename or f"{ch.id}_EQAPO.txt"
+    else:
+        content = format_equalizer_apo_session_txt(session)
+        default_name = payload.filename or "EqualizerAPO_UTT.txt"
+
+    if payload.target_path:
+        dest = Path(payload.target_path).expanduser().resolve()
+    else:
+        eqapo_dir = Path("C:/Program Files/EqualizerAPO/config")
+        downloads_dir = Path.home() / "Downloads"
+        if eqapo_dir.is_dir():
+            base_dir = eqapo_dir
+        elif downloads_dir.is_dir():
+            base_dir = downloads_dir
+        else:
+            base_dir = get_user_data_dir() / "exports"
+        dest = base_dir / Path(default_name).name
+
+    raw_bytes = content.encode("utf-8")
+    try:
+        dest.parent.mkdir(parents=True, exist_ok=True)
+        dest.write_bytes(raw_bytes)
+    except PermissionError:
+        if payload.target_path:
+            raise
+        fallback_dir = (Path.home() / "Downloads") if (Path.home() / "Downloads").is_dir() else (get_user_data_dir() / "exports")
+        dest = fallback_dir / Path(default_name).name
+        dest.parent.mkdir(parents=True, exist_ok=True)
+        dest.write_bytes(raw_bytes)
+
+    return {
+        "saved_path": str(dest),
+        "bytes_written": len(raw_bytes),
+        "content": content,
+    }
 
 
 @router.get("/sessions/{session_id}/backup")
@@ -729,6 +805,8 @@ async def verify_full_system_mmm(
         trigger_method=trigger_method,
         pass_number=pass_num,
     )
+    if not payload.use_mock:
+        await _cleanup_rew_measurement(request, trace.rew_measurement_id)
     snr_check, _merged_warns, sweep_warn, vol_action = _finalize_sweep_snr_and_warnings(
         store,
         session,

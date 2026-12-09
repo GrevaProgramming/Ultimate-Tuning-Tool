@@ -175,10 +175,11 @@ code {
 .step-nav {
   display: flex;
   flex-direction: column;
-  justify-content: space-between;
-  gap: 0.08rem;
+  justify-content: flex-start;
+  gap: 0.22rem;
   flex: 1;
   min-height: 0;
+  overflow-y: auto;
 }
 
 .step-btn {

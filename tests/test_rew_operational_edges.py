@@ -1805,3 +1805,565 @@ def test_iterate_mode_crossover_slopes_and_hpf_slope_recalc(tmp_path):
         assert rdata["electrical_slope_db"] == 12
         assert rdata["electrical_type"] == "Butterworth"
         assert rdata["natural_rolloff_db_per_oct"] >= 9.0
+
+
+def test_strictly_non_activating_measure_and_rta_triggers(monkeypatch):
+    from backend.rew_bridge import automation
+
+    trig = automation.WindowsUiaSweepTrigger()
+    monkeypatch.setattr(automation.os, "name", "nt")
+    monkeypatch.setattr(automation, "_discover_rew_windows", lambda: (2001, {555}, [(2001, 555, "REW V5.40 Beta 152")]))
+    monkeypatch.setattr(automation, "_check_uipi_elevation_mismatch", lambda _pid: None)
+    monkeypatch.setattr(
+        automation,
+        "_enum_visible_windows",
+        lambda: [(2001, 555, "REW V5.40 Beta 152"), (2002, 555, "Make a measurement"), (2003, 555, "RTA 1/48")],
+    )
+    fg_calls: list[str] = []
+    monkeypatch.setattr(automation, "_ensure_foreground", lambda *_a, **_kw: fg_calls.append("ensure") or True)
+    monkeypatch.setattr(automation, "_focus_hwnd", lambda *_a, **_kw: fg_calls.append("focus") or True)
+    monkeypatch.setattr(automation, "_safe_minimize_rew", lambda *_a, **_kw: True)
+    monkeypatch.setattr(automation.ctypes.windll.user32, "IsIconic", lambda _h: True, raising=False)
+    monkeypatch.setattr(trig, "dismiss_blocking_dialogs", lambda: 0)
+    monkeypatch.setattr(trig, "_try_pywinauto_invoke", lambda _pid, _re, _btns: True)
+    monkeypatch.setattr(automation.time, "sleep", lambda _s: None)
+
+    trig.trigger_rew_measure()
+    trig.trigger_rew_rta("start")
+    assert fg_calls == []
+
+
+def test_auto_delete_rew_measurement_after_save_and_close_owned_rew_only(tmp_path, monkeypatch):
+    import asyncio
+    from fastapi.testclient import TestClient
+    import httpx
+    import pytest
+    from backend.app import create_app
+    from backend.config import AppConfig
+    from backend.rew_bridge import launcher
+    from backend.rew_bridge.automation import SweepTriggerBackend
+    from backend.rew_bridge.mock_rew import create_mock_rew_app
+    from backend.session.store import SessionStore
+
+    mock_rew = create_mock_rew_app(pro_licensed=False)
+    transport = httpx.ASGITransport(app=mock_rew)
+    store = SessionStore(db_path=tmp_path / "sessions.db", projects_dir=tmp_path / "projects")
+    app = create_app(AppConfig())
+    app.state.store = store
+    app.state.rew_transport = transport
+
+    class _SimTrigger(SweepTriggerBackend):
+        def dismiss_blocking_dialogs(self) -> int:
+            return 0
+
+        def trigger_rew_measure(self) -> None:
+            mock_rew.state.add_synthetic_measurement(title="Temp_REW_Slot")
+
+        def trigger_rew_rta(self, action: str = "toggle") -> None:
+            pass
+
+    app.state.rew_uia_trigger = _SimTrigger()
+
+    with TestClient(app) as client:
+        sess = client.post("/api/sessions", json={"name": "CleanupTest", "topology_preset": "stereo_2_0"}).json()
+        sid = sess["session_id"]
+        ch_id = sess["channels"][0]["id"]
+
+        # Capture in non-mock sim mode -> must persist locally AND delete REW sidebar measurement
+        resp = client.post(
+            f"/api/sessions/{sid}/measure/listening-position",
+            json={"channel_id": ch_id, "start_freq_hz": 120, "end_freq_hz": 20000, "use_mock": False},
+        )
+        assert resp.status_code == 200
+        assert len(store.list_traces(sid)) == 1
+
+        async def _remaining():
+            async with httpx.AsyncClient(base_url="http://rew.sim", transport=transport) as c:
+                return (await c.get("/measurements")).json()
+
+        assert asyncio.run(_remaining()) == {}
+
+        # If local store.save_trace raises, measurement must NOT be deleted from REW
+        def _boom(*_a, **_kw):
+            raise RuntimeError("disk full")
+
+        monkeypatch.setattr(store, "save_trace", _boom)
+        with pytest.raises(RuntimeError, match="disk full"):
+            client.post(
+                f"/api/sessions/{sid}/measure/listening-position",
+                json={"channel_id": ch_id, "start_freq_hz": 120, "end_freq_hz": 20000, "use_mock": False},
+            )
+        assert len(asyncio.run(_remaining())) == 1
+
+    # Owned REW shutdown leaves external REW untouched and closes only owned PID/Popen
+    launcher._owned_rew_process = None
+    launcher._owned_rew_pid = None
+    assert launcher.close_owned_rew() is False
+
+    class _FakeProc:
+        pid = 4321
+        terminated = False
+
+        def poll(self):
+            return 0 if self.terminated else None
+
+        def terminate(self):
+            self.terminated = True
+
+        def wait(self, timeout=None):
+            return 0
+
+    closed_hwnds: list[int] = []
+    terminate_calls = 0
+    fake_proc = _FakeProc()
+    orig_term = fake_proc.terminate
+
+    def _count_term():
+        nonlocal terminate_calls
+        terminate_calls += 1
+        orig_term()
+
+    fake_proc.terminate = _count_term
+    launcher._owned_rew_process = fake_proc
+    launcher._owned_rew_pid = 4321
+    monkeypatch.setattr(launcher.os, "name", "nt")
+    ok = launcher.close_owned_rew(
+        timeout_s=0.1,
+        enum_fn=lambda: [(100, 4321, "REW UTT"), (200, 9999, "REW External")],
+        post_close_fn=lambda h: closed_hwnds.append(h),
+    )
+    assert ok is True
+    assert closed_hwnds == [100]
+    assert launcher._owned_rew_process is None
+    assert launcher._owned_rew_pid is None
+    assert terminate_calls <= 1
+    # Strict idempotency across lifespan, atexit, and desktop/main teardown calls
+    assert launcher.close_owned_rew(timeout_s=0.1, enum_fn=lambda: [(100, 4321, "REW UTT")], post_close_fn=lambda h: closed_hwnds.append(h)) is False
+    assert launcher.close_owned_rew(timeout_s=0.1, enum_fn=lambda: [(100, 4321, "REW UTT")], post_close_fn=lambda h: closed_hwnds.append(h)) is False
+    assert closed_hwnds == [100]
+    assert terminate_calls <= 1
+
+
+def test_minimized_java_swing_uia_show_no_activate_fallback(monkeypatch):
+    from backend.rew_bridge import automation
+
+    trig = automation.WindowsUiaSweepTrigger()
+    monkeypatch.setattr(automation.os, "name", "nt")
+    monkeypatch.setattr(automation, "_discover_rew_windows", lambda: (2001, {555}, [(2001, 555, "REW V5.40 Beta 152")]))
+    monkeypatch.setattr(automation, "_check_uipi_elevation_mismatch", lambda _pid: None)
+    monkeypatch.setattr(
+        automation,
+        "_enum_visible_windows",
+        lambda: [(2001, 555, "REW V5.40 Beta 152"), (2002, 555, "Make a measurement"), (2003, 555, "RTA 1/48")],
+    )
+    fg_calls: list[str] = []
+    monkeypatch.setattr(automation, "_ensure_foreground", lambda *_a, **_kw: fg_calls.append("ensure") or True)
+    monkeypatch.setattr(automation, "_focus_hwnd", lambda *_a, **_kw: fg_calls.append("focus") or True)
+    minimized_calls: list[int] = []
+    monkeypatch.setattr(automation, "_safe_minimize_rew", lambda hwnd, **_kw: minimized_calls.append(hwnd) or True)
+    show_calls: list[tuple[int, int]] = []
+    monkeypatch.setattr(automation.ctypes.windll.user32, "IsIconic", lambda _h: True, raising=False)
+    monkeypatch.setattr(
+        automation.ctypes.windll.user32,
+        "ShowWindow",
+        lambda hwnd, flag: show_calls.append((hwnd, flag)) or True,
+        raising=False,
+    )
+    monkeypatch.setattr(trig, "dismiss_blocking_dialogs", lambda: 0)
+    monkeypatch.setattr(automation.time, "sleep", lambda _s: None)
+
+    attempts: dict[tuple[str, tuple[str, ...]], int] = {}
+
+    def _flaky_when_minimized(_pid, title_re, btns):
+        key = (title_re, tuple(btns))
+        attempts[key] = attempts.get(key, 0) + 1
+        return attempts[key] >= 2
+
+    monkeypatch.setattr(trig, "_try_pywinauto_invoke", _flaky_when_minimized)
+
+    trig.trigger_rew_measure()
+    trig.trigger_rew_rta("start")
+    assert fg_calls == []
+    assert (2002, automation._SW_SHOWNOACTIVATE) in show_calls
+    assert (2003, automation._SW_SHOWNOACTIVATE) in show_calls
+    assert all(flag == automation._SW_SHOWNOACTIVATE for _h, flag in show_calls)
+    assert minimized_calls == [2001, 2001]
+
+
+def test_eq_only_mode_2_0_2_1_crossovers_and_equalizer_apo_export(tmp_path):
+    from fastapi.testclient import TestClient
+    import numpy as np
+    from backend.app import create_app
+    from backend.config import AppConfig
+    from backend.rew_bridge.models import FrequencyResponseData, MeasurementBundle, MeasurementSummary
+    from backend.session.models import TraceStage
+    from backend.session.store import SessionStore
+
+    store = SessionStore(db_path=tmp_path / "sessions.db", projects_dir=tmp_path / "projects")
+    app = create_app(AppConfig())
+    app.state.store = store
+
+    with TestClient(app) as client:
+        # 2.0 Full-Range + flat_studio target in eq_only Iterate submode
+        s20 = client.post(
+            "/api/sessions",
+            json={
+                "name": "Desk 2.0",
+                "topology_preset": "stereo_2_0",
+                "tuning_mode": "eq_only",
+                "eq_only_submode": "iterate",
+            },
+        ).json()
+        assert s20["tuning_mode"] == "eq_only"
+        assert s20["eq_only_submode"] == "iterate"
+        assert [c["id"] for c in s20["channels"]] == ["FL_Main", "FR_Main"]
+
+        # Switch to 2.1 + flat_studio target + manual crossover handoff (Main HPF 80 Hz / Sub LPF 80 Hz)
+        s21 = client.patch(
+            f"/api/sessions/{s20['session_id']}/topology",
+            json={"topology_preset": "stereo_2_1", "dsp_mode": "manual"},
+        ).json()
+        assert [c["id"] for c in s21["channels"]] == ["FL_Main", "FR_Main", "Subwoofer"]
+
+        s21_tgt = client.patch(
+            f"/api/sessions/{s20['session_id']}/target-curve",
+            json={"target_curve_id": "flat_studio", "max_boost_db": 3.0},
+        ).json()
+        assert s21_tgt["selected_target_curve_id"] == "flat_studio"
+
+        # Save manual crossovers keeping tuning_mode="eq_only"
+        xo_resp = client.post(
+            f"/api/sessions/{s20['session_id']}/baseline-dsp",
+            json={
+                "channels": [
+                    {"channel_id": "FL_Main", "hpf_hz": 80.0, "hpf_slope_db": 24},
+                    {"channel_id": "FR_Main", "hpf_hz": 80.0, "hpf_slope_db": 24},
+                    {"channel_id": "Subwoofer", "lpf_hz": 80.0, "lpf_slope_db": 24},
+                ],
+                "set_iterate_mode": False,
+            },
+        )
+        assert xo_resp.status_code == 200
+        assert xo_resp.json()["tuning_mode"] == "eq_only"
+
+        # Save synthetic MMM trace for FL_Main with a +6 dB resonance @ 250 Hz and deep drop < 60 Hz
+        freqs = np.geomspace(20.0, 20000.0, 240)
+        mags = 78.0 + 6.0 * np.exp(-0.5 * ((freqs - 250.0) / 18.0) ** 2) - np.where(freqs < 70.0, 18.0, 0.0)
+        store.save_trace(
+            s20["session_id"],
+            "FL_Main",
+            TraceStage.MMM_EQ,
+            MeasurementBundle(
+                summary=MeasurementSummary(id="mmm_fl", title="FL_Main_MMM_Pass1"),
+                frequency_response=FrequencyResponseData(frequencies_hz=freqs.tolist(), magnitude_db=mags.tolist(), phase_deg=[0.0] * len(freqs), start_freq_hz=20.0),
+            ),
+        )
+        eq_resp = client.post(
+            f"/api/sessions/{s20['session_id']}/solve/eq",
+            json={"channel_id": "FL_Main", "target_curve_id": "flat_studio"},
+        )
+        assert eq_resp.status_code == 200
+        bands = eq_resp.json()["bands"]
+        assert all(b["freq_hz"] >= 70.0 or b["gain_db"] <= 0.0 for b in bands)
+
+        apo_resp = client.get(f"/api/sessions/{s20['session_id']}/export/equalizer-apo")
+        assert apo_resp.status_code == 200
+        text = apo_resp.text
+        assert "Channel: L\n" in text and "Channel: R\n" in text and "Channel: LFE\n" in text
+        assert "Channel: SUB" not in text
+        assert "Channel: FL_Main" not in text and "Channel: FR_Main" not in text
+        assert "Filter: ON PK" in text
+
+        # Verify iterative refinement keeps Pass 1 EQ and appends a Pass 2 Additive Refinement block
+        mags_r = 78.0 + 5.5 * np.exp(-0.5 * ((freqs - 320.0) / 22.0) ** 2) - np.where(freqs < 70.0, 18.0, 0.0)
+        store.save_trace(
+            s20["session_id"],
+            "FR_Main",
+            TraceStage.MMM_EQ,
+            MeasurementBundle(
+                summary=MeasurementSummary(id="mmm_fr", title="FR_Main_MMM_Pass1"),
+                frequency_response=FrequencyResponseData(frequencies_hz=freqs.tolist(), magnitude_db=mags_r.tolist(), phase_deg=[0.0] * len(freqs), start_freq_hz=20.0),
+            ),
+        )
+        p1_all = client.post(
+            f"/api/sessions/{s20['session_id']}/solve/eq-all",
+            json={"target_curve_id": "flat_studio", "append_refinement": False},
+        )
+        assert p1_all.status_code == 200
+        p1_fl_bands = [
+            f"Filter: ON PK Fc {b['freq_hz']:.1f} Hz Gain {b['gain_db']:+.2f} dB Q {b['q']:.2f}"
+            for b in p1_all.json()["session"]["peq_bands_by_channel"]["FL_Main"]
+        ]
+        assert len(p1_fl_bands) >= 1
+
+        # Simulate Re-measure & Refine: clear MMM_EQ while preserving Pass 1 PEQ, measure Pass 2 residual, solve with append_refinement=True
+        del_resp = client.delete(
+            f"/api/sessions/{s20['session_id']}/channels/FL_Main/mmm-traces?preserve_peq=true"
+        )
+        assert del_resp.status_code == 200
+        assert len(del_resp.json()["session"]["peq_bands_by_channel"]["FL_Main"]) == len(p1_fl_bands)
+        mags_p2 = 78.0 + 5.5 * np.exp(-0.5 * ((freqs - 820.0) / 160.0) ** 2) - np.where(freqs < 70.0, 18.0, 0.0)
+        store.save_trace(
+            s20["session_id"],
+            "FL_Main",
+            TraceStage.MMM_EQ,
+            MeasurementBundle(
+                summary=MeasurementSummary(id="mmm_fl_p2", title="FL_Main_MMM_Pass2"),
+                frequency_response=FrequencyResponseData(frequencies_hz=freqs.tolist(), magnitude_db=mags_p2.tolist(), phase_deg=[0.0] * len(freqs), start_freq_hz=20.0),
+            ),
+        )
+        p2_all = client.post(
+            f"/api/sessions/{s20['session_id']}/solve/eq-all",
+            json={"target_curve_id": "flat_studio", "append_refinement": True},
+        )
+        assert p2_all.status_code == 200
+        stacked_fl = p2_all.json()["session"]["peq_bands_by_channel"]["FL_Main"]
+        assert len(stacked_fl) > len(p1_fl_bands)
+        assert any(b["pass_number"] == 1 for b in stacked_fl)
+        assert any(b["pass_number"] == 2 for b in stacked_fl)
+
+        apo_refined = client.get(f"/api/sessions/{s20['session_id']}/export/equalizer-apo").text
+        assert "# --- Pass 1 ---" in apo_refined
+        assert "# --- Pass 2 (Additive Refinement) ---" in apo_refined
+        for line in p1_fl_bands:
+            assert line in apo_refined
+
+
+def test_mode_switch_isolates_5ch_normal_topology_from_2ch_eq_only(tmp_path):
+    from fastapi.testclient import TestClient
+    from backend.app import create_app
+    from backend.config import AppConfig
+    from backend.session.store import SessionStore
+
+    store = SessionStore(db_path=tmp_path / "sessions.db", projects_dir=tmp_path / "projects")
+    app = create_app(AppConfig())
+    app.state.store = store
+
+    with TestClient(app) as client:
+        # 1) Create 5-speaker normal session (2way_front_sub) and customize DSP / step progress
+        s_norm = client.post(
+            "/api/sessions",
+            json={"name": "5Ch Car", "topology_preset": "2way_front_sub", "tuning_mode": "fresh"},
+        ).json()
+        sid = s_norm["session_id"]
+        assert len(s_norm["channels"]) == 5
+        normal_ids = [c["id"] for c in s_norm["channels"]]
+
+        client.patch(
+            f"/api/sessions/{sid}/channels/FL_Tweeter/dsp",
+            json={"hpf_hz": 2800.0, "hpf_slope_db": 24, "delay_ms": 0.42},
+        )
+        client.patch(f"/api/sessions/{sid}", json={"current_step": 7, "completed_steps": [0, 1, 2, 3, 4, 5, 6]})
+
+        # 2) Switch to EQ Only -> must start at Step 0 Setup with isolated 2-speaker stereo_2_0 topology
+        s_eq = client.patch(
+            f"/api/sessions/{sid}",
+            json={"tuning_mode": "eq_only", "eq_only_submode": "fresh", "current_step": 0},
+        ).json()
+        assert s_eq["tuning_mode"] == "eq_only"
+        assert s_eq["current_step"] == 0
+        assert s_eq["topology_preset"] == "stereo_2_0"
+        assert [c["id"] for c in s_eq["channels"]] == ["FL_Main", "FR_Main"]
+
+        # 3) Simulate Step 0 Setup save passing eq_only channels (should mark Step 0 done and preserve channels)
+        s_step0 = client.patch(
+            f"/api/sessions/{sid}/topology",
+            json={
+                "topology_preset": s_eq["topology_preset"],
+                "dsp_mode": "manual",
+                "input_device": None,
+                "output_device": None,
+                "channels": s_eq["channels"],
+            },
+        ).json()
+        assert 0 in s_step0["completed_steps"]
+        assert s_step0["current_step"] >= 1
+        assert [c["id"] for c in s_step0["channels"]] == ["FL_Main", "FR_Main"]
+
+        # 4) Switch back to Fresh/Iterate Normal -> all 5 speakers, DSP, and Step 7 state must restore cleanly
+        s_back = client.patch(f"/api/sessions/{sid}", json={"tuning_mode": "iterate"}).json()
+        assert s_back["tuning_mode"] == "iterate"
+        assert s_back["topology_preset"] == "2way_front_sub"
+        assert [c["id"] for c in s_back["channels"]] == normal_ids
+        assert s_back["current_step"] == 7
+        tw = next(c for c in s_back["channels"] if c["id"] == "FL_Tweeter")
+        assert tw["dsp_state"]["hpf_hz"] == 2800.0
+        assert tw["dsp_state"]["delay_ms"] == 0.42
+
+
+def test_eq_chart_passband_y_axis_ignores_sub_passband_rolloff():
+    import json
+    import shutil
+    import subprocess
+    from pathlib import Path
+
+    node_exe = shutil.which("node")
+    assert node_exe is not None, "node is required to verify eqChartUtils.ts"
+    util_uri = Path("frontend/src/components/eqChartUtils.ts").resolve().as_uri()
+    js_script = (
+        f"import {{ computePassbandEqYAxis }} from {json.dumps(util_uri)};\n"
+        "const freqs = [20, 30, 45, 65, 100, 250, 500, 1000, 4000, 10000, 16000];\n"
+        "const raw = [-18, -12, 12, 46, 51, 53, 50, 52, 49, 48, 45];\n"
+        "const tgt = [50, 50, 50, 50, 50, 49, 49, 49, 48, 47, 46];\n"
+        "const pred = [-18, -12, 12, 48, 50, 50, 49, 49, 48, 47, 46];\n"
+        "const outNoHpf = computePassbandEqYAxis({ freqs, rawDb: raw, targetDb: tgt, predictedDb: pred });\n"
+        "const outHpf65 = computePassbandEqYAxis({ freqs, rawDb: raw, targetDb: tgt, predictedDb: pred, hpfHz: 65 });\n"
+        "console.log(JSON.stringify({ outNoHpf, outHpf65 }));\n"
+    )
+    proc = subprocess.run(
+        [node_exe, "--input-type=module", "-e", js_script],
+        capture_output=True,
+        text=True,
+        check=True,
+    )
+    res = json.loads(proc.stdout.strip())
+    assert res["outNoHpf"]["minDb"] >= 25
+    assert res["outNoHpf"]["maxDb"] <= 65
+    assert res["outNoHpf"]["spanDb"] <= 40
+    assert res["outHpf65"]["minDb"] >= 35
+    assert res["outHpf65"]["spanDb"] <= 35
+
+
+def test_save_equalizer_apo_endpoint_writes_file_to_disk(tmp_path):
+    from fastapi.testclient import TestClient
+    import numpy as np
+    from backend.app import create_app
+    from backend.config import AppConfig
+    from backend.rew_bridge.models import FrequencyResponseData, MeasurementBundle, MeasurementSummary
+    from backend.session.models import TraceStage
+    from backend.session.store import SessionStore
+
+    store = SessionStore(db_path=tmp_path / "sessions.db", projects_dir=tmp_path / "projects")
+    app = create_app(AppConfig())
+    app.state.store = store
+
+    with TestClient(app) as client:
+        sess = client.post(
+            "/api/sessions",
+            json={"name": "SaveEqAPO", "topology_preset": "stereo_2_1", "tuning_mode": "eq_only"},
+        ).json()
+        sid = sess["session_id"]
+        freqs = np.geomspace(20.0, 20000.0, 120)
+        mags = 78.0 + 5.0 * np.exp(-0.5 * ((freqs - 250.0) / 30.0) ** 2)
+        store.save_trace(
+            sid,
+            "FL_Main",
+            TraceStage.MMM_EQ,
+            MeasurementBundle(
+                summary=MeasurementSummary(id="m1", title="FL_MMM"),
+                frequency_response=FrequencyResponseData(frequencies_hz=freqs.tolist(), magnitude_db=mags.tolist(), phase_deg=[0.0] * len(freqs), start_freq_hz=20.0),
+            ),
+        )
+        client.post(f"/api/sessions/{sid}/solve/eq", json={"channel_id": "FL_Main", "target_curve_id": "flat_studio"})
+
+        out_file = tmp_path / "EqualizerAPO_UTT.txt"
+        save_resp = client.post(
+            f"/api/sessions/{sid}/export/equalizer-apo/save",
+            json={"target_path": str(out_file)},
+        )
+        assert save_resp.status_code == 200
+        body = save_resp.json()
+        assert body["saved_path"] == str(out_file.resolve())
+        assert body["bytes_written"] > 50
+        written = out_file.read_text(encoding="utf-8")
+        assert "Channel: L\n" in written and "Channel: R\n" in written and "Channel: LFE\n" in written
+        assert "Filter: ON PK" in written
+
+
+def test_desktop_js_api_exposes_only_safe_methods_without_window_attr(tmp_path, monkeypatch):
+    from pathlib import Path
+    from desktop.main import DesktopJsApi
+
+    api = DesktopJsApi()
+    api._window = object()  # type: ignore[assignment]
+    public_attrs = [name for name in dir(api) if not name.startswith("_")]
+    assert public_attrs == ["save_text_file"]
+    assert not hasattr(api, "window")
+
+    # Verify tuple, str, None (cancel), and PermissionError handling
+    out_tuple = tmp_path / "tuple_out.txt"
+    out_str = tmp_path / "str_out.txt"
+
+    class _FakeWin:
+        def __init__(self, ret):
+            self.ret = ret
+
+        def create_file_dialog(self, *_a, **_kw):
+            return self.ret
+
+    api._window = _FakeWin((str(out_tuple),))  # type: ignore[assignment]
+    res_t = api.save_text_file("x.txt", "Channel: L\nFilter: ON PK\n", default_dir=str(tmp_path))
+    assert res_t["saved"] is True and res_t["path"] == str(out_tuple)
+    assert "Channel: L" in out_tuple.read_text(encoding="utf-8")
+
+    api._window = _FakeWin(str(out_str))  # type: ignore[assignment]
+    res_s = api.save_text_file("y.txt", "Preamp: -1.0 dB\n", default_dir=str(tmp_path))
+    assert res_s["saved"] is True and res_s["path"] == str(out_str)
+
+    api._window = _FakeWin(None)  # type: ignore[assignment]
+    res_c = api.save_text_file("z.txt", "hello", default_dir=str(tmp_path))
+    assert res_c["saved"] is False and res_c["cancelled"] is True
+
+    orig_write_text = Path.write_text
+
+    def _raise_perm(self, *args, **kwargs):
+        if "protected_eqapo" in str(self):
+            raise PermissionError("uac blocked")
+        return orig_write_text(self, *args, **kwargs)
+
+    protected_file = tmp_path / "protected_eqapo" / "EqualizerAPO_UTT.txt"
+    api._window = _FakeWin(str(protected_file))  # type: ignore[assignment]
+    monkeypatch.setattr(Path, "write_text", _raise_perm)
+    res_perm = api.save_text_file("EqualizerAPO_UTT.txt", "hello", default_dir=str(tmp_path))
+    assert res_perm["saved"] is False
+    assert res_perm.get("permission_denied") is True
+    assert "Administrator" in str(res_perm["error"])
+
+
+def test_corrupted_normal_session_auto_heals_car_topology_and_hides_stray_eq_only_traces(tmp_path):
+    from fastapi.testclient import TestClient
+    import numpy as np
+    from backend.app import create_app
+    from backend.config import AppConfig
+    from backend.rew_bridge.models import FrequencyResponseData, MeasurementBundle, MeasurementSummary
+    from backend.session.models import TraceStage, TuningMode, build_topology_channels
+    from backend.session.store import SessionStore
+
+    store = SessionStore(db_path=tmp_path / "sessions.db", projects_dir=tmp_path / "projects")
+    sess = store.create_session("Daily Driver Tune", "Car", topology_preset="3way_front_sub", tuning_mode=TuningMode.ITERATE)
+    freqs = np.geomspace(20.0, 20000.0, 60).tolist()
+    mags = [75.0] * len(freqs)
+    for cid, stage in (("FL_Midrange", TraceStage.RAW), ("FL_Tweeter", TraceStage.RAW), ("Subwoofer", TraceStage.RAW), ("FL_Main", TraceStage.MMM_EQ)):
+        store.save_trace(
+            sess.session_id,
+            cid,
+            stage,
+            MeasurementBundle(
+                summary=MeasurementSummary(id=f"m_{cid}", title=f"{cid}_test"),
+                frequency_response=FrequencyResponseData(frequencies_hz=freqs, magnitude_db=mags, phase_deg=[0.0] * len(freqs), start_freq_hz=20.0),
+            ),
+        )
+
+    # Simulate legacy bleed: Normal iterate session overwritten to stereo_2_0 (FL_Main/FR_Main) + flat_studio
+    sess.topology_preset = "stereo_2_0"
+    sess.channels = build_topology_channels("stereo_2_0")
+    sess.selected_target_curve_id = "flat_studio"
+    sess.peq_bands_by_channel = {"FL_Main": [{"freq_hz": 250.0, "gain_db": -3.0, "q": 2.0, "role": "tonal_shape", "notes": ""}]}
+    store.save_session(sess)
+
+    # Loading via store/API must auto-heal back to 7-ch 3way_front_sub and drop stray FL_Main PEQ & traces
+    app = create_app(AppConfig())
+    app.state.store = store
+    with TestClient(app) as client:
+        repaired = client.get(f"/api/sessions/{sess.session_id}").json()
+        assert repaired["tuning_mode"] == "iterate"
+        assert repaired["topology_preset"] == "3way_front_sub"
+        assert len(repaired["channels"]) == 7
+        assert "FL_Midrange" in [c["id"] for c in repaired["channels"]]
+        assert "FL_Main" not in repaired["peq_bands_by_channel"]
+        assert repaired["selected_target_curve_id"] == "audiofrog_wehmeyer"
+
+        listed_traces = client.get(f"/api/sessions/{sess.session_id}/traces").json()
+        listed_chs = {t["channel_id"] for t in listed_traces}
+        assert "FL_Main" not in listed_chs
+        assert {"FL_Midrange", "FL_Tweeter", "Subwoofer"}.issubset(listed_chs)

@@ -1,6 +1,7 @@
 import { ChangeEvent, useCallback, useEffect, useMemo, useRef, useState } from "react";
 import {
   api,
+  exportEqualizerApoFile,
   LrDipCompensationOffer,
   PairTargetsResponse,
   SnrCheckResult,
@@ -9,7 +10,7 @@ import {
   TracePlotData,
   TuningSession,
 } from "../api/client";
-import { AcousticChart } from "../components/AcousticChart";
+import { AcousticChart, AcousticChartSeries } from "../components/AcousticChart";
 import { AdvancedSettingsCog } from "../components/AdvancedSettingsCog";
 import { ChannelMutePrompt, isFastModeEnabled, MutePromptTarget } from "../components/ChannelMutePrompt";
 import { DetailFlap } from "../components/Disclosure";
@@ -70,6 +71,11 @@ export function Step7UnsmoothedEq({ session, useMock, onSessionUpdate, onNext }:
   const [powerAverages, setPowerAverages] = useState<number | "auto">("auto");
   const [eqPassNum, setEqPassNum] = useState<number>(1);
   const [showOppositeDelta, setShowOppositeDelta] = useState(true);
+  const [compareAllChart, setCompareAllChart] = useState(false);
+  const [showRawCurve, setShowRawCurve] = useState(true);
+  const [showAfterCurve, setShowAfterCurve] = useState(true);
+  const [showTargetCurve, setShowTargetCurve] = useState(true);
+  const [exportNotice, setExportNotice] = useState<string | null>(null);
   const [mmmCountsByCh, setMmmCountsByCh] = useState<Record<string, number>>({});
   const [plotsByCh, setPlotsByCh] = useState<Record<string, TracePlotData>>({});
   const [resultsByCh, setResultsByCh] = useState<Record<string, SolveEqResponse>>({});
@@ -132,9 +138,22 @@ export function Step7UnsmoothedEq({ session, useMock, onSessionUpdate, onNext }:
     }
   }, [session.session_id]);
 
+  const channelSig = session.channels.map((c) => c.id).join(",");
+
+  useEffect(() => {
+    setResultsByCh({});
+    setPlotsByCh({});
+    setMmmCountsByCh({});
+    setBatchSummary(null);
+    setPendingDipOffers([]);
+    setCompareAllChart(false);
+    setExportNotice(null);
+    setChannelId((prev) => (session.channels.some((c) => c.id === prev) ? prev : session.channels[0]?.id || ""));
+  }, [session.session_id, session.tuning_mode, channelSig]);
+
   useEffect(() => {
     loadWorkspaceData();
-  }, [loadWorkspaceData, session.selected_target_curve_id]);
+  }, [loadWorkspaceData, session.selected_target_curve_id, session.tuning_mode, channelSig]);
 
   useEffect(() => {
     setAppliedMirrorByPair(extractAppliedMirrors(session));
@@ -752,13 +771,29 @@ export function Step7UnsmoothedEq({ session, useMock, onSessionUpdate, onNext }:
                   <a className="btn sm" href={api.getHelixRewPeqUrl(session.session_id, result.channel_id)} download>
                     Helix REQ .txt
                   </a>
-                  <a className="btn sm" href={api.getEqualizerApoUrl(session.session_id, result.channel_id)} download>
+                  <button
+                    type="button"
+                    className="btn sm"
+                    onClick={async () => {
+                      setErr(null);
+                      setExportNotice(null);
+                      try {
+                        const out = await exportEqualizerApoFile(session.session_id, result.channel_id);
+                        if (!out.cancelled && out.savedPath) {
+                          setExportNotice(`Saved Equalizer APO config to: ${out.savedPath}`);
+                        }
+                      } catch (ex) {
+                        setErr(ex instanceof Error ? ex.message : String(ex));
+                      }
+                    }}
+                  >
                     EqAPO .txt
-                  </a>
+                  </button>
                 </>
               )}
             </div>
           </div>
+          {exportNotice && <div className="banner ok">{exportNotice}</div>}
 
           {session.channels.map((ch) => {
             const isSelected = activeCh?.id === ch.id;
@@ -775,7 +810,10 @@ export function Step7UnsmoothedEq({ session, useMock, onSessionUpdate, onNext }:
               <div
                 key={ch.id}
                 className="ch-row"
-                onClick={() => setChannelId(ch.id)}
+                onClick={() => {
+                  setCompareAllChart(false);
+                  setChannelId(ch.id);
+                }}
                 style={{
                   cursor: "pointer",
                   borderColor: isSelected ? "var(--border-strong)" : undefined,
@@ -915,69 +953,144 @@ export function Step7UnsmoothedEq({ session, useMock, onSessionUpdate, onNext }:
         {(result || preSolveChart) && activeCh && (
           <div style={{ display: "flex", flexDirection: "column", gap: "0.75rem" }}>
             <div className="row" style={{ justifyContent: "space-between", flexWrap: "wrap", gap: "0.45rem" }}>
-              <div className="row" style={{ gap: "0.45rem", flexWrap: "wrap" }}>
-                <strong>{activeCh.label}</strong>
-                {result ? (
-                  <>
-                    <span className="badge ok">
-                      {result.traces_averaged >= 2 ? `${result.traces_averaged}-Trace Power Avg` : "Single MMM Trace"}
-                    </span>
-                    {result.low_end_capped && <span className="badge muted">&lt;60 Hz ≤ 1.5 dB</span>}
-                    {result.used_imported_peq_subtraction && (
-                      <span className="badge ok">Unified (Subtracted Imported PEQ)</span>
-                    )}
-                  </>
-                ) : preSolveChart?.raw ? (
-                  <span className="badge info">Measured FR vs Per-Pair Target (Pre-EQ)</span>
-                ) : (
-                  <span className="badge muted">Target Curve Preview (Measure to Overlay FR)</span>
+              <div className="row" style={{ gap: "0.35rem", flexWrap: "wrap" }}>
+                {session.channels.map((c) => (
+                  <button
+                    key={`tab-${c.id}`}
+                    type="button"
+                    className={`btn sm ${!compareAllChart && activeCh.id === c.id ? "primary" : ""}`}
+                    onClick={() => {
+                      setCompareAllChart(false);
+                      setChannelId(c.id);
+                    }}
+                  >
+                    {c.label}
+                  </button>
+                ))}
+                {session.channels.filter((c) => Boolean(resultsByCh[c.id] || plotsByCh[c.id]?.fr)).length >= 2 && (
+                  <button
+                    type="button"
+                    className={`btn sm ${compareAllChart ? "primary" : ""}`}
+                    onClick={() => setCompareAllChart(true)}
+                  >
+                    Compare All
+                  </button>
                 )}
               </div>
 
-              {oppositePlot?.fr && oppositeCh && activePlot?.fr && (
-                <label className="row" style={{ gap: "0.35rem", fontSize: "0.8rem", cursor: "pointer" }}>
-                  <input
-                    type="checkbox"
-                    checked={showOppositeDelta}
-                    onChange={(e) => setShowOppositeDelta(e.target.checked)}
-                  />
-                  <span>L/R Delta Shading vs {oppositeCh.label}</span>
+              <div className="row" style={{ gap: "0.65rem", flexWrap: "wrap", fontSize: "0.78rem" }}>
+                <label className="row" style={{ gap: "0.25rem", cursor: "pointer" }}>
+                  <input type="checkbox" checked={showRawCurve} onChange={(e) => setShowRawCurve(e.target.checked)} />
+                  <span>Raw</span>
                 </label>
-              )}
+                <label className="row" style={{ gap: "0.25rem", cursor: "pointer" }}>
+                  <input type="checkbox" checked={showAfterCurve} onChange={(e) => setShowAfterCurve(e.target.checked)} />
+                  <span>After-EQ</span>
+                </label>
+                <label className="row" style={{ gap: "0.25rem", cursor: "pointer" }}>
+                  <input type="checkbox" checked={showTargetCurve} onChange={(e) => setShowTargetCurve(e.target.checked)} />
+                  <span>Target</span>
+                </label>
+                {!compareAllChart && oppositePlot?.fr && oppositeCh && activePlot?.fr && (
+                  <label className="row" style={{ gap: "0.35rem", cursor: "pointer" }}>
+                    <input
+                      type="checkbox"
+                      checked={showOppositeDelta}
+                      onChange={(e) => setShowOppositeDelta(e.target.checked)}
+                    />
+                    <span>L/R Delta vs {oppositeCh.label}</span>
+                  </label>
+                )}
+              </div>
             </div>
 
-            <AcousticChart
-              plot={null}
-              mode="fr"
-              freqsOverrideHz={result ? result.frequencies_hz : preSolveChart!.freqs}
-              rawOverrideDb={result ? result.raw_db : preSolveChart!.raw}
-              targetDb={
-                result
-                  ? result.pair_target_db?.length
-                    ? result.pair_target_db
-                    : result.target_db
-                  : preSolveChart!.targetDb
-              }
-              unshiftedTargetDb={
-                result
-                  ? result.unshifted_target_db?.length
-                    ? result.unshifted_target_db
-                    : undefined
-                  : preSolveChart!.unshiftedTargetDb
-              }
-              predictedDb={result ? result.predicted_db : undefined}
-              oppositeFr={
-                showOppositeDelta && oppositePlot?.fr && oppositeCh && (result || preSolveChart?.raw)
-                  ? {
-                      frequencies_hz: oppositePlot.fr.frequencies_hz,
-                      magnitude_db: oppositePlot.fr.magnitude_db,
-                      label: oppositeCh.label,
+            {compareAllChart ? (
+              (() => {
+                const palette = ["#34d399", "#f59e0b", "#38bdf8", "#a78bfa", "#ff8ca0", "#fb7185", "#2dd4bf"];
+                const seriesList: AcousticChartSeries[] = session.channels
+                  .map((c, idx): AcousticChartSeries | null => {
+                    const r = resultsByCh[c.id];
+                    const p = plotsByCh[c.id]?.fr;
+                    if (r) {
+                      const useAfter = showAfterCurve && r.predicted_db.length > 0;
+                      return {
+                        id: c.id,
+                        label: `${c.label} (${useAfter ? "After-EQ" : "Raw"})`,
+                        color: palette[idx % palette.length],
+                        frequencies_hz: r.frequencies_hz,
+                        magnitude_db: useAfter ? r.predicted_db : r.raw_db,
+                      };
                     }
-                  : null
-              }
-              nullMasks={result ? result.null_masks : []}
-              reflectionSpikes={result ? result.reflection_spikes : []}
-            />
+                    if (p && showRawCurve) {
+                      return {
+                        id: c.id,
+                        label: `${c.label} (Raw)`,
+                        color: palette[idx % palette.length],
+                        frequencies_hz: p.frequencies_hz,
+                        magnitude_db: p.magnitude_db,
+                      };
+                    }
+                    return null;
+                  })
+                  .filter((x): x is AcousticChartSeries => x !== null);
+                return (
+                  <AcousticChart
+                    plot={null}
+                    mode="fr"
+                    series={seriesList}
+                    freqsOverrideHz={result ? result.frequencies_hz : preSolveChart?.freqs}
+                    targetDb={
+                      result
+                        ? result.pair_target_db?.length
+                          ? result.pair_target_db
+                          : result.target_db
+                        : preSolveChart?.targetDb
+                    }
+                    showRaw={showRawCurve}
+                    showPredicted={showAfterCurve}
+                    showTarget={showTargetCurve}
+                  />
+                );
+              })()
+            ) : (
+              <AcousticChart
+                plot={null}
+                mode="fr"
+                freqsOverrideHz={result ? result.frequencies_hz : preSolveChart!.freqs}
+                rawOverrideDb={result ? result.raw_db : preSolveChart!.raw}
+                targetDb={
+                  result
+                    ? result.pair_target_db?.length
+                      ? result.pair_target_db
+                      : result.target_db
+                    : preSolveChart!.targetDb
+                }
+                unshiftedTargetDb={
+                  result
+                    ? result.unshifted_target_db?.length
+                      ? result.unshifted_target_db
+                      : undefined
+                    : preSolveChart!.unshiftedTargetDb
+                }
+                predictedDb={result ? result.predicted_db : undefined}
+                oppositeFr={
+                  showOppositeDelta && oppositePlot?.fr && oppositeCh && (result || preSolveChart?.raw)
+                    ? {
+                        frequencies_hz: oppositePlot.fr.frequencies_hz,
+                        magnitude_db: oppositePlot.fr.magnitude_db,
+                        label: oppositeCh.label,
+                      }
+                    : null
+                }
+                nullMasks={result ? result.null_masks : []}
+                reflectionSpikes={result ? result.reflection_spikes : []}
+                passbandHz={[activeCh.dsp_state.hpf_hz ?? null, activeCh.dsp_state.lpf_hz ?? null]}
+                showRaw={showRawCurve}
+                showPredicted={showAfterCurve}
+                showTarget={showTargetCurve}
+                titleOverride={`${activeCh.label} — Solve EQ`}
+              />
+            )}
 
             {result && (
               <>

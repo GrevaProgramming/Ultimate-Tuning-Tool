@@ -7,6 +7,7 @@ React frontend from frontend/dist using frozen-executable-safe resource paths.
 from __future__ import annotations
 
 import os
+from contextlib import asynccontextmanager
 from pathlib import Path
 import time
 from typing import Optional
@@ -38,6 +39,7 @@ from backend.rew_bridge.launcher import (
     RewNotFoundError,
     RewVersionUnsupportedError,
     check_rew_status,
+    close_owned_rew,
     ensure_rew_running,
 )
 from backend.rew_bridge.models import MeasurementSummary, RewAudioDevicesStatus, RewDetectionStatus, SweepRequest, SweepResult
@@ -90,7 +92,15 @@ class ClientErrorReport(BaseModel):
 
 def create_app(config: Optional[AppConfig] = None) -> FastAPI:
     """Create and configure the FastAPI application instance."""
-    app = FastAPI(title="Ultimate Tuning Tool (UTT)", version=APP_VERSION)
+
+    @asynccontextmanager
+    async def _lifespan(_app: FastAPI):
+        try:
+            yield
+        finally:
+            close_owned_rew()
+
+    app = FastAPI(title="Ultimate Tuning Tool (UTT)", version=APP_VERSION, lifespan=_lifespan)
     app.state.config = config or load_config()
     app.state.store = SessionStore()
     app.state.signal_player = TestSignalPlayer()

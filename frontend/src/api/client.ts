@@ -1,7 +1,7 @@
 export type DriverType = "tweeter" | "midrange" | "midbass" | "subwoofer" | "full_range";
 export type SpeakerSide = "left" | "right" | "center" | "mono";
 export type DspMode = "manual" | "helix" | "minidsp";
-export type TuningMode = "fresh" | "iterate";
+export type TuningMode = "fresh" | "iterate" | "eq_only";
 
 export interface PresetSnapshotRecord {
   snapshot_id: string;
@@ -86,6 +86,7 @@ export interface TuningSession {
   topology_preset: string;
   dsp_mode: DspMode;
   tuning_mode?: TuningMode;
+  eq_only_submode?: "fresh" | "iterate";
   iterate_eq_strategy?: "bypass" | "subtract_imported" | string;
   imported_peq_by_channel?: Record<string, Array<{ freq_hz: number; gain_db: number; q: number; role?: string }>>;
   input_device: string | null;
@@ -105,6 +106,7 @@ export interface TuningSession {
   ear_checks: EarCheckResult[];
   selected_target_curve_id: string;
   max_boost_db: number;
+  peq_bands_by_channel?: Record<string, PeqBand[]>;
   last_ta_solve_sig?: Record<string, string>;
   lr_dip_offers_by_pair?: Record<string, LrDipCompensationOffer & { trace_sig?: string }>;
   lr_dip_resolution_by_pair?: Record<
@@ -336,6 +338,7 @@ export interface PeqBand {
   q: number;
   role: string;
   notes: string;
+  pass_number?: number | null;
 }
 
 export interface ChannelHeadroomAudit {
@@ -806,10 +809,16 @@ export const api = {
     }),
 
   listSessions: () => apiFetch<TuningSession[]>("/api/sessions"),
-  createSession: (name: string, vehicle: string, topology_preset = "2way_front_sub", tuning_mode: TuningMode = "fresh") =>
+  createSession: (
+    name: string,
+    vehicle: string,
+    topology_preset = "2way_front_sub",
+    tuning_mode: TuningMode = "fresh",
+    eq_only_submode: "fresh" | "iterate" = "fresh"
+  ) =>
     apiFetch<TuningSession>("/api/sessions", {
       method: "POST",
-      body: JSON.stringify({ name, vehicle, topology_preset, tuning_mode }),
+      body: JSON.stringify({ name, vehicle, topology_preset, tuning_mode, eq_only_submode }),
     }),
   updateSession: (sessionId: string, patch: Partial<TuningSession>) =>
     apiFetch<TuningSession>(`/api/sessions/${sessionId}`, {
@@ -895,6 +904,7 @@ export const api = {
       dsp_mode: DspMode;
       input_device: string | null;
       output_device: string | null;
+      channels?: ChannelConfig[];
     }
   ) =>
     apiFetch<TuningSession>(`/api/sessions/${sessionId}/topology`, {
@@ -1175,9 +1185,9 @@ export const api = {
       rew_free_manual_rta_required?: boolean;
       rew_free_rta_checklist?: string | null;
     }>(`/api/sessions/${sessionId}/measure/mmm`, { method: "POST", body: JSON.stringify(payload) }),
-  resetChannelMmmTraces: (sessionId: string, channelId: string) =>
+  resetChannelMmmTraces: (sessionId: string, channelId: string, preservePeq = false) =>
     apiFetch<{ deleted_count: number; channel_id: string; session: TuningSession }>(
-      `/api/sessions/${sessionId}/channels/${encodeURIComponent(channelId)}/mmm-traces`,
+      `/api/sessions/${sessionId}/channels/${encodeURIComponent(channelId)}/mmm-traces${preservePeq ? "?preserve_peq=true" : ""}`,
       { method: "DELETE" }
     ),
   solveEq: (
@@ -1189,6 +1199,7 @@ export const api = {
       higher_accuracy?: boolean;
       power_averages?: number;
       use_weakest_speaker_leveling?: boolean;
+      append_refinement?: boolean;
     }
   ) =>
     apiFetch<SolveEqResponse>(`/api/sessions/${sessionId}/solve/eq`, {
@@ -1203,6 +1214,7 @@ export const api = {
       higher_accuracy?: boolean;
       power_averages?: number;
       use_weakest_speaker_leveling?: boolean;
+      append_refinement?: boolean;
     }
   ) =>
     apiFetch<SolveAllEqResponse>(`/api/sessions/${sessionId}/solve/eq-all`, {
@@ -1327,6 +1339,28 @@ export const api = {
   getHelixManualSheetUrl: (sessionId: string) => `/api/sessions/${sessionId}/export/helix-sheet`,
   getEqualizerApoUrl: (sessionId: string, channelId: string) =>
     `/api/sessions/${sessionId}/export/equalizer-apo/${encodeURIComponent(channelId)}`,
+  getEqualizerApoSessionUrl: (sessionId: string) => `/api/sessions/${sessionId}/export/equalizer-apo`,
+  getEqualizerApoText: async (sessionId: string, channelId?: string): Promise<string> => {
+    const url = channelId
+      ? `/api/sessions/${sessionId}/export/equalizer-apo/${encodeURIComponent(channelId)}`
+      : `/api/sessions/${sessionId}/export/equalizer-apo`;
+    const resp = await fetch(url);
+    if (!resp.ok) {
+      throw new Error(`Failed to fetch Equalizer APO config (HTTP ${resp.status})`);
+    }
+    return resp.text();
+  },
+  saveEqualizerApoToDisk: (
+    sessionId: string,
+    payload: { channel_id?: string; target_path?: string; filename?: string } = {}
+  ) =>
+    apiFetch<{ saved_path: string; bytes_written: number; content: string }>(
+      `/api/sessions/${sessionId}/export/equalizer-apo/save`,
+      {
+        method: "POST",
+        body: JSON.stringify(payload),
+      }
+    ),
   getAllPeqZipUrl: (sessionId: string) => `/api/sessions/${sessionId}/export/peq-zip`,
   getSessionBackupUrl: (sessionId: string) => `/api/sessions/${sessionId}/backup`,
   importSessionBackup: (filename: string, content_base64: string) =>
@@ -1367,3 +1401,63 @@ export const api = {
   getPresetDownloadUrl: (sessionId: string, snapshotId: string) =>
     `/api/sessions/${sessionId}/presets/${snapshotId}/download`,
 };
+
+export interface DesktopPyWebViewBridge {
+  api?: {
+    save_text_file?: (
+      defaultFilename: string,
+      content: string,
+      defaultDir?: string | null
+    ) => Promise<{ saved: boolean; cancelled?: boolean; permission_denied?: boolean; path?: string; error?: string }>;
+  };
+}
+
+export async function exportEqualizerApoFile(
+  sessionId: string,
+  channelId?: string
+): Promise<{ savedPath: string | null; cancelled: boolean; content: string }> {
+  const defaultFilename = channelId ? `${channelId}_EQAPO.txt` : "EqualizerAPO_UTT.txt";
+  const content = await api.getEqualizerApoText(sessionId, channelId);
+  const pyw = (window as unknown as { pywebview?: DesktopPyWebViewBridge }).pywebview;
+
+  if (pyw?.api?.save_text_file) {
+    const dlg = await pyw.api.save_text_file(defaultFilename, content, null);
+    if (dlg.cancelled) {
+      return { savedPath: null, cancelled: true, content };
+    }
+    if (dlg.permission_denied) {
+      throw new Error(
+        dlg.error || "Permission denied writing to the selected folder. Choose Downloads or another writable folder."
+      );
+    }
+    if (dlg.saved && dlg.path) {
+      return { savedPath: dlg.path, cancelled: false, content };
+    }
+    // Fall back to direct backend write if the native dialog was unavailable
+    const saved = await api.saveEqualizerApoToDisk(sessionId, {
+      channel_id: channelId,
+      filename: defaultFilename,
+    });
+    return { savedPath: saved.saved_path, cancelled: false, content };
+  }
+
+  try {
+    const blob = new Blob([content], { type: "text/plain;charset=utf-8" });
+    const objUrl = URL.createObjectURL(blob);
+    const link = document.createElement("a");
+    link.href = objUrl;
+    link.download = defaultFilename;
+    link.style.display = "none";
+    document.body.appendChild(link);
+    link.click();
+    link.remove();
+    window.setTimeout(() => URL.revokeObjectURL(objUrl), 2000);
+    return { savedPath: defaultFilename, cancelled: false, content };
+  } catch {
+    const saved = await api.saveEqualizerApoToDisk(sessionId, {
+      channel_id: channelId,
+      filename: defaultFilename,
+    });
+    return { savedPath: saved.saved_path, cancelled: false, content };
+  }
+}

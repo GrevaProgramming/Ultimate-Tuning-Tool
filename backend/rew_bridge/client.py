@@ -449,6 +449,36 @@ class RewApiClient:
                 )
         return results
 
+    async def delete_measurement(self, measurement_id: str) -> bool:
+        """Delete a temporary measurement from REW's sidebar so REW never prompts to save .mdat."""
+        mid = (measurement_id or "").strip()
+        if not mid or mid.startswith("rta_"):
+            return False
+        try:
+            resp = await self.client.delete(f"/measurements/{mid}")
+            if resp.status_code in (200, 204, 404):
+                record_event(
+                    "rew_bridge",
+                    "rew_measurement_deleted",
+                    {"measurement_id": mid, "status_code": resp.status_code},
+                )
+                return True
+            record_event(
+                "rew_bridge",
+                "rew_measurement_delete_skipped",
+                {"measurement_id": mid, "status_code": resp.status_code},
+                level="WARN",
+            )
+            return False
+        except Exception as exc:
+            record_event(
+                "rew_bridge",
+                "rew_measurement_delete_skipped",
+                {"measurement_id": mid, "error": str(exc)},
+                level="WARN",
+            )
+            return False
+
     async def get_measurement(self, measurement_id: str) -> MeasurementSummary:
         resp = await self._get_with_retry(f"/measurements/{measurement_id}")
         resp.raise_for_status()
@@ -775,6 +805,8 @@ class RewApiClient:
         """Attempt to start an SPL sweep measurement via REW's /measure/command API."""
         await self.configure_measure_pre_sweep(request)
         resp = await self.client.post("/measure/command", json={"command": "SPL"})
+        if resp.status_code in (400, 422):
+            resp = await self.client.post("/measure/command", json={"command": "Measure"})
         if _is_pro_error(resp) or resp.status_code == 405:
             record_event(
                 "rew_bridge",
