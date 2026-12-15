@@ -91,6 +91,7 @@ from backend.session.models import (
     TraceStage,
     TuningMode,
     TuningSession,
+    default_max_peq_bands,
 )
 
 router = APIRouter(prefix="/api", tags=["phase3"])
@@ -135,10 +136,11 @@ class SolveEqRequest(BaseModel):
     channel_id: str
     target_curve_id: Optional[str] = None
     max_boost_db: Optional[float] = None
-    max_bands: int = 10
+    max_bands: Optional[int] = Field(default=None, ge=1, le=31)
     higher_accuracy: Optional[bool] = None
     power_averages: Optional[int] = Field(default=None, ge=1, le=12)
     use_weakest_speaker_leveling: bool = True
+    refine_in_place: bool = True
     append_refinement: bool = False
 
 
@@ -165,6 +167,11 @@ class PeqBandDto(BaseModel):
     role: str
     notes: str
     pass_number: Optional[int] = None
+    band_index: Optional[int] = None
+    change_status: Optional[str] = None
+    prev_freq_hz: Optional[float] = None
+    prev_gain_db: Optional[float] = None
+    prev_q: Optional[float] = None
 
 
 class ChannelHeadroomDto(BaseModel):
@@ -231,8 +238,13 @@ class SolveEqResponse(BaseModel):
     null_masks: list[NullMaskDto]
     reflection_spikes: list[ReflectionSpikeDto]
     bands: list[PeqBandDto]
+    removed_bands: list[PeqBandDto] = Field(default_factory=list)
     dsp_card: DspInstructionCard
     session: TuningSession
+    max_bands_budget: int = 10
+    rms_before_db: Optional[float] = None
+    rms_after_db: Optional[float] = None
+    refined_in_place: bool = False
     traces_averaged: int = 1
     limiting_channel_id: Optional[str] = None
     limiting_channel_label: Optional[str] = None
@@ -723,6 +735,54 @@ async def measure_mmm(
     )
 
 
+def _resolve_max_bands(requested: Optional[int], session: TuningSession) -> int:
+    if requested is not None:
+        return max(1, min(31, int(requested)))
+    if session.max_peq_bands_per_channel is not None:
+        return max(1, min(31, int(session.max_peq_bands_per_channel)))
+    return default_max_peq_bands(session.dsp_mode, session.tuning_mode)
+
+
+def _peq_band_to_dict(b: PeqBand, pass_number: Optional[int] = None) -> dict[str, Any]:
+    d: dict[str, Any] = {
+        "freq_hz": b.freq_hz,
+        "gain_db": b.gain_db,
+        "q": b.q,
+        "role": b.role,
+        "notes": b.notes,
+        "pass_number": int(pass_number if pass_number is not None else (b.pass_number or 1)),
+    }
+    if b.band_index is not None:
+        d["band_index"] = int(b.band_index)
+    if b.change_status is not None:
+        d["change_status"] = b.change_status
+    if b.prev_freq_hz is not None:
+        d["prev_freq_hz"] = b.prev_freq_hz
+    if b.prev_gain_db is not None:
+        d["prev_gain_db"] = b.prev_gain_db
+    if b.prev_q is not None:
+        d["prev_q"] = b.prev_q
+    return d
+
+
+def _should_refine_in_place(
+    *,
+    refine_in_place: bool,
+    append_refinement: bool,
+    prior_bands: list[dict[str, Any]],
+    prev_trace_sig: Optional[str],
+    chosen_list: list[TraceRecord],
+) -> bool:
+    """Refine in-place when new post-EQ trace(s) are disjoint from the previously solved trace(s)."""
+    if not refine_in_place or append_refinement or not prior_bands:
+        return False
+    if not prev_trace_sig:
+        return False
+    prev_ids = {tid for tid in prev_trace_sig.split(",") if tid}
+    cur_ids = {t.trace_id for t in chosen_list}
+    return bool(prev_ids and cur_ids and prev_ids.isdisjoint(cur_ids))
+
+
 def _merge_peq_pass_bands(
     existing_bands: list[dict[str, Any]],
     new_bands: list[dict[str, Any]],
@@ -750,6 +810,8 @@ async def reset_channel_mmm_traces(
     deleted = store.delete_channel_traces(session_id, ch.id, TraceStage.MMM_EQ)
     if not preserve_peq:
         session.peq_bands_by_channel.pop(ch.id, None)
+        session.peq_solved_trace_sig_by_channel.pop(ch.id, None)
+        session.peq_applied_during_trace_by_channel.pop(ch.id, None)
     session.lr_dip_resolution_by_pair.pop(ch.pair_key, None)
     session.lr_dip_offers_by_pair.pop(ch.pair_key, None)
     store.save_session(session)
@@ -827,6 +889,22 @@ def _recompute_channel_predicted(
         else None
     )
     return recompute_predicted_eq_curve(freqs, mags, bands, existing_peq_bands=existing_peq)
+
+
+def _load_ambient_fr(
+    store: SessionStore,
+    session_id: str,
+    traces: Optional[list[TraceRecord]] = None,
+) -> tuple[Optional[list[float]], Optional[list[float]]]:
+    """Load the latest saved ambient noise-floor FR arrays for SNR masking, if available."""
+    source_traces = traces if traces is not None else store.list_traces(session_id)
+    amb_matches = [t for t in source_traces if t.stage == TraceStage.AMBIENT_BASELINE and t.has_fr]
+    if not amb_matches:
+        return None, None
+    arrs = store.load_trace_arrays(amb_matches[-1].trace_id)
+    if "fr_freqs" not in arrs or "fr_mag" not in arrs:
+        return None, None
+    return arrs["fr_freqs"].tolist(), arrs["fr_mag"].tolist()
 
 
 @router.post("/sessions/{session_id}/solve/eq", response_model=SolveEqResponse)
@@ -929,6 +1007,32 @@ async def solve_unsmoothed_eq(
         if session.tuning_mode == TuningMode.ITERATE and session.iterate_eq_strategy == "subtract_imported"
         else None
     )
+    resolved_max_bands = _resolve_max_bands(payload.max_bands, session)
+    prior_bands = session.peq_bands_by_channel.get(channel.id, [])
+    current_trace_sig = ",".join(t.trace_id for t in chosen_list)
+    prev_trace_sig = session.peq_solved_trace_sig_by_channel.get(channel.id)
+    use_in_place = (
+        _should_refine_in_place(
+            refine_in_place=payload.refine_in_place,
+            append_refinement=payload.append_refinement,
+            prior_bands=prior_bands,
+            prev_trace_sig=prev_trace_sig,
+            chosen_list=chosen_list,
+        )
+        if existing_peq is None
+        else False
+    )
+    if use_in_place:
+        applied_during_trace = [b for b in prior_bands if b.get("change_status") != "removed"]
+        eff_existing_peq = existing_peq
+    elif existing_peq is None and current_trace_sig == prev_trace_sig:
+        applied_during_trace = list(session.peq_applied_during_trace_by_channel.get(channel.id, []))
+        eff_existing_peq = applied_during_trace or None
+    else:
+        applied_during_trace = []
+        eff_existing_peq = existing_peq
+
+    amb_freqs, amb_mags = _load_ambient_fr(store, session_id)
     eq_res = run_unsmoothed_eq_engine(
         frequencies_hz=freqs,
         magnitude_db=mags,
@@ -937,10 +1041,14 @@ async def solve_unsmoothed_eq(
         hpf_hz=channel.dsp_state.hpf_hz or channel.min_safe_hz,
         lpf_hz=channel.dsp_state.lpf_hz,
         max_boost_db=max_boost,
-        max_bands=payload.max_bands,
+        max_bands=resolved_max_bands,
         forced_target_offset_db=forced_offset,
         custom_target_curve=session.custom_target_curve,
-        existing_peq_bands=existing_peq,
+        existing_peq_bands=eff_existing_peq,
+        previous_peq_bands=prior_bands if use_in_place else None,
+        refine_in_place=use_in_place,
+        ambient_freqs_hz=amb_freqs,
+        ambient_mag_db=amb_mags,
     )
 
     lr_div_warn: Optional[str] = None
@@ -1064,24 +1172,20 @@ async def solve_unsmoothed_eq(
                         else:
                             session.lr_dip_offers_by_pair.pop(channel.pair_key, None)
 
-    raw_band_dicts = [
-        {
-            "freq_hz": b.freq_hz,
-            "gain_db": b.gain_db,
-            "q": b.q,
-            "role": b.role,
-            "notes": b.notes,
-        }
-        for b in eq_res.bands
-    ]
+    raw_band_dicts = [_peq_band_to_dict(b) for b in eq_res.bands]
+    removed_band_dicts = [_peq_band_to_dict(b) for b in eq_res.removed_bands]
     band_dicts = _merge_peq_pass_bands(
-        session.peq_bands_by_channel.get(channel.id, []),
+        prior_bands,
         raw_band_dicts,
         payload.append_refinement,
     )
     session.selected_target_curve_id = curve_id
     session.max_boost_db = eq_res.max_boost_db
+    if payload.max_bands is not None:
+        session.max_peq_bands_per_channel = resolved_max_bands
     session.peq_bands_by_channel[channel.id] = band_dicts
+    session.peq_solved_trace_sig_by_channel[channel.id] = current_trace_sig
+    session.peq_applied_during_trace_by_channel[channel.id] = applied_during_trace
     if 7 not in session.completed_steps:
         session.completed_steps.append(7)
     record_change_and_flag_downstream(session, "eq", detail=channel.id)
@@ -1105,6 +1209,8 @@ async def solve_unsmoothed_eq(
         channel_id=channel.id,
         bands=band_dicts,
         max_boost_db=eq_res.max_boost_db,
+        removed_bands=removed_band_dicts,
+        max_bands_budget=resolved_max_bands,
     )
     pos_gains = [b.gain_db for b in eq_res.bands if b.gain_db > 0]
     low_pos = [b.gain_db for b in eq_res.bands if b.gain_db > 0 and b.freq_hz < 60.0]
@@ -1205,8 +1311,13 @@ async def solve_unsmoothed_eq(
             for s in eq_res.reflection_spikes
         ],
         bands=[PeqBandDto(**bd) for bd in band_dicts],
+        removed_bands=[PeqBandDto(**rb) for rb in removed_band_dicts],
         dsp_card=card,
         session=session,
+        max_bands_budget=resolved_max_bands,
+        rms_before_db=rms_before_db,
+        rms_after_db=rms_after_db,
+        refined_in_place=eq_res.refined_in_place,
         traces_averaged=len(chosen_list),
         limiting_channel_id=limiting_id,
         limiting_channel_label=limiting_label,
@@ -1227,10 +1338,11 @@ async def solve_unsmoothed_eq(
 class SolveAllEqRequest(BaseModel):
     target_curve_id: Optional[str] = None
     max_boost_db: Optional[float] = None
-    max_bands: int = 10
+    max_bands: Optional[int] = Field(default=None, ge=1, le=31)
     higher_accuracy: Optional[bool] = None
     power_averages: Optional[int] = Field(default=None, ge=1, le=12)
     use_weakest_speaker_leveling: bool = True
+    refine_in_place: bool = True
     append_refinement: bool = False
 
 
@@ -1262,9 +1374,10 @@ async def solve_all_eq(
     curve_id = payload.target_curve_id or session.selected_target_curve_id
     max_boost = payload.max_boost_db if payload.max_boost_db is not None else session.max_boost_db
 
-    per_channel_data: dict[str, tuple[list[float], list[float], Optional[list[float]], int]] = {}
+    per_channel_data: dict[str, tuple[list[float], list[float], Optional[list[float]], int, list[TraceRecord]]] = {}
     skipped: list[str] = []
     specs: list[tuple[str, str, list[float], list[float], Optional[float], Optional[float]]] = []
+    resolved_max_bands = _resolve_max_bands(payload.max_bands, session)
 
     if payload.power_averages is not None:
         avg_n = payload.power_averages
@@ -1303,7 +1416,7 @@ async def solve_all_eq(
         else:
             freqs, mags, phase = loaded_for_avg[0]
 
-        per_channel_data[ch.id] = (freqs, mags, phase, len(chosen_list))
+        per_channel_data[ch.id] = (freqs, mags, phase, len(chosen_list), chosen_list)
         specs.append((ch.id, ch.label, freqs, mags, ch.dsp_state.hpf_hz or ch.min_safe_hz, ch.dsp_state.lpf_hz))
 
     if not per_channel_data:
@@ -1337,16 +1450,41 @@ async def solve_all_eq(
     }
     session.selected_target_curve_id = curve_id
     adapter = ManualDspAdapter()
+    amb_freqs, amb_mags = _load_ambient_fr(store, session_id, traces=all_traces)
 
     for ch in session.channels:
         if ch.id not in per_channel_data:
             continue
-        freqs, mags, phase, avg_cnt = per_channel_data[ch.id]
+        freqs, mags, phase, avg_cnt, chosen_list = per_channel_data[ch.id]
         existing_peq = (
             session.imported_peq_by_channel.get(ch.id)
             if session.tuning_mode == TuningMode.ITERATE and session.iterate_eq_strategy == "subtract_imported"
             else None
         )
+        prior_bands = prior_bands_snapshot.get(ch.id, [])
+        cur_sig = ",".join(t.trace_id for t in chosen_list)
+        prev_sig = session.peq_solved_trace_sig_by_channel.get(ch.id)
+        use_in_place = (
+            _should_refine_in_place(
+                refine_in_place=payload.refine_in_place,
+                append_refinement=payload.append_refinement,
+                prior_bands=prior_bands,
+                prev_trace_sig=prev_sig,
+                chosen_list=chosen_list,
+            )
+            if existing_peq is None
+            else False
+        )
+        if use_in_place:
+            applied_during_trace = [b for b in prior_bands if b.get("change_status") != "removed"]
+            eff_existing_peq = existing_peq
+        elif existing_peq is None and cur_sig == prev_sig:
+            applied_during_trace = list(session.peq_applied_during_trace_by_channel.get(ch.id, []))
+            eff_existing_peq = applied_during_trace or None
+        else:
+            applied_during_trace = []
+            eff_existing_peq = existing_peq
+
         eq_res = run_unsmoothed_eq_engine(
             frequencies_hz=freqs,
             magnitude_db=mags,
@@ -1355,25 +1493,49 @@ async def solve_all_eq(
             hpf_hz=ch.dsp_state.hpf_hz or ch.min_safe_hz,
             lpf_hz=ch.dsp_state.lpf_hz,
             max_boost_db=max_boost,
-            max_bands=payload.max_bands,
+            max_bands=resolved_max_bands,
             forced_target_offset_db=forced_offset,
             custom_target_curve=session.custom_target_curve,
-            existing_peq_bands=existing_peq,
+            existing_peq_bands=eff_existing_peq,
+            previous_peq_bands=prior_bands if use_in_place else None,
+            refine_in_place=use_in_place,
+            ambient_freqs_hz=amb_freqs,
+            ambient_mag_db=amb_mags,
         )
         eq_results_by_id[ch.id] = eq_res
         session.max_boost_db = eq_res.max_boost_db
-        raw_band_dicts = [
-            {"freq_hz": b.freq_hz, "gain_db": b.gain_db, "q": b.q, "role": b.role, "notes": b.notes}
-            for b in eq_res.bands
-        ]
+        if payload.max_bands is not None:
+            session.max_peq_bands_per_channel = resolved_max_bands
+        raw_band_dicts = [_peq_band_to_dict(b) for b in eq_res.bands]
+        removed_band_dicts = [_peq_band_to_dict(b) for b in eq_res.removed_bands]
         band_dicts = _merge_peq_pass_bands(
-            prior_bands_snapshot.get(ch.id, []),
+            prior_bands,
             raw_band_dicts,
             payload.append_refinement,
         )
         session.peq_bands_by_channel[ch.id] = band_dicts
+        session.peq_solved_trace_sig_by_channel[ch.id] = cur_sig
+        session.peq_applied_during_trace_by_channel[ch.id] = applied_during_trace
         solved_ids.append(ch.id)
-        card = adapter.format_peq_bands(ch.label, ch.id, band_dicts, max_boost_db=eq_res.max_boost_db)
+        card = adapter.format_peq_bands(
+            ch.label,
+            ch.id,
+            band_dicts,
+            max_boost_db=eq_res.max_boost_db,
+            removed_bands=removed_band_dicts,
+            max_bands_budget=resolved_max_bands,
+        )
+        g_arr_ch = np.asarray(eq_res.frequencies_hz, dtype=np.float64)
+        r_arr_ch = np.asarray(eq_res.raw_db, dtype=np.float64)
+        t_arr_ch = np.asarray(eq_res.target_db, dtype=np.float64)
+        p_arr_ch = np.asarray(eq_res.predicted_db, dtype=np.float64)
+        m_ch = (g_arr_ch >= float(ch.dsp_state.hpf_hz or ch.min_safe_hz)) & (
+            g_arr_ch <= float(ch.dsp_state.lpf_hz or 16000.0)
+        )
+        if not np.any(m_ch):
+            m_ch = np.ones_like(g_arr_ch, dtype=bool)
+        ch_rms_before = round(float(np.sqrt(np.mean((r_arr_ch[m_ch] - t_arr_ch[m_ch]) ** 2))), 2)
+        ch_rms_after = round(float(np.sqrt(np.mean((p_arr_ch[m_ch] - t_arr_ch[m_ch]) ** 2))), 2)
         rel_house = np.asarray(
             evaluate_target_curve(curve_id, eq_res.frequencies_hz, custom_curve=session.custom_target_curve),
             dtype=np.float64,
@@ -1414,8 +1576,13 @@ async def solve_all_eq(
                     for s in eq_res.reflection_spikes
                 ],
                 bands=[PeqBandDto(**bd) for bd in band_dicts],
+                removed_bands=[PeqBandDto(**rb) for rb in removed_band_dicts],
                 dsp_card=card,
                 session=session,
+                max_bands_budget=resolved_max_bands,
+                rms_before_db=ch_rms_before,
+                rms_after_db=ch_rms_after,
+                refined_in_place=eq_res.refined_in_place,
                 traces_averaged=avg_cnt,
                 limiting_channel_id=limiting_id,
                 limiting_channel_label=limiting_label,
@@ -1458,10 +1625,8 @@ async def solve_all_eq(
             max_divergence_db=6.0,
         )
         for ch_pair, eq_pair in ((left_ch, eq_l), (right_ch, eq_r)):
-            raw_pair_dicts = [
-                {"freq_hz": b.freq_hz, "gain_db": b.gain_db, "q": b.q, "role": b.role, "notes": b.notes}
-                for b in eq_pair.bands
-            ]
+            raw_pair_dicts = [_peq_band_to_dict(b) for b in eq_pair.bands]
+            removed_pair_dicts = [_peq_band_to_dict(b) for b in eq_pair.removed_bands]
             new_dicts = _merge_peq_pass_bands(
                 prior_bands_snapshot.get(ch_pair.id, []),
                 raw_pair_dicts,
@@ -1470,8 +1635,16 @@ async def solve_all_eq(
             session.peq_bands_by_channel[ch_pair.id] = new_dicts
             r_dto = res_by_id[ch_pair.id]
             r_dto.bands = [PeqBandDto(**bd) for bd in new_dicts]
+            r_dto.removed_bands = [PeqBandDto(**rb) for rb in removed_pair_dicts]
             r_dto.predicted_db = eq_pair.predicted_db
-            r_dto.dsp_card = adapter.format_peq_bands(ch_pair.label, ch_pair.id, new_dicts, max_boost_db=eq_pair.max_boost_db)
+            r_dto.dsp_card = adapter.format_peq_bands(
+                ch_pair.label,
+                ch_pair.id,
+                new_dicts,
+                max_boost_db=eq_pair.max_boost_db,
+                removed_bands=removed_pair_dicts,
+                max_bands_budget=resolved_max_bands,
+            )
             if div_warn:
                 r_dto.lr_divergence_warning = div_warn
                 r_dto.warnings.append(div_warn)

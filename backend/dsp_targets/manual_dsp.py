@@ -101,22 +101,57 @@ class ManualDspAdapter(DspOutputAdapter):
         channel_id: str,
         bands: list[dict[str, object]],
         max_boost_db: float,
+        *,
+        removed_bands: Optional[list[dict[str, object]]] = None,
+        max_bands_budget: Optional[int] = None,
     ) -> DspInstructionCard:
         rows: list[DspInstructionRow] = []
         for idx, b in enumerate(bands, start=1):
+            slot = int(b.get("band_index") or idx)  # type: ignore[arg-type]
             freq = float(b["freq_hz"])  # type: ignore[arg-type]
             gain = float(b["gain_db"])  # type: ignore[arg-type]
             q_val = float(b["q"])  # type: ignore[arg-type]
+            status = str(b.get("change_status")) if b.get("change_status") else None
+            prev_val: Optional[str] = None
+            if status == "adjusted" and b.get("prev_gain_db") is not None:
+                p_freq = float(b.get("prev_freq_hz") or freq)  # type: ignore[arg-type]
+                p_gain = float(b["prev_gain_db"])  # type: ignore[arg-type]
+                p_q = float(b.get("prev_q") or q_val)  # type: ignore[arg-type]
+                prev_val = f"{p_freq:.1f} Hz | {p_gain:+.1f} dB | Q={p_q:.1f}"
             rows.append(
                 DspInstructionRow(
-                    id=f"peq_{channel_id}_{idx}",
+                    id=f"peq_{channel_id}_{slot}_{idx}",
                     channel_id=channel_id,
                     channel_label=channel_label,
-                    setting=f"PEQ Band {idx}",
+                    setting=f"PEQ Band {slot}",
                     value=f"{freq:.1f} Hz | {gain:+.1f} dB | Q={q_val:.1f}",
                     notes=str(b.get("notes", "")),
+                    change_status=status,
+                    prev_value=prev_val,
                 )
             )
+        for r_idx, rb in enumerate(removed_bands or [], start=1):
+            slot = int(rb.get("band_index") or r_idx)  # type: ignore[arg-type]
+            freq = float(rb.get("prev_freq_hz") or rb.get("freq_hz") or 1000.0)  # type: ignore[arg-type]
+            gain = float(rb.get("prev_gain_db") or rb.get("gain_db") or 0.0)  # type: ignore[arg-type]
+            q_val = float(rb.get("prev_q") or rb.get("q") or 1.0)  # type: ignore[arg-type]
+            rows.append(
+                DspInstructionRow(
+                    id=f"peq_rem_{channel_id}_{slot}_{r_idx}",
+                    channel_id=channel_id,
+                    channel_label=channel_label,
+                    setting=f"PEQ Band {slot}",
+                    value="0.0 dB (Remove / Bypass)",
+                    notes=str(rb.get("notes") or "Pruned during refinement"),
+                    change_status="removed",
+                    prev_value=f"{freq:.1f} Hz | {gain:+.1f} dB | Q={q_val:.1f}",
+                )
+            )
+        budget_txt = (
+            f"Using {len(bands)} / {max_bands_budget} bands"
+            if max_bands_budget is not None
+            else None
+        )
         return DspInstructionCard(
             title=f"Manual DSP: Enter Unsmoothed-Aware PEQ ({channel_label})",
             subtitle="Apply surgical reflection cuts first, then broad shaping bands. Masked acoustic nulls were skipped.",
@@ -125,8 +160,9 @@ class ManualDspAdapter(DspOutputAdapter):
                 f"Max boost capped at +{max_boost_db:.1f} dB to protect amplifiers from clipping. "
                 "Updating EQ alters phase — proceed to Step 8 Phase Alignment afterward."
             ),
+            budget_summary=budget_txt,
             rows=rows,
-            copy_text=_build_copy_text(rows),
+            copy_text=_build_copy_text([r for r in rows if r.change_status != "removed"]),
         )
 
     def format_upper_crossovers(

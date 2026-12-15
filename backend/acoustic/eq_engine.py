@@ -46,9 +46,14 @@ class PeqBand:
     freq_hz: float
     gain_db: float
     q: float
-    role: str  # "surgical_cut" | "tonal_shape"
+    role: str  # "surgical_cut" | "tonal_shape" | "null_guard" | "lr_mirror_cut"
     notes: str = ""
     pass_number: int = 1
+    band_index: Optional[int] = None
+    change_status: Optional[str] = None  # "unchanged" | "adjusted" | "added" | "removed"
+    prev_freq_hz: Optional[float] = None
+    prev_gain_db: Optional[float] = None
+    prev_q: Optional[float] = None
 
 
 @dataclass(slots=True)
@@ -65,8 +70,11 @@ class EqEngineResult:
     null_masks: list[NullMaskZone] = field(default_factory=list)
     reflection_spikes: list[ReflectionSpikeMarker] = field(default_factory=list)
     bands: list[PeqBand] = field(default_factory=list)
+    removed_bands: list[PeqBand] = field(default_factory=list)
     target_offset_db: float = 0.0
     low_end_capped: bool = True
+    max_bands_budget: int = 10
+    refined_in_place: bool = False
 
 
 @dataclass(slots=True)
@@ -313,10 +321,13 @@ def _detect_nulls_and_spikes(
     phase_deg: Optional[np.ndarray],
     lo_hz: float,
     hi_hz: float,
+    low_snr_mask: Optional[np.ndarray] = None,
 ) -> tuple[list[NullMaskZone], list[ReflectionSpikeMarker]]:
     """Compare unsmoothed vs 1/6-oct smoothed FR (and phase jumps) to catch hidden nulls/spikes."""
     delta = raw_db - smooth_db
     in_band = (grid >= lo_hz) & (grid <= hi_hz)
+    if low_snr_mask is not None and len(low_snr_mask) == len(grid):
+        in_band = in_band & (~low_snr_mask)
 
     phase_jump = np.zeros_like(grid)
     if phase_deg is not None and len(phase_deg) == len(grid) and np.all(np.isfinite(phase_deg)):
@@ -445,6 +456,8 @@ def _subtract_existing_peq_mag(
     """Subtract combined RBJ peaking EQ response of active DSP filters from measured FR."""
     out = mags.copy()
     for b in existing_peq_bands:
+        if b.get("change_status") == "removed":
+            continue
         try:
             fc = float(b.get("freq_hz", 0.0))
             gain = float(b.get("gain_db", 0.0))
@@ -454,6 +467,647 @@ def _subtract_existing_peq_mag(
         if fc >= 10.0 and abs(gain) >= 0.05 and q_val > 0.1:
             out = out - rbj_peaking_eq_mag_db(freqs, fc, gain, q_val)
     return out
+
+
+def _passband_weights(
+    grid: np.ndarray,
+    lo_band: float,
+    hi_band: float,
+    nulls: list[NullMaskZone],
+    low_snr_mask: Optional[np.ndarray] = None,
+) -> np.ndarray:
+    """Compute psychoacoustic passband weights (zero outside passband, masked nulls, and low-SNR bins)."""
+    w = np.where((grid >= lo_band) & (grid <= hi_band), 1.0, 0.0)
+    ear_sensitive = (grid >= max(lo_band, 120.0)) & (grid <= min(hi_band, 6000.0))
+    w = np.where(ear_sensitive, 1.25, w)
+    for n in nulls:
+        w = np.where((grid >= n.low_hz) & (grid <= n.high_hz), 0.0, w)
+    if low_snr_mask is not None and len(low_snr_mask) == len(grid):
+        w = np.where(low_snr_mask, 0.0, w)
+    if float(np.sum(w)) <= 1e-6:
+        w = np.where((grid >= lo_band) & (grid <= hi_band), 1.0, 0.0)
+    return w
+
+
+def _weighted_rms(residual: np.ndarray, weights: np.ndarray) -> float:
+    denom = float(np.sum(weights))
+    if denom <= 1e-9:
+        return float(np.sqrt(np.mean(residual ** 2)))
+    return float(np.sqrt(np.sum(weights * (residual ** 2)) / denom))
+
+
+def _band_touches_null(freq_hz: float, nulls: list[NullMaskZone]) -> bool:
+    r_val = round(float(freq_hz), 1)
+    return any((n.low_hz <= freq_hz <= n.high_hz) or (n.low_hz <= r_val <= n.high_hz) for n in nulls)
+
+
+def _max_null_leakage_db(grid: np.ndarray, eq_db: np.ndarray, nulls: list[NullMaskZone]) -> float:
+    if not nulls:
+        return 0.0
+    worst = 0.0
+    for n in nulls:
+        n_mask = (grid >= n.low_hz) & (grid <= n.high_hz)
+        if not np.any(n_mask):
+            idx = int(np.argmin(np.abs(grid - n.center_hz)))
+            worst = max(worst, float(eq_db[idx]))
+        else:
+            worst = max(worst, float(np.max(eq_db[n_mask])))
+    return worst
+
+
+def _merge_nearby_bands(
+    bands: list[PeqBand],
+    *,
+    lo_band: float,
+    hi_band: float,
+    capped_boost: float,
+    max_oct: float = 0.16,
+) -> list[PeqBand]:
+    """Consolidate overlapping same-sign filters into a single cleaner filter."""
+    if len(bands) <= 1:
+        return list(bands)
+    ordered = sorted(bands, key=lambda b: b.freq_hz)
+    merged: list[PeqBand] = []
+    for cur in ordered:
+        placed = False
+        for i, prev in enumerate(merged):
+            if (prev.gain_db * cur.gain_db) <= 0:
+                continue
+            # Keep distinct narrow resonant cuts intact unless virtually identical center
+            if prev.role == "surgical_cut" and cur.role == "surgical_cut":
+                oct_limit = 0.08
+            elif prev.role == "surgical_cut" or cur.role == "surgical_cut":
+                continue
+            else:
+                oct_limit = max_oct
+            oct_dist = abs(math.log2(max(cur.freq_hz, 1.0) / max(prev.freq_hz, 1.0)))
+            if oct_dist <= oct_limit:
+                w1 = abs(prev.gain_db)
+                w2 = abs(cur.gain_db)
+                tot_w = max(w1 + w2, 1e-6)
+                new_fc = round((prev.freq_hz * w1 + cur.freq_hz * w2) / tot_w, 1)
+                skirt = _crossover_skirt_scale(new_fc, lo_band, hi_band) or 1.0
+                max_b = _max_boost_for_freq(new_fc, capped_boost) * skirt
+                new_gain = round(float(np.clip(prev.gain_db + cur.gain_db, -10.0 * skirt, max_b)), 1)
+                new_q = round(float(np.clip(min(prev.q, cur.q) * 0.9, 0.5, _max_q_for_freq(new_fc))), 2)
+                kept_idx = prev.band_index if prev.band_index is not None else cur.band_index
+                merged[i] = PeqBand(
+                    freq_hz=new_fc,
+                    gain_db=new_gain,
+                    q=new_q,
+                    role=prev.role,
+                    notes=prev.notes or cur.notes,
+                    pass_number=prev.pass_number,
+                    band_index=kept_idx,
+                )
+                placed = True
+                break
+        if not placed:
+            merged.append(cur)
+    return merged
+
+
+def _enforce_null_protection(
+    grid: np.ndarray,
+    raw_db: np.ndarray,
+    target_db: np.ndarray,
+    bands: list[PeqBand],
+    nulls: list[NullMaskZone],
+    weights: np.ndarray,
+    *,
+    max_bands: int,
+    lo_band: float,
+    hi_band: float,
+    capped_boost: float,
+) -> list[PeqBand]:
+    """Ensure net PEQ transfer inside every masked null remains <= 0.0 dB."""
+    if not nulls or not bands:
+        return bands
+
+    working = list(bands)
+    for n in nulls:
+        n_mask = (grid >= n.low_hz) & (grid <= n.high_hz)
+        if not np.any(n_mask):
+            idx_c = int(np.argmin(np.abs(grid - n.center_hz)))
+            n_mask = np.zeros_like(grid, dtype=bool)
+            n_mask[idx_c] = True
+
+        net_eq = apply_peq_cascade(grid, np.zeros_like(grid), working)
+        peak_leak = float(np.max(net_eq[n_mask]))
+        if peak_leak <= 0.02:
+            continue
+
+        # 1. Consider carving/notching back the positive bleed at null center if a boost is nearby
+        bw_oct = max(0.18, math.log2(max(n.high_hz, 1.0) / max(n.low_hz, 1.0)))
+        guard_q = round(float(np.clip(1.414 / bw_oct, 3.5, min(8.0, _max_q_for_freq(n.center_hz)))), 2)
+        guard_gain = round(-min(6.0, peak_leak + 0.25), 1)
+        if guard_gain <= -0.4:
+            cur_rms = _weighted_rms(target_db - (raw_db + net_eq), weights)
+            notch_band = PeqBand(
+                freq_hz=round(float(n.center_hz), 1),
+                gain_db=guard_gain,
+                q=guard_q,
+                role="null_guard",
+                notes=f"Null protection notch guarding {round(n.center_hz)} Hz against adjacent boost bleed",
+            )
+            if len(working) < max_bands:
+                trial = working + [notch_band]
+                trial_eq = apply_peq_cascade(grid, np.zeros_like(grid), trial)
+                if float(np.max(trial_eq[n_mask])) <= 0.05 and (
+                    _weighted_rms(target_db - (raw_db + trial_eq), weights) <= cur_rms + 0.05
+                ):
+                    working = trial
+                    continue
+            elif len(working) >= max_bands and max_bands >= 3:
+                non_res = [i for i, b in enumerate(working) if b.role != "surgical_cut" and b.role != "null_guard"]
+                if non_res:
+                    evict_i = min(non_res, key=lambda i: abs(working[i].gain_db))
+                    trial = [b for idx_w, b in enumerate(working) if idx_w != evict_i] + [notch_band]
+                    trial_eq = apply_peq_cascade(grid, np.zeros_like(grid), trial)
+                    if float(np.max(trial_eq[n_mask])) <= 0.05 and (
+                        _weighted_rms(target_db - (raw_db + trial_eq), weights) <= cur_rms
+                    ):
+                        working = trial
+                        continue
+
+        # 2. Trim overlapping positive-gain band(s) until net EQ in the null is strictly <= 0.0 dB
+        for _ in range(32):
+            net_eq = apply_peq_cascade(grid, np.zeros_like(grid), working)
+            peak_leak = float(np.max(net_eq[n_mask]))
+            if peak_leak <= 0.0:
+                break
+            boost_idxs = [i for i, b in enumerate(working) if b.gain_db > 0.0]
+            if not boost_idxs:
+                break
+            # Find boost contributing the largest positive gain inside n_mask
+            culprit = max(
+                boost_idxs,
+                key=lambda i: float(
+                    np.max(rbj_peaking_eq_mag_db(grid, working[i].freq_hz, working[i].gain_db, working[i].q)[n_mask])
+                ),
+            )
+            b = working[culprit]
+            # First try narrowing Q if safe and still reasonably wide
+            max_q = min(3.5, _max_q_for_freq(b.freq_hz))
+            if b.q < max_q - 0.3:
+                narrower = PeqBand(
+                    freq_hz=b.freq_hz,
+                    gain_db=b.gain_db,
+                    q=round(min(max_q, b.q + 0.7), 2),
+                    role=b.role,
+                    notes=b.notes,
+                    pass_number=b.pass_number,
+                    band_index=b.band_index,
+                    change_status=b.change_status,
+                    prev_freq_hz=b.prev_freq_hz,
+                    prev_gain_db=b.prev_gain_db,
+                    prev_q=b.prev_q,
+                )
+                working[culprit] = narrower
+                new_eq = apply_peq_cascade(grid, np.zeros_like(grid), working)
+                if float(np.max(new_eq[n_mask])) < peak_leak - 0.15:
+                    continue
+            # Otherwise reduce boost gain
+            next_g = round(b.gain_db - max(0.2, min(0.8, peak_leak * 0.7)), 1)
+            if next_g < 0.35:
+                working.pop(culprit)
+            else:
+                skirt = _crossover_skirt_scale(b.freq_hz, lo_band, hi_band) or 1.0
+                max_b = _max_boost_for_freq(b.freq_hz, capped_boost) * skirt
+                working[culprit] = PeqBand(
+                    freq_hz=b.freq_hz,
+                    gain_db=min(next_g, round(max_b, 1)),
+                    q=b.q,
+                    role=b.role,
+                    notes=b.notes,
+                    pass_number=b.pass_number,
+                    band_index=b.band_index,
+                    change_status=b.change_status,
+                    prev_freq_hz=b.prev_freq_hz,
+                    prev_gain_db=b.prev_gain_db,
+                    prev_q=b.prev_q,
+                )
+    kept_active = [b for b in working if abs(b.gain_db) >= 0.3]
+    if len(kept_active) > max_bands:
+        kept_active = sorted(kept_active, key=lambda b: -abs(b.gain_db))[:max_bands]
+    return kept_active
+
+
+def _refine_bands_jointly(
+    grid: np.ndarray,
+    raw_db: np.ndarray,
+    target_db: np.ndarray,
+    bands: list[PeqBand],
+    weights: np.ndarray,
+    nulls: list[NullMaskZone],
+    lo_band: float,
+    hi_band: float,
+    capped_boost: float,
+    *,
+    n_passes: int = 2,
+    low_band_mode: bool = False,
+    low_snr_mask: Optional[np.ndarray] = None,
+) -> list[PeqBand]:
+    """Fast bounded coordinate descent refining (fc, gain, Q) jointly under safety caps."""
+    if not bands:
+        return []
+    working = list(bands)
+    h_list = [rbj_peaking_eq_mag_db(grid, b.freq_hz, b.gain_db, b.q) for b in working]
+    total_eq = np.sum(h_list, axis=0) if h_list else np.zeros_like(grid)
+    cur_rms = _weighted_rms(target_db - (raw_db + total_eq), weights)
+
+    for _pass_idx in range(n_passes):
+        for i, b in enumerate(working):
+            without_i = total_eq - h_list[i]
+            fc0, g0, q0 = b.freq_hz, b.gain_db, b.q
+            if b.role == "surgical_cut":
+                fc_candidates = [fc0, round(fc0 * 0.96, 1), round(fc0 * 1.04, 1)]
+            elif low_band_mode:
+                fc_candidates = [
+                    fc0,
+                    round(fc0 * 0.78, 1),
+                    round(fc0 * 0.90, 1),
+                    round(fc0 * 1.11, 1),
+                    round(fc0 * 1.28, 1),
+                ]
+            else:
+                fc_candidates = [fc0, round(fc0 * 0.91, 1), round(fc0 * 1.09, 1)]
+
+            g_candidates = (
+                [
+                    g0,
+                    round(g0 - 1.5, 1),
+                    round(g0 - 0.7, 1),
+                    round(g0 - 0.3, 1),
+                    round(g0 + 0.3, 1),
+                    round(g0 + 0.7, 1),
+                    round(g0 + 1.5, 1),
+                ]
+                if low_band_mode
+                else [
+                    g0,
+                    round(g0 - 0.8, 1),
+                    round(g0 - 0.3, 1),
+                    round(g0 + 0.3, 1),
+                    round(g0 + 0.8, 1),
+                ]
+            )
+            q_candidates = (
+                [
+                    q0,
+                    0.5,
+                    round(max(0.5, q0 * 0.65), 2),
+                    round(min(_max_q_for_freq(fc0), q0 * 1.45), 2),
+                ]
+                if low_band_mode and b.role != "surgical_cut"
+                else [
+                    q0,
+                    round(max(0.5, q0 * 0.72), 2),
+                    round(min(_max_q_for_freq(fc0), q0 * 1.35), 2),
+                ]
+            )
+
+            best_tuple: Optional[tuple[float, float, float, float, np.ndarray]] = None
+            for fc_t in fc_candidates:
+                if fc_t < lo_band * 0.95 or fc_t > hi_band * 1.02:
+                    continue
+                if low_snr_mask is not None and len(low_snr_mask) == len(grid):
+                    idx_fc = int(np.argmin(np.abs(grid - fc_t)))
+                    if bool(low_snr_mask[idx_fc]):
+                        continue
+                skirt = _crossover_skirt_scale(fc_t, lo_band, hi_band)
+                if skirt <= 0.05:
+                    continue
+                max_b = _max_boost_for_freq(fc_t, capped_boost) * skirt
+                max_c = 10.0 * skirt
+                max_q = _max_q_for_freq(fc_t)
+                if b.role == "tonal_shape":
+                    max_q = min(max_q, 2.5 if b.gain_db > 0 else 3.0)
+                    if any(
+                        j != i
+                        and working[j].role == "tonal_shape"
+                        and abs(math.log2(fc_t / max(working[j].freq_hz, 1.0))) < 0.20
+                        and (working[j].gain_db * b.gain_db) > 0
+                        for j in range(len(working))
+                    ):
+                        continue
+                in_null = _band_touches_null(fc_t, nulls)
+
+                for g_t in g_candidates:
+                    if abs(g_t) < 0.3:
+                        continue
+                    if g_t > 0 and in_null:
+                        continue
+                    if g_t > max_b + 1e-6 or g_t < -max_c - 1e-6:
+                        continue
+                    # Keep surgical cuts negative
+                    if b.role == "surgical_cut" and g_t >= -0.5:
+                        continue
+                    eff_max_q = min(max_q, 2.5) if (b.role == "tonal_shape" and g_t > 0) else max_q
+                    for q_t in q_candidates:
+                        q_clamped = round(float(np.clip(q_t, 0.5, eff_max_q)), 2)
+                        h_try = rbj_peaking_eq_mag_db(grid, fc_t, g_t, q_clamped)
+                        trial_eq = without_i + h_try
+                        if g_t > 0 and float(np.max(trial_eq)) > capped_boost + 0.35:
+                            continue
+                        if _max_null_leakage_db(grid, trial_eq, nulls) > 0.05:
+                            continue
+                        rms_try = _weighted_rms(target_db - (raw_db + trial_eq), weights)
+                        if rms_try + 1e-4 < (best_tuple[0] if best_tuple else cur_rms):
+                            best_tuple = (rms_try, fc_t, g_t, q_clamped, h_try)
+
+            if best_tuple is not None:
+                cur_rms, fc_new, g_new, q_new, h_new = best_tuple
+                working[i] = PeqBand(
+                    freq_hz=fc_new,
+                    gain_db=g_new,
+                    q=q_new,
+                    role=b.role,
+                    notes=b.notes,
+                    pass_number=b.pass_number,
+                    band_index=b.band_index,
+                    change_status=b.change_status,
+                    prev_freq_hz=b.prev_freq_hz,
+                    prev_gain_db=b.prev_gain_db,
+                    prev_q=b.prev_q,
+                )
+                h_list[i] = h_new
+                total_eq = without_i + h_new
+
+    return working
+
+
+def _enforce_budget_with_priority(
+    grid: np.ndarray,
+    raw_db: np.ndarray,
+    target_db: np.ndarray,
+    bands: list[PeqBand],
+    weights: np.ndarray,
+    max_bands: int,
+    spikes: list[ReflectionSpikeMarker],
+) -> tuple[list[PeqBand], list[PeqBand]]:
+    """Trim bands down to max_bands by audible impact, protecting prominent resonant peak cuts."""
+    kept = list(bands)
+    dropped: list[PeqBand] = []
+    if len(kept) <= max_bands:
+        return kept, dropped
+
+    prominent_spike_freqs = [s.freq_hz for s in spikes if s.prominence_db >= 2.5 or abs(s.cut_db) >= 2.5]
+
+    while len(kept) > max_bands:
+        full_eq = apply_peq_cascade(grid, np.zeros_like(grid), kept)
+        full_rms = _weighted_rms(target_db - (raw_db + full_eq), weights)
+
+        worst_score = float("inf")
+        drop_idx = 0
+        for i, b in enumerate(kept):
+            without_eq = full_eq - rbj_peaking_eq_mag_db(grid, b.freq_hz, b.gain_db, b.q)
+            without_rms = _weighted_rms(target_db - (raw_db + without_eq), weights)
+            rms_penalty = max(0.0, without_rms - full_rms)
+
+            is_prominent_resonance = (
+                b.role == "surgical_cut"
+                and (
+                    abs(b.gain_db) >= 2.5
+                    or any(abs(math.log2(max(b.freq_hz, 1.0) / max(sf, 1.0))) < 0.12 for sf in prominent_spike_freqs)
+                )
+            )
+            # Prominent resonant peak cuts receive an audible priority bonus so they aren't
+            # dropped merely for having high Q (narrow weighted-RMS footprint).
+            priority = rms_penalty + (2.5 if is_prominent_resonance else 0.0)
+            if abs(b.gain_db) < 1.25 and not is_prominent_resonance:
+                priority *= 0.45
+            if priority < worst_score:
+                worst_score = priority
+                drop_idx = i
+
+        dropped.append(kept.pop(drop_idx))
+
+    return kept, dropped
+
+
+def _greedy_fill_peq_slots(
+    grid: np.ndarray,
+    raw_db: np.ndarray,
+    target_db: np.ndarray,
+    bands: list[PeqBand],
+    weights: np.ndarray,
+    nulls: list[NullMaskZone],
+    lo_band: float,
+    hi_band: float,
+    capped_boost: float,
+    max_bands: int,
+    *,
+    min_improvement_rms: float = 0.05,
+    low_band_mode: bool = False,
+    low_snr_mask: Optional[np.ndarray] = None,
+) -> list[PeqBand]:
+    """Greedily fill remaining PEQ budget across frequency and Q candidates."""
+    working = list(bands)
+    candidate_freqs = np.geomspace(max(lo_band * 1.05, 22.0), min(hi_band * 0.94, 18000.0), 48)
+    eval_mask = weights > 0.0
+    err_floor = 0.5 if low_band_mode else 0.85
+    gain_scales = (0.78, 1.0) if low_band_mode else (0.78,)
+
+    while len(working) < max_bands:
+        cur_eq = apply_peq_cascade(grid, np.zeros_like(grid), working)
+        cur_curve = raw_db + cur_eq
+        cur_smooth = fractional_octave_smooth(grid, cur_curve, 1.0 / 6.0)
+        cur_rms = _weighted_rms(target_db - cur_curve, weights)
+        residual = target_db - cur_smooth
+
+        best_gain_rms = 0.0
+        best_band: Optional[PeqBand] = None
+
+        for fc in candidate_freqs:
+            fc_f = float(fc)
+            idx_nearest = int(np.argmin(np.abs(grid - fc_f)))
+            if low_snr_mask is not None and len(low_snr_mask) == len(grid) and bool(low_snr_mask[idx_nearest]):
+                continue
+            err = float(residual[idx_nearest])
+            # Consider direct raw residual too if narrow swell exists
+            raw_err = float(target_db[idx_nearest] - cur_curve[idx_nearest])
+            eff_err = err if abs(err) >= abs(raw_err) * 0.65 else raw_err
+            if abs(eff_err) < err_floor:
+                continue
+            if any(abs(math.log2(fc_f / max(b.freq_hz, 1.0))) < 0.22 for b in working if b.role == "tonal_shape"):
+                continue
+
+            skirt = _crossover_skirt_scale(fc_f, lo_band, hi_band)
+            if skirt <= 0.05:
+                continue
+
+            in_null = _band_touches_null(fc_f, nulls)
+            if eff_err > 0 and in_null:
+                continue
+
+            local_max_boost = _max_boost_for_freq(fc_f, capped_boost) * skirt
+            local_max_cut = 9.5 * skirt
+            max_q = min(_max_q_for_freq(fc_f), 2.5 if eff_err > 0 else 3.0)
+            if low_band_mode:
+                q_choices = [0.5, 0.75, 1.1, 1.6] if eff_err > 0 else [0.5, 0.8, 1.3, 2.2, 3.0]
+            else:
+                q_choices = [0.9, 1.4, 2.2] if eff_err > 0 else [0.9, 1.6, 2.6]
+
+            for q_try in q_choices:
+                q_val = round(min(q_try, max_q), 2)
+                if q_val < 0.5:
+                    continue
+                for g_scale in gain_scales:
+                    gain = float(np.clip(eff_err * g_scale * skirt, -local_max_cut, local_max_boost))
+                    if abs(gain) < 0.6:
+                        continue
+                    if gain > 0 and in_null:
+                        continue
+
+                    h_try = rbj_peaking_eq_mag_db(grid, fc_f, gain, q_val)
+                    trial_eq = cur_eq + h_try
+                    # Reject stacked boosts that breach user's max_boost_db ceiling
+                    if gain > 0 and float(np.max(trial_eq)) > capped_boost + 0.35:
+                        continue
+                    # Reject broad boost that leaks materially into a masked null
+                    if gain > 0 and _max_null_leakage_db(grid, trial_eq, nulls) > 0.75:
+                        continue
+                    if not np.any(eval_mask):
+                        continue
+                    trial_rms = _weighted_rms(target_db - (raw_db + trial_eq), weights)
+                    gain_rms = cur_rms - trial_rms
+                    if gain_rms > best_gain_rms:
+                        best_gain_rms = gain_rms
+                        best_band = PeqBand(
+                            freq_hz=round(fc_f, 1),
+                            gain_db=round(gain, 1),
+                            q=q_val,
+                            role="tonal_shape",
+                            notes="Broad tonal shaping (null-masked)" if gain > 0 else "Broad swell cut",
+                        )
+
+        if best_band is None or best_gain_rms < min_improvement_rms:
+            break
+        working.append(best_band)
+
+    return working
+
+
+def _parse_previous_bands(previous_peq_bands: list[dict[str, Any]]) -> list[PeqBand]:
+    out: list[PeqBand] = []
+    for idx, b in enumerate(previous_peq_bands, start=1):
+        if b.get("change_status") == "removed":
+            continue
+        try:
+            fc = float(b["freq_hz"])
+            gain = float(b["gain_db"])
+            q_val = float(b["q"])
+        except (KeyError, TypeError, ValueError):
+            continue
+        if fc < 10.0 or q_val <= 0.1 or abs(gain) < 0.05:
+            continue
+        slot = int(b.get("band_index") or idx)
+        out.append(
+            PeqBand(
+                freq_hz=round(fc, 1),
+                gain_db=round(gain, 1),
+                q=round(q_val, 2),
+                role=str(b.get("role") or ("surgical_cut" if q_val >= 3.5 and gain < 0 else "tonal_shape")),
+                notes=str(b.get("notes") or ""),
+                pass_number=1,
+                band_index=slot,
+                prev_freq_hz=round(fc, 1),
+                prev_gain_db=round(gain, 1),
+                prev_q=round(q_val, 2),
+            )
+        )
+    return out
+
+
+def _finalize_inplace_diffs(
+    final_bands: list[PeqBand],
+    pruned_bands: list[PeqBand],
+    prev_bands: list[PeqBand],
+    max_bands: int,
+) -> tuple[list[PeqBand], list[PeqBand]]:
+    """Assign stable slot indices and change_status diffs (unchanged/adjusted/added/removed)."""
+    prev_by_slot: dict[int, PeqBand] = {
+        int(pb.band_index): pb for pb in prev_bands if pb.band_index is not None
+    }
+    matched_slots: set[int] = set()
+    used_slots: set[int] = set()
+    annotated: list[PeqBand] = []
+
+    for b in final_bands:
+        if b.band_index is not None and b.band_index in prev_by_slot and b.band_index not in used_slots:
+            pb = prev_by_slot[b.band_index]
+            matched_slots.add(b.band_index)
+            used_slots.add(b.band_index)
+            df_rel = abs(b.freq_hz - pb.freq_hz) / max(pb.freq_hz, 1.0)
+            dg = abs(b.gain_db - pb.gain_db)
+            dq = abs(b.q - pb.q)
+            is_unchanged = df_rel < 0.025 and dg < 0.2 and dq < 0.2
+            annotated.append(
+                PeqBand(
+                    freq_hz=pb.freq_hz if is_unchanged else b.freq_hz,
+                    gain_db=pb.gain_db if is_unchanged else b.gain_db,
+                    q=pb.q if is_unchanged else b.q,
+                    role=b.role,
+                    notes=b.notes,
+                    pass_number=1,
+                    band_index=pb.band_index,
+                    change_status="unchanged" if is_unchanged else "adjusted",
+                    prev_freq_hz=pb.freq_hz,
+                    prev_gain_db=pb.gain_db,
+                    prev_q=pb.q,
+                )
+            )
+        else:
+            annotated.append(b)
+
+    # Assign free 1..max_bands slots to newly added bands
+    next_slot = 1
+    out_bands: list[PeqBand] = []
+    for b in annotated:
+        if b.band_index is not None and b.band_index in used_slots and b.change_status in ("unchanged", "adjusted"):
+            out_bands.append(b)
+            continue
+        while next_slot in used_slots:
+            next_slot += 1
+        used_slots.add(next_slot)
+        out_bands.append(
+            PeqBand(
+                freq_hz=b.freq_hz,
+                gain_db=b.gain_db,
+                q=b.q,
+                role=b.role,
+                notes=b.notes,
+                pass_number=1,
+                band_index=next_slot,
+                change_status="added",
+            )
+        )
+        next_slot += 1
+
+    out_bands.sort(key=lambda b: (b.band_index or 999, b.freq_hz))
+
+    removed: list[PeqBand] = []
+    pruned_note_by_slot = {rb.band_index: rb.notes for rb in pruned_bands if rb.band_index is not None}
+    for pb in prev_bands:
+        if pb.band_index is not None and pb.band_index not in matched_slots:
+            removed.append(
+                PeqBand(
+                    freq_hz=pb.freq_hz,
+                    gain_db=0.0,
+                    q=pb.q,
+                    role=pb.role,
+                    notes=pruned_note_by_slot.get(pb.band_index) or "Removed during in-place consolidation",
+                    pass_number=1,
+                    band_index=pb.band_index,
+                    change_status="removed",
+                    prev_freq_hz=pb.freq_hz,
+                    prev_gain_db=pb.gain_db,
+                    prev_q=pb.q,
+                )
+            )
+
+    return out_bands[:max_bands], removed
 
 
 def run_unsmoothed_eq_engine(
@@ -468,11 +1122,17 @@ def run_unsmoothed_eq_engine(
     forced_target_offset_db: Optional[float] = None,
     custom_target_curve: Optional[dict[str, Any]] = None,
     existing_peq_bands: Optional[list[dict[str, Any]]] = None,
+    previous_peq_bands: Optional[list[dict[str, Any]]] = None,
+    refine_in_place: bool = False,
+    ambient_freqs_hz: Optional[list[float]] = None,
+    ambient_mag_db: Optional[list[float]] = None,
+    min_snr_db: float = 6.0,
 ) -> EqEngineResult:
-    """Analyze raw unsmoothed FR, mask cancellations, cut reflection spikes, and shape to target."""
+    """Analyze raw unsmoothed FR, mask cancellations, cut reflection spikes, and shape/refine under max_bands."""
     if not frequencies_hz or not magnitude_db or len(frequencies_hz) != len(magnitude_db):
         raise ValueError("Valid non-empty frequency and magnitude arrays are required for EQ optimization.")
 
+    budget = max(1, min(31, int(max_bands)))
     capped_boost = float(np.clip(max_boost_db, 0.0, HARD_MAX_BOOST_DB))
 
     raw_f = np.asarray(frequencies_hz, dtype=np.float64)
@@ -487,8 +1147,16 @@ def run_unsmoothed_eq_engine(
     order = np.argsort(raw_f)
     raw_f = raw_f[order]
     raw_m = raw_m[order]
+    raw_m_measured = raw_m.copy()
 
-    if existing_peq_bands:
+    use_in_place = bool(refine_in_place and previous_peq_bands)
+    parsed_prev = _parse_previous_bands(previous_peq_bands or []) if use_in_place else []
+    if use_in_place and not parsed_prev:
+        use_in_place = False
+
+    if use_in_place:
+        raw_m = _subtract_existing_peq_mag(raw_f, raw_m, previous_peq_bands or [])
+    elif existing_peq_bands:
         raw_m = _subtract_existing_peq_mag(raw_f, raw_m, existing_peq_bands)
 
     # Resample onto 288 high-resolution log bins (20 Hz - 20 kHz) preserving narrow features
@@ -515,9 +1183,31 @@ def run_unsmoothed_eq_engine(
     if hi_band <= lo_band * 1.2:
         lo_band, hi_band = lo_grid, hi_grid
 
-    nulls, spikes = _detect_nulls_and_spikes(grid, raw_db, smooth_db, phase_grid, lo_band, hi_band)
+    # Mask bins where the acoustic measurement sits within min_snr_db of the ambient noise floor
+    active_low_snr_mask: Optional[np.ndarray] = None
+    if ambient_freqs_hz and ambient_mag_db and len(ambient_freqs_hz) == len(ambient_mag_db) and len(ambient_freqs_hz) >= 4:
+        amb_f = np.asarray(ambient_freqs_hz, dtype=np.float64)
+        amb_m = np.asarray(ambient_mag_db, dtype=np.float64)
+        amb_finite = np.isfinite(amb_f) & np.isfinite(amb_m) & (amb_f > 0)
+        if np.sum(amb_finite) >= 4:
+            amb_f = amb_f[amb_finite]
+            amb_m = amb_m[amb_finite]
+            amb_order = np.argsort(amb_f)
+            amb_f = amb_f[amb_order]
+            amb_m = amb_m[amb_order]
+            amb_grid = np.interp(grid, amb_f, amb_m)
+            measured_grid = np.interp(grid, raw_f, raw_m_measured)
+            amb_cover = (grid >= float(amb_f[0]) * 0.9) & (grid <= float(amb_f[-1]) * 1.1)
+            candidate_low_snr = amb_cover & ((measured_grid - amb_grid) < float(min_snr_db))
+            in_pass = (grid >= lo_band) & (grid <= hi_band)
+            if int(np.sum(in_pass & (~candidate_low_snr))) >= 12:
+                active_low_snr_mask = candidate_low_snr
 
-    # Level-align target curve to the driver's median passband SPL (ignoring nulls)
+    nulls, spikes = _detect_nulls_and_spikes(
+        grid, raw_db, smooth_db, phase_grid, lo_band, hi_band, low_snr_mask=active_low_snr_mask
+    )
+
+    # Level-align target curve to the driver's median passband SPL (ignoring nulls & low-SNR bins)
     rel_target = np.asarray(
         evaluate_target_curve(target_curve_id, grid.tolist(), custom_curve=custom_target_curve),
         dtype=np.float64,
@@ -525,6 +1215,8 @@ def run_unsmoothed_eq_engine(
     pass_mask = (grid >= lo_band) & (grid <= hi_band)
     for n in nulls:
         pass_mask &= ~((grid >= n.low_hz) & (grid <= n.high_hz))
+    if active_low_snr_mask is not None:
+        pass_mask &= ~active_low_snr_mask
     if not np.any(pass_mask):
         pass_mask = (grid >= lo_band) & (grid <= hi_band)
 
@@ -534,91 +1226,197 @@ def run_unsmoothed_eq_engine(
         else float(np.median(smooth_db[pass_mask] - rel_target[pass_mask]))
     )
     target_db = rel_target + level_offset
+    weights = _passband_weights(grid, lo_band, hi_band, nulls, low_snr_mask=active_low_snr_mask)
 
-    # 1. Add surgical high-Q cuts on detected reflection spikes first
-    bands: list[PeqBand] = []
-    for sp in spikes[: min(4, max_bands // 2)]:
-        cut_db = sp.cut_db
-        if sp.freq_hz < 250.0:
-            idx_sp = int(np.argmin(np.abs(grid - sp.freq_hz)))
-            raw_excess = float(raw_db[idx_sp] - target_db[idx_sp])
-            if raw_excess > sp.prominence_db + 2.0:
-                cut_db = round(-min(10.0, max(abs(sp.cut_db), raw_excess * 0.55)), 1)
-        bands.append(
-            PeqBand(
-                freq_hz=sp.freq_hz,
-                gain_db=cut_db,
-                q=sp.q,
-                role="surgical_cut",
-                notes=sp.reason,
-            )
+    removed_bands: list[PeqBand] = []
+
+    if use_in_place:
+        # Warm-start from prior bands, refine against reconstructed effective pre-EQ FR, and consolidate
+        working = _merge_nearby_bands(
+            list(parsed_prev),
+            lo_band=lo_band,
+            hi_band=hi_band,
+            capped_boost=capped_boost,
+            max_oct=0.18,
         )
+        working = _refine_bands_jointly(
+            grid,
+            raw_db,
+            target_db,
+            working,
+            weights,
+            nulls,
+            lo_band,
+            hi_band,
+            capped_boost,
+            n_passes=2,
+            low_snr_mask=active_low_snr_mask,
+        )
+        working = [b for b in working if abs(b.gain_db) >= 0.3]
 
-    # Build mask forbidding boosts inside cancellation null zones
-    boost_forbidden = np.zeros_like(grid, dtype=bool)
-    for n in nulls:
-        boost_forbidden |= (grid >= n.low_hz) & (grid <= n.high_hz)
-
-    def _in_null_mask(freq_val: float) -> bool:
-        r_val = round(float(freq_val), 1)
-        return any((n.low_hz <= freq_val <= n.high_hz) or (n.low_hz <= r_val <= n.high_hz) for n in nulls)
-
-    # 2. Iterative greedy broad tonal shaping across remaining passband
-    current_smooth = fractional_octave_smooth(grid, apply_peq_cascade(grid, raw_db, bands), 1.0 / 6.0)
-    candidate_freqs = np.geomspace(lo_band * 1.05, hi_band * 0.92, 48)
-
-    while len(bands) < max_bands:
-        best_score = 0.0
-        best_band: Optional[PeqBand] = None
-        residual = target_db - current_smooth
-
-        for fc in candidate_freqs:
-            # Skip any candidate inside or adjacent to a masked cancellation null when boosting
-            idx_nearest = int(np.argmin(np.abs(grid - fc)))
-            err = float(residual[idx_nearest])
-            if abs(err) < 1.0:
-                continue
-            forbidden = bool(boost_forbidden[idx_nearest]) or _in_null_mask(float(fc))
-            if err > 0 and forbidden:
-                continue
-            if any(abs(np.log2(fc / b.freq_hz)) < 0.25 for b in bands if b.role == "tonal_shape"):
-                continue
-
-            skirt_scale = _crossover_skirt_scale(float(fc), lo_band, hi_band)
-            if skirt_scale <= 0.05:
-                continue
-
-            local_max_boost = _max_boost_for_freq(float(fc), capped_boost) * skirt_scale
-            local_max_cut = 9.0 * skirt_scale
-            gain = float(np.clip(err * 0.75 * skirt_scale, -local_max_cut, local_max_boost))
-            if abs(gain) < 0.8:
-                continue
-            if gain > 0 and forbidden:
-                continue
-
-            base_q = 1.4 if gain > 0 else 2.2
-            q_val = min(base_q, _max_q_for_freq(float(fc)))
-            trial_curve = current_smooth + rbj_peaking_eq_mag_db(grid, float(fc), gain, q_val)
-
-            # Penalize pouring energy into masked null regions
-            eval_mask = (grid >= lo_band) & (grid <= hi_band) & ~boost_forbidden
-            before_mse = float(np.mean((target_db[eval_mask] - current_smooth[eval_mask]) ** 2))
-            after_mse = float(np.mean((target_db[eval_mask] - trial_curve[eval_mask]) ** 2))
-            improvement = before_mse - after_mse
-            if improvement > best_score:
-                best_score = improvement
-                best_band = PeqBand(
-                    freq_hz=round(float(fc), 1),
-                    gain_db=round(gain, 1),
-                    q=q_val,
-                    role="tonal_shape",
-                    notes="Broad tonal shaping (null-masked)" if gain > 0 else "Broad swell cut",
+        # Only add new slots if budget remains and a resonant peak or residual >= 0.15 dB RMS warrants it
+        if len(working) < budget:
+            for sp in spikes:
+                if len(working) >= budget:
+                    break
+                if sp.prominence_db < 2.5:
+                    continue
+                if any(abs(math.log2(sp.freq_hz / max(b.freq_hz, 1.0))) < 0.14 for b in working if b.gain_db < 0):
+                    continue
+                working.append(
+                    PeqBand(
+                        freq_hz=sp.freq_hz,
+                        gain_db=sp.cut_db,
+                        q=sp.q,
+                        role="surgical_cut",
+                        notes=sp.reason,
+                    )
+                )
+            if len(working) < budget:
+                working = _greedy_fill_peq_slots(
+                    grid,
+                    raw_db,
+                    target_db,
+                    working,
+                    weights,
+                    nulls,
+                    lo_band,
+                    hi_band,
+                    capped_boost,
+                    budget,
+                    min_improvement_rms=0.15,
+                    low_snr_mask=active_low_snr_mask,
                 )
 
-        if best_band is None or best_score < 0.15:
-            break
-        bands.append(best_band)
-        current_smooth = fractional_octave_smooth(grid, apply_peq_cascade(grid, raw_db, bands), 1.0 / 6.0)
+        working, dropped_budget = _enforce_budget_with_priority(
+            grid, raw_db, target_db, working, weights, budget, spikes
+        )
+        working = _enforce_null_protection(
+            grid,
+            raw_db,
+            target_db,
+            working,
+            nulls,
+            weights,
+            max_bands=budget,
+            lo_band=lo_band,
+            hi_band=hi_band,
+            capped_boost=capped_boost,
+        )
+        working = _refine_bands_jointly(
+            grid,
+            raw_db,
+            target_db,
+            working,
+            weights,
+            nulls,
+            lo_band,
+            hi_band,
+            capped_boost,
+            n_passes=1,
+            low_snr_mask=active_low_snr_mask,
+        )
+        bands, removed_bands = _finalize_inplace_diffs(working, dropped_budget, parsed_prev, budget)
+    else:
+        # 1. Seed surgical high-Q cuts on prominent resonant peaks (never penalize narrow spikes)
+        low_band_mode = budget <= 4
+        bands = []
+        if low_band_mode:
+            spike_candidates = [s for s in spikes if s.prominence_db >= 4.0]
+            spike_cap = 0 if budget <= 2 else 1
+        else:
+            spike_candidates = spikes
+            spike_cap = max(1, min(6, budget if budget <= 5 else (budget * 2) // 3))
+        for sp in spike_candidates[:spike_cap]:
+            cut_db = sp.cut_db
+            if sp.freq_hz < 250.0:
+                idx_sp = int(np.argmin(np.abs(grid - sp.freq_hz)))
+                raw_excess = float(raw_db[idx_sp] - target_db[idx_sp])
+                if raw_excess > sp.prominence_db + 2.0:
+                    cut_db = round(-min(10.0, max(abs(sp.cut_db), raw_excess * 0.55)), 1)
+            bands.append(
+                PeqBand(
+                    freq_hz=sp.freq_hz,
+                    gain_db=cut_db,
+                    q=sp.q,
+                    role="surgical_cut",
+                    notes=sp.reason,
+                )
+            )
+
+        # Reserve at least ~2 slots for broad tonal balance when budget >= 3 so wide swings and
+        # resonant spikes both fit cleanly under tight caps (e.g., max_bands=3 or 5).
+        if budget >= 3 and len(bands) > max(1, budget - 2):
+            bands = bands[: max(1, budget - 2)]
+
+        # 2. Fill remaining budget greedily with broad tonal shaping (multi-Q + null-masked)
+        bands = _greedy_fill_peq_slots(
+            grid,
+            raw_db,
+            target_db,
+            bands,
+            weights,
+            nulls,
+            lo_band,
+            hi_band,
+            capped_boost,
+            budget,
+            min_improvement_rms=0.02 if low_band_mode else 0.04,
+            low_band_mode=low_band_mode,
+            low_snr_mask=active_low_snr_mask,
+        )
+
+        # 3. Consolidate overlapping same-sign bands, then refill any freed slot if helpful
+        bands = _merge_nearby_bands(bands, lo_band=lo_band, hi_band=hi_band, capped_boost=capped_boost)
+        if len(bands) < budget:
+            bands = _greedy_fill_peq_slots(
+                grid,
+                raw_db,
+                target_db,
+                bands,
+                weights,
+                nulls,
+                lo_band,
+                hi_band,
+                capped_boost,
+                budget,
+                min_improvement_rms=0.03 if low_band_mode else 0.06,
+                low_band_mode=low_band_mode,
+                low_snr_mask=active_low_snr_mask,
+            )
+
+        # 4. Priority-trim to budget, strictly protect nulls (net EQ <= 0 dB), and jointly refine
+        bands, _ = _enforce_budget_with_priority(grid, raw_db, target_db, bands, weights, budget, spikes)
+        bands = _enforce_null_protection(
+            grid,
+            raw_db,
+            target_db,
+            bands,
+            nulls,
+            weights,
+            max_bands=budget,
+            lo_band=lo_band,
+            hi_band=hi_band,
+            capped_boost=capped_boost,
+        )
+        bands = _refine_bands_jointly(
+            grid,
+            raw_db,
+            target_db,
+            bands,
+            weights,
+            nulls,
+            lo_band,
+            hi_band,
+            capped_boost,
+            n_passes=4 if low_band_mode else 2,
+            low_band_mode=low_band_mode,
+            low_snr_mask=active_low_snr_mask,
+        )
+        bands, _ = _enforce_budget_with_priority(grid, raw_db, target_db, bands, weights, budget, spikes)
+        bands = sorted([b for b in bands if abs(b.gain_db) >= 0.3], key=lambda b: b.freq_hz)
+        for idx, b in enumerate(bands, start=1):
+            b.band_index = idx
 
     predicted_db = apply_peq_cascade(grid, raw_db, bands)
 
@@ -633,8 +1431,11 @@ def run_unsmoothed_eq_engine(
         null_masks=nulls,
         reflection_spikes=spikes,
         bands=bands,
+        removed_bands=removed_bands,
         target_offset_db=round(level_offset, 2),
         low_end_capped=True,
+        max_bands_budget=budget,
+        refined_in_place=use_in_place,
     )
 
 

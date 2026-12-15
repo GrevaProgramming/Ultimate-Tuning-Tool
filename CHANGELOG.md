@@ -5,6 +5,15 @@ All notable changes to **Ultimate Tuning Tool (UTT)** are documented in this fil
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [1.6.0] - 2026-12-15
+
+### Max Bands / Ch, In-Place PEQ Refinement, Graph Inspector & Ambient Masking
+- **Configurable `Max Bands / Ch` & Resonance/Null-Aware Simplify (`eq_engine.py`, `MaxBandsControl.tsx`, `Step7UnsmoothedEq.tsx`, `EqOnlyWorkflow.tsx`, `routes_phase3.py`):** Added persisted per-channel band budgets (`5`, `8`, `10`, `15`, `20`, `Full`, plus custom `1–31` input) with queued, sequence-guarded re-solving across all measured channels, reserving capacity for prominent high-Q resonant peak cuts and preventing broad boosts from leaking into masked acoustic nulls even down to 3 bands.
+- **True In-Place PEQ Refinement & Manual DSP Tabs (`eq_engine.py`, `manual_dsp.py`, `ManualDspCard.tsx`):** Replaced blind pass stacking on Re-measure & Refine with consolidated slot-preserving refinement (`unchanged`, `adjusted`, `added`, `removed` status badges and before/after diffs) plus clickable color-coded speaker switcher tabs directly at the top of the Manual DSP PEQ table.
+- **Consistent Per-Speaker Color Families & Summed PEQ Overlays (`peqCurves.ts`, `AcousticChart.tsx`):** Locked each speaker into a consistent color family (solid Raw, micro-dashed `3 2` Estimated After-EQ, summed net PEQ transfer curve with hover markers) that remains visible together across both single-speaker and multi-speaker views, with passband-aware Y-axis scaling including explicit subwoofer `hpfHz`/`lpfHz` bounds (`eqChartUtils.ts`).
+- **Ambient Noise-Floor EQ Masking & Overlay (`eq_engine.py`, `routes_phase3.py`, `AcousticChart.tsx`):** Excluded frequency bins with `< 6.0 dB` SNR over the session's `ambient_baseline` from PEQ optimization and resonant-spike detection, and added an **`Ambient Floor`** overlay toggle on EQ charts.
+- **Fullscreen Graph Inspector & Interactive Annotations (`AcousticChart.tsx`, `smoothing.ts`):** Added **`Expand / Inspect`** modal (`95vw × 90vh`) with `Full 20–20k` / `Bass 20–300` / `Mid 200–4k` / `Highs 2k–20k` presets, `Min`/`Max Hz` inputs, click-and-drag frequency zoom marquee, `Min`/`Max dB` overrides, display-only fractional-octave smoothing (`Unsmoothed` to `1/3 oct`), and fixed top-layer Null Mask / Reflection Spike hover hitboxes.
+
 ## [1.5.1] - 2026-12-15
 
 ### Multi-Select Graph Toggles, Persistent SNR Badges & Crossover Summation Overhaul

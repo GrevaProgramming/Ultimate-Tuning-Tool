@@ -10,14 +10,16 @@ import {
   TraceRecord,
   TuningSession,
 } from "../api/client";
-import { AcousticChart, AcousticChartSeries } from "../components/AcousticChart";
+import { AcousticChart, AcousticChartPeqOverlay, AcousticChartSeries } from "../components/AcousticChart";
 import { AllHiddenChartPlaceholder, ChannelLegendBar } from "../components/ChannelLegendBar";
 import { DetailFlap } from "../components/Disclosure";
-import { ManualDspCard } from "../components/ManualDspCard";
+import { ManualDspCard, ManualDspChannelTab } from "../components/ManualDspCard";
+import { MaxBandsControl } from "../components/MaxBandsControl";
 import { RewOfflineBanner } from "../components/RewOfflineBanner";
 import { StepShell } from "../components/StepShell";
 import { SweepLevelBanner } from "../components/SweepLevelBanner";
 import { soloChannelInHiddenSet, toggleChannelInHiddenSet } from "../utils/channelVisibility";
+import { defaultMaxPeqBandsForSession, getSpeakerColorFamily, SpeakerColorFamily } from "../utils/peqCurves";
 import { Step1HardwareSetup } from "./Step1HardwareSetup";
 
 const COMPARE_COLORS = ["#34d399", "#f59e0b", "#38bdf8", "#a78bfa", "#ff8ca0"];
@@ -69,6 +71,11 @@ export function EqOnlyWorkflow({
   const [showRaw, setShowRaw] = useState<boolean>(true);
   const [showPredicted, setShowPredicted] = useState<boolean>(true);
   const [showTarget, setShowTarget] = useState<boolean>(true);
+  const [showPeqFilters, setShowPeqFilters] = useState<boolean>(false);
+  const [showAnnotations, setShowAnnotations] = useState<boolean>(false);
+  const [showAmbientFloor, setShowAmbientFloor] = useState<boolean>(false);
+  const [maxBands, setMaxBands] = useState<number>(() => defaultMaxPeqBandsForSession(session));
+  const [appendRefinement, setAppendRefinement] = useState<boolean>(false);
   const [exportMsg, setExportMsg] = useState<string | null>(null);
   const [measuringId, setMeasuringId] = useState<string | null>(null);
   const [solvingId, setSolvingId] = useState<string | null>(null);
@@ -77,6 +84,9 @@ export function EqOnlyWorkflow({
     null
   );
   const peqUploadRef = useRef<HTMLInputElement | null>(null);
+  const solveSeqRef = useRef(0);
+  const solvingRef = useRef(false);
+  const queuedBudgetRef = useRef<number | null>(null);
   const [peqUploadChId, setPeqUploadChId] = useState<string>(session.channels[0]?.id || "");
 
   const channelSig = session.channels.map((c) => c.id).join(",");
@@ -121,11 +131,14 @@ export function EqOnlyWorkflow({
   };
 
   useEffect(() => {
+    solveSeqRef.current += 1;
+    queuedBudgetRef.current = null;
     setResultsByCh({});
     setPlotsByCh({});
     setActiveEq(null);
     setExportMsg(null);
     setHiddenChartChannels(new Set());
+    setMaxBands(defaultMaxPeqBandsForSession(session));
     setFocusedChartCh((prev) =>
       session.channels.some((c) => c.id === prev) ? prev : session.channels[0]?.id || ""
     );
@@ -289,7 +302,65 @@ export function EqOnlyWorkflow({
     }
   };
 
-  const handleSolveChannel = async (channelId: string) => {
+  const requestBudgetSolve = async (nextBudget: number) => {
+    setMaxBands(nextBudget);
+    const hasTraces = mmmTraces.length > 0 || Object.keys(resultsByCh).length > 0;
+    if (!hasTraces) {
+      try {
+        const upd = await api.updateSession(session.session_id, { max_peq_bands_per_channel: nextBudget });
+        onSessionUpdate(upd);
+      } catch {
+        // ignore background pref save failure
+      }
+      return;
+    }
+    if (solvingRef.current) {
+      queuedBudgetRef.current = nextBudget;
+      return;
+    }
+    const seq = ++solveSeqRef.current;
+    solvingRef.current = true;
+    setErr(null);
+    setExportMsg(null);
+    setSolvingId("all");
+    try {
+      const allRes = await api.solveAllEq(session.session_id, {
+        target_curve_id: selectedCurveId,
+        max_boost_db: maxBoostDb,
+        max_bands: nextBudget,
+        refine_in_place: false,
+      });
+      if (seq !== solveSeqRef.current) return;
+      onSessionUpdate(allRes.session);
+      setResultsByCh((prev) => {
+        const nextMap: Record<string, SolveEqResponse> = { ...prev };
+        for (const item of allRes.results) nextMap[item.channel_id] = item;
+        return nextMap;
+      });
+      if (allRes.results.length > 0) {
+        const focusedItem = allRes.results.find((r) => r.channel_id === focusedChartCh) || allRes.results[0];
+        setActiveEq(focusedItem);
+      }
+    } catch (ex) {
+      if (seq === solveSeqRef.current) {
+        setErr(ex instanceof Error ? ex.message : String(ex));
+      }
+    } finally {
+      solvingRef.current = false;
+      const pending = queuedBudgetRef.current;
+      if (pending !== null) {
+        queuedBudgetRef.current = null;
+        void requestBudgetSolve(pending);
+      } else {
+        setSolvingId(null);
+      }
+    }
+  };
+
+  const handleSolveChannel = async (channelId: string, budgetOverride?: number, refineInPlace = true) => {
+    const effBudget = budgetOverride ?? maxBands;
+    const seq = ++solveSeqRef.current;
+    solvingRef.current = true;
     setErr(null);
     setExportMsg(null);
     setSolvingId(channelId);
@@ -298,7 +369,10 @@ export function EqOnlyWorkflow({
         channel_id: channelId,
         target_curve_id: selectedCurveId,
         max_boost_db: maxBoostDb,
+        max_bands: effBudget,
+        refine_in_place: refineInPlace,
       });
+      if (seq !== solveSeqRef.current) return;
       setResultsByCh((prev) => ({ ...prev, [channelId]: res }));
       setFocusedChartCh(channelId);
       setHiddenChartChannels((prev) => {
@@ -310,9 +384,18 @@ export function EqOnlyWorkflow({
       setActiveEq(res);
       onSessionUpdate(res.session);
     } catch (ex) {
-      setErr(ex instanceof Error ? ex.message : String(ex));
+      if (seq === solveSeqRef.current) {
+        setErr(ex instanceof Error ? ex.message : String(ex));
+      }
     } finally {
-      setSolvingId(null);
+      solvingRef.current = false;
+      const pending = queuedBudgetRef.current;
+      if (pending !== null) {
+        queuedBudgetRef.current = null;
+        void requestBudgetSolve(pending);
+      } else {
+        setSolvingId(null);
+      }
     }
   };
 
@@ -325,7 +408,9 @@ export function EqOnlyWorkflow({
     );
     setStatusMsg(
       hasExistingBands
-        ? "Measuring fresh room passes & appending additive refinement PEQ (keeping Pass 1 filters)..."
+        ? appendRefinement
+          ? "Measuring fresh room passes & appending additive refinement PEQ..."
+          : "Measuring fresh room passes & refining PEQ bands in place within budget..."
         : "Measuring fresh room passes & solving Pass 1 PEQ against your target..."
     );
     try {
@@ -338,7 +423,9 @@ export function EqOnlyWorkflow({
       const allRes = await api.solveAllEq(session.session_id, {
         target_curve_id: selectedCurveId,
         max_boost_db: maxBoostDb,
-        append_refinement: hasExistingBands,
+        max_bands: maxBands,
+        refine_in_place: hasExistingBands && !appendRefinement,
+        append_refinement: hasExistingBands && appendRefinement,
       });
       onSessionUpdate(allRes.session);
       const nextResults: Record<string, SolveEqResponse> = {};
@@ -353,8 +440,10 @@ export function EqOnlyWorkflow({
       }
       setStatusMsg(
         hasExistingBands
-          ? "Additive refinement pass complete — export Equalizer APO .txt below (Pass 1 + Refinement stacked)."
-          : "Pass 1 complete — export Equalizer APO .txt below, apply it, then click Re-measure & Refine EQ to stack refinements."
+          ? appendRefinement
+            ? "Additive refinement pass complete — export Equalizer APO .txt below (passes stacked)."
+            : "In-place PEQ refinement complete — existing bands consolidated cleanly within your budget."
+          : "Pass 1 complete — export Equalizer APO .txt below, apply it, then click Re-measure & Refine EQ to verify."
       );
     } catch (ex) {
       if (isRewNotRunningError(ex)) {
@@ -720,6 +809,28 @@ export function EqOnlyWorkflow({
         })}
       </div>
 
+      {(() => {
+        const focusedEq = (focusedChartCh && resultsByCh[focusedChartCh]) || activeEq;
+        return (
+          <MaxBandsControl
+            budget={maxBands}
+            usedBands={
+              focusedEq ? focusedEq.bands.filter((b) => b.change_status !== "removed").length : null
+            }
+            rmsBeforeDb={focusedEq?.rms_before_db ?? null}
+            rmsAfterDb={focusedEq?.rms_after_db ?? null}
+            canSimplify={mmmTraces.length > 0 || Object.keys(resultsByCh).length > 0}
+            busy={solvingId !== null}
+            onSelectBudget={(nextBudget) => {
+              void requestBudgetSolve(nextBudget);
+            }}
+            onSimplify={(nextBudget) => {
+              void requestBudgetSolve(nextBudget);
+            }}
+          />
+        );
+      })()}
+
       <div className="row" style={{ justifyContent: "space-between", flexWrap: "wrap", gap: "0.5rem" }}>
         <div className="row" style={{ gap: "0.45rem", flexWrap: "wrap" }}>
           <button type="button" className="btn primary" onClick={() => handleExportEqApo()}>
@@ -728,6 +839,9 @@ export function EqOnlyWorkflow({
           <button type="button" className="btn" onClick={handleCopyEqApo}>
             Copy to Clipboard
           </button>
+          {activeEq?.refined_in_place && (
+            <span className="badge ok">Refined In-Place</span>
+          )}
           {(() => {
             const maxPass = Object.values(session.peq_bands_by_channel || {}).reduce((mx, bs) => {
               for (const b of bs || []) {
@@ -738,14 +852,28 @@ export function EqOnlyWorkflow({
             return maxPass > 1 ? <span className="badge ok">{maxPass} Passes Stacked</span> : null;
           })()}
         </div>
-        <button
-          type="button"
-          className="btn primary"
-          disabled={measuringId !== null || solvingId !== null}
-          onClick={handleRemeasureAndRefine}
-        >
-          Re-measure &amp; Refine EQ
-        </button>
+        <div className="row" style={{ gap: "0.5rem", flexWrap: "wrap" }}>
+          <label
+            className="row"
+            style={{ gap: "0.25rem", fontSize: "0.76rem", color: "var(--text-muted)", cursor: "pointer" }}
+            title="By default, Re-measure & Refine updates your existing PEQ slots in place. Check this to stack a separate additive pass block for Equalizer APO instead."
+          >
+            <input
+              type="checkbox"
+              checked={appendRefinement}
+              onChange={(e) => setAppendRefinement(e.target.checked)}
+            />
+            <span>Append Additive Pass</span>
+          </label>
+          <button
+            type="button"
+            className="btn primary"
+            disabled={measuringId !== null || solvingId !== null}
+            onClick={handleRemeasureAndRefine}
+          >
+            Re-measure &amp; Refine EQ
+          </button>
+        </div>
       </div>
 
       {session.eq_only_submode === "iterate" && (
@@ -773,16 +901,16 @@ export function EqOnlyWorkflow({
       )}
 
       {(() => {
+        const familyById: Record<string, SpeakerColorFamily> = Object.fromEntries(
+          session.channels.map((c, idx) => [c.id, getSpeakerColorFamily(idx)])
+        );
         const chWithData = session.channels.filter((c) => Boolean(resultsByCh[c.id] || plotsByCh[c.id]?.fr));
         if (chWithData.length === 0 && !activeEq) return null;
         const chWithDataIds = chWithData.map((c) => c.id);
-        const colorById = Object.fromEntries(
-          chWithData.map((c, idx) => [c.id, COMPARE_COLORS[idx % COMPARE_COLORS.length]])
-        );
         const legendItems = chWithData.map((c) => ({
           id: c.id,
           label: c.label,
-          color: colorById[c.id],
+          color: familyById[c.id]?.raw || COMPARE_COLORS[0],
         }));
         const visibleChs = chWithData.filter((c) => !hiddenChartChannels.has(c.id));
         const toggleChartChannel = (cid: string) => {
@@ -808,60 +936,160 @@ export function EqOnlyWorkflow({
           activeEq;
         const selPlot = selChannel ? plotsByCh[selChannel.id] : null;
         const compareSeries: AcousticChartSeries[] = isMultiCompare
-          ? visibleChs
-              .map((c): AcousticChartSeries | null => {
-                const r = resultsByCh[c.id];
-                const p = plotsByCh[c.id]?.fr;
-                if (r) {
-                  const useAfter = showPredicted && r.predicted_db.length > 0;
-                  return {
-                    id: c.id,
-                    label: `${c.label} (${useAfter ? "After-EQ" : "Raw"})`,
-                    color: colorById[c.id],
-                    frequencies_hz: r.frequencies_hz,
-                    magnitude_db: useAfter ? r.predicted_db : r.raw_db,
-                  };
-                }
-                if (p && showRaw) {
-                  return {
-                    id: c.id,
+          ? visibleChs.flatMap((c): AcousticChartSeries[] => {
+              const fam = familyById[c.id] || getSpeakerColorFamily(0);
+              const r = resultsByCh[c.id];
+              const p = plotsByCh[c.id]?.fr;
+              const out: AcousticChartSeries[] = [];
+              if (r) {
+                if (showRaw || !showPredicted) {
+                  out.push({
+                    id: `${c.id}_raw`,
                     label: `${c.label} (Raw)`,
-                    color: colorById[c.id],
-                    frequencies_hz: p.frequencies_hz,
-                    magnitude_db: p.magnitude_db,
-                  };
+                    color: fam.raw,
+                    strokeWidth: 2.0,
+                    opacity: showPredicted && r.predicted_db.length > 0 ? 0.68 : 1,
+                    frequencies_hz: r.frequencies_hz,
+                    magnitude_db: r.raw_db,
+                  });
                 }
-                return null;
-              })
-              .filter((s): s is AcousticChartSeries => s !== null)
+                if (showPredicted && r.predicted_db.length > 0) {
+                  out.push({
+                    id: `${c.id}_est`,
+                    label: `${c.label} (Estimated After-EQ)`,
+                    color: fam.afterEq,
+                    dashArray: "3 2",
+                    strokeWidth: 1.35,
+                    opacity: 0.92,
+                    frequencies_hz: r.frequencies_hz,
+                    magnitude_db: r.predicted_db,
+                  });
+                }
+              } else if (p && showRaw) {
+                out.push({
+                  id: `${c.id}_raw`,
+                  label: `${c.label} (Raw)`,
+                  color: fam.raw,
+                  strokeWidth: 2.0,
+                  frequencies_hz: p.frequencies_hz,
+                  magnitude_db: p.magnitude_db,
+                });
+              }
+              return out;
+            })
           : [];
+        const hpfVals = visibleChs
+          .map((c) => c.dsp_state.hpf_hz ?? c.min_safe_hz)
+          .filter((v): v is number => v != null && v > 0);
+        const lpfVals = visibleChs
+          .map((c) => c.dsp_state.lpf_hz)
+          .filter((v): v is number => v != null && v > 0);
+        const multiPassbandHz: [number | null, number | null] = [
+          hpfVals.length > 0 ? Math.min(...hpfVals) : null,
+          lpfVals.length > 0 && lpfVals.length === visibleChs.length ? Math.max(...lpfVals) : null,
+        ];
         const refEq = (selChannel && resultsByCh[selChannel.id]) || chWithData.map((c) => resultsByCh[c.id]).find(Boolean) || activeEq;
+        const peqOverlays: AcousticChartPeqOverlay[] = showPeqFilters
+          ? visibleChs
+              .map((c): AcousticChartPeqOverlay | null => {
+                const r = resultsByCh[c.id];
+                const activeBands = (r?.bands || []).filter((b) => b.change_status !== "removed");
+                if (!r || !activeBands.length) return null;
+                const refCurve = r.pair_target_db?.length ? r.pair_target_db : r.target_db;
+                if (!refCurve?.length) return null;
+                const fam = familyById[c.id] || getSpeakerColorFamily(0);
+                return {
+                  id: c.id,
+                  label: c.label,
+                  color: fam.netPeq,
+                  bands: activeBands,
+                  frequencies_hz: r.frequencies_hz,
+                  reference_db: refCurve,
+                };
+              })
+              .filter((x): x is AcousticChartPeqOverlay => x !== null)
+          : [];
+        const selFam = (selChannel && familyById[selChannel.id]) || getSpeakerColorFamily(0);
+        const cardEq = (focusedChartCh && resultsByCh[focusedChartCh]) || selEq;
+        const solvedDspTabs: ManualDspChannelTab[] = session.channels
+          .filter((c) => Boolean(resultsByCh[c.id]))
+          .map((c) => ({
+            id: c.id,
+            label: c.label,
+            color: familyById[c.id]?.raw || COMPARE_COLORS[0],
+            bandCount: resultsByCh[c.id].bands.filter((b) => b.change_status !== "removed").length,
+          }));
+
+        const chartControls = (
+          <div className="row" style={{ justifyContent: "space-between", flexWrap: "wrap", gap: "0.45rem" }}>
+            <ChannelLegendBar
+              items={legendItems}
+              hiddenIds={hiddenChartChannels}
+              onToggle={toggleChartChannel}
+              onSolo={soloChartChannel}
+              onShowAll={() => setHiddenChartChannels(new Set())}
+            />
+            <div className="row" style={{ gap: "0.6rem", fontSize: "0.78rem", flexWrap: "wrap" }}>
+              <label className="row" style={{ gap: "0.25rem", cursor: "pointer" }}>
+                <input type="checkbox" checked={showRaw} onChange={(e) => setShowRaw(e.target.checked)} />
+                <span>Raw</span>
+              </label>
+              <label className="row" style={{ gap: "0.25rem", cursor: "pointer" }}>
+                <input type="checkbox" checked={showPredicted} onChange={(e) => setShowPredicted(e.target.checked)} />
+                <span>Estimated After-EQ</span>
+              </label>
+              <label className="row" style={{ gap: "0.25rem", cursor: "pointer" }}>
+                <input type="checkbox" checked={showTarget} onChange={(e) => setShowTarget(e.target.checked)} />
+                <span>Target</span>
+              </label>
+              <label
+                className="row"
+                style={{ gap: "0.25rem", cursor: "pointer" }}
+                title="Overlay each visible speaker's cumulative Net PEQ transfer curve centered around its target line"
+              >
+                <input type="checkbox" checked={showPeqFilters} onChange={(e) => setShowPeqFilters(e.target.checked)} />
+                <span>PEQ Filters</span>
+              </label>
+              <label
+                className="row"
+                style={{ gap: "0.25rem", cursor: "pointer" }}
+                title="Show detected Null Masks & Reflection Spikes"
+              >
+                <input
+                  type="checkbox"
+                  checked={showAnnotations}
+                  onChange={(e) => setShowAnnotations(e.target.checked)}
+                />
+                <span>Annotations</span>
+              </label>
+              <label
+                className="row"
+                style={{
+                  gap: "0.25rem",
+                  cursor: ambientPlot?.fr ? "pointer" : "not-allowed",
+                  opacity: ambientPlot?.fr ? 1 : 0.55,
+                }}
+                title={
+                  ambientPlot?.fr
+                    ? "Overlay the saved room noise floor to inspect SNR margin"
+                    : "Capture Room Noise Floor in Step 1 to enable"
+                }
+              >
+                <input
+                  type="checkbox"
+                  disabled={!ambientPlot?.fr}
+                  checked={showAmbientFloor && Boolean(ambientPlot?.fr)}
+                  onChange={(e) => setShowAmbientFloor(e.target.checked)}
+                />
+                <span>Ambient Floor</span>
+              </label>
+            </div>
+          </div>
+        );
 
         return (
           <div style={{ display: "flex", flexDirection: "column", gap: "0.65rem" }}>
-            <div className="row" style={{ justifyContent: "space-between", flexWrap: "wrap", gap: "0.45rem" }}>
-              <ChannelLegendBar
-                items={legendItems}
-                hiddenIds={hiddenChartChannels}
-                onToggle={toggleChartChannel}
-                onSolo={soloChartChannel}
-                onShowAll={() => setHiddenChartChannels(new Set())}
-              />
-              <div className="row" style={{ gap: "0.6rem", fontSize: "0.78rem" }}>
-                <label className="row" style={{ gap: "0.25rem", cursor: "pointer" }}>
-                  <input type="checkbox" checked={showRaw} onChange={(e) => setShowRaw(e.target.checked)} />
-                  <span>Raw</span>
-                </label>
-                <label className="row" style={{ gap: "0.25rem", cursor: "pointer" }}>
-                  <input type="checkbox" checked={showPredicted} onChange={(e) => setShowPredicted(e.target.checked)} />
-                  <span>After-EQ</span>
-                </label>
-                <label className="row" style={{ gap: "0.25rem", cursor: "pointer" }}>
-                  <input type="checkbox" checked={showTarget} onChange={(e) => setShowTarget(e.target.checked)} />
-                  <span>Target</span>
-                </label>
-              </div>
-            </div>
+            {chartControls}
 
             {chWithData.length > 0 && visibleChs.length === 0 ? (
               <AllHiddenChartPlaceholder
@@ -876,11 +1104,26 @@ export function EqOnlyWorkflow({
                   series={compareSeries}
                   freqsOverrideHz={refEq?.frequencies_hz}
                   targetDb={refEq?.target_db}
+                  ambientPlot={ambientPlot}
+                  passbandHz={multiPassbandHz}
                   showRaw={showRaw}
                   showPredicted={showPredicted}
                   showTarget={showTarget}
+                  showPeqFilters={showPeqFilters}
+                  showAnnotations={showAnnotations}
+                  showAmbient={showAmbientFloor}
+                  peqOverlays={peqOverlays}
+                  enableInspector
+                  inspectorControls={chartControls}
                 />
-                {selEq && <ManualDspCard card={selEq.dsp_card} />}
+                {cardEq && (
+                  <ManualDspCard
+                    card={cardEq.dsp_card}
+                    channelTabs={solvedDspTabs}
+                    activeChannelId={cardEq.channel_id}
+                    onSelectChannel={(cid) => setFocusedChartCh(cid)}
+                  />
+                )}
               </>
             ) : selEq ? (
               <>
@@ -893,23 +1136,44 @@ export function EqOnlyWorkflow({
                   predictedDb={selEq.predicted_db}
                   nullMasks={selEq.null_masks}
                   reflectionSpikes={selEq.reflection_spikes}
+                  ambientPlot={ambientPlot}
                   passbandHz={[selChannel?.dsp_state.hpf_hz ?? null, selChannel?.dsp_state.lpf_hz ?? null]}
+                  rawColor={selFam.raw}
+                  predictedColor={selFam.afterEq}
                   showRaw={showRaw}
                   showPredicted={showPredicted}
                   showTarget={showTarget}
+                  showPeqFilters={showPeqFilters}
+                  showAnnotations={showAnnotations}
+                  showAmbient={showAmbientFloor}
+                  peqOverlays={peqOverlays}
                   titleOverride={`${selChannel?.label || selEq.channel_id} — Solve EQ`}
+                  enableInspector
+                  inspectorControls={chartControls}
                 />
-                <ManualDspCard card={selEq.dsp_card} />
+                {cardEq && (
+                  <ManualDspCard
+                    card={cardEq.dsp_card}
+                    channelTabs={solvedDspTabs}
+                    activeChannelId={cardEq.channel_id}
+                    onSelectChannel={(cid) => setFocusedChartCh(cid)}
+                  />
+                )}
               </>
             ) : selPlot?.fr ? (
               <AcousticChart
                 plot={selPlot}
                 mode="fr"
+                ambientPlot={ambientPlot}
                 passbandHz={[selChannel?.dsp_state.hpf_hz ?? null, selChannel?.dsp_state.lpf_hz ?? null]}
+                rawColor={selFam.raw}
                 showRaw={showRaw}
                 showPredicted={false}
                 showTarget={false}
+                showAmbient={showAmbientFloor}
                 titleOverride={`${selChannel?.label || ""} — Measured FR`}
+                enableInspector
+                inspectorControls={chartControls}
               />
             ) : null}
           </div>

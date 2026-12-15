@@ -345,7 +345,8 @@ def format_equalizer_apo_txt(
             else:
                 lines.append(f"Filter: ON LPQ Fc {st.lpf_hz:.1f} Hz Q {q_val:.4f}")
 
-    distinct_passes = sorted({int(b.get("pass_number") or 1) for b in bands}) if bands else []
+    active_bands = [b for b in bands if b.get("change_status") != "removed" and abs(float(b.get("gain_db", 0.0))) >= 0.05]
+    distinct_passes = sorted({int(b.get("pass_number") or 1) for b in active_bands}) if active_bands else []
     if len(distinct_passes) > 1:
         for pass_num in distinct_passes:
             header = (
@@ -354,7 +355,7 @@ def format_equalizer_apo_txt(
                 else f"# --- Pass {pass_num} (Additive Refinement) ---"
             )
             lines.append(header)
-            for b in bands:
+            for b in active_bands:
                 if int(b.get("pass_number") or 1) != pass_num:
                     continue
                 freq = float(b.get("freq_hz", 1000.0))
@@ -362,7 +363,7 @@ def format_equalizer_apo_txt(
                 q_val = float(b.get("q", 1.0))
                 lines.append(f"Filter: ON PK Fc {freq:.1f} Hz Gain {gain:+.2f} dB Q {q_val:.2f}")
     else:
-        for b in bands:
+        for b in active_bands:
             freq = float(b.get("freq_hz", 1000.0))
             gain = float(b.get("gain_db", 0.0))
             q_val = float(b.get("q", 1.0))

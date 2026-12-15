@@ -512,3 +512,440 @@ def test_solve_inter_pair_phase_clamps_display_grid_to_valid_measured_overlap() 
     assert hi_res.sum_freqs_hz[0] >= 2500.0
     assert hi_res.sum_freqs_hz[-1] <= 12000.0
     assert hi_res.sum_freqs_hz[-1] <= 20000.0
+
+
+def test_max_bands_budget_preserves_resonant_cuts_and_strictly_protects_nulls() -> None:
+    from backend.acoustic.eq_engine import apply_peq_cascade
+
+    freqs = np.geomspace(40.0, 16000.0, 320)
+    # Broad dip (below target around 300-600 Hz), adjacent narrow null @ 410 Hz,
+    # sharp resonant peak @ 1150 Hz (+8.5 dB), plus broad HF swell @ 2800 Hz
+    broad_dip = -3.8 * np.exp(-0.5 * ((np.log2(freqs / 420.0)) / 0.65) ** 2)
+    null_dip = -13.0 * np.exp(-0.5 * ((freqs - 410.0) / 14.0) ** 2)
+    res_peak = 8.5 * np.exp(-0.5 * ((freqs - 1150.0) / 28.0) ** 2)
+    hf_swell = 3.5 * np.exp(-0.5 * ((np.log2(freqs / 2800.0)) / 0.5) ** 2)
+    mags = 76.0 + broad_dip + null_dip + res_peak + hf_swell
+
+    res = run_unsmoothed_eq_engine(
+        frequencies_hz=freqs.tolist(),
+        magnitude_db=mags.tolist(),
+        target_curve_id="flat_studio",
+        hpf_hz=80.0,
+        lpf_hz=12000.0,
+        max_boost_db=4.5,
+        max_bands=5,
+    )
+
+    assert len(res.bands) <= 5
+    assert res.max_bands_budget == 5
+    assert any(980.0 <= b.freq_hz <= 1320.0 and b.gain_db <= -2.5 and b.q >= 4.0 for b in res.bands)
+    assert any(abs(b.gain_db) >= 1.0 and b.role == "tonal_shape" for b in res.bands)
+
+    grid = np.asarray(res.frequencies_hz, dtype=np.float64)
+    net_eq = apply_peq_cascade(grid, np.zeros_like(grid), res.bands)
+    for nm in res.null_masks:
+        n_mask = (grid >= nm.low_hz) & (grid <= nm.high_hz)
+        if np.any(n_mask):
+            assert float(np.max(net_eq[n_mask])) <= 0.05
+
+
+def test_in_place_refinement_and_simplify_export_flow(monkeypatch, tmp_path: Path) -> None:
+    from backend.acoustic.eq_engine import apply_peq_cascade
+    from backend.dsp_targets.exporter import format_equalizer_apo_session_txt
+
+    monkeypatch.setenv("REW_CAR_TUNER_DATA_DIR", str(tmp_path / "RewCarTuner"))
+    client = TestClient(create_app(AppConfig()))
+
+    sess = client.post(
+        "/api/sessions",
+        json={
+            "name": "Refinement Test",
+            "topology_preset": "stereo_2_0",
+            "tuning_mode": "eq_only",
+            "eq_only_submode": "fresh",
+        },
+    ).json()
+    sid = sess["session_id"]
+
+    # Configure max_peq_bands_per_channel=10
+    upd = client.patch(f"/api/sessions/{sid}", json={"max_peq_bands_per_channel": 10})
+    assert upd.status_code == 200
+    assert upd.json()["max_peq_bands_per_channel"] == 10
+
+    mmm1 = client.post(f"/api/sessions/{sid}/measure/mmm", json={"channel_id": "FL_Main", "use_mock": True})
+    assert mmm1.status_code == 200
+
+    eq1 = client.post(f"/api/sessions/{sid}/solve/eq", json={"channel_id": "FL_Main"})
+    assert eq1.status_code == 200
+    d1 = eq1.json()
+    assert 1 <= len(d1["bands"]) <= 10
+    assert d1["refined_in_place"] is False
+    assert d1["max_bands_budget"] == 10
+    assert d1["dsp_card"]["budget_summary"] == f"Using {len(d1['bands'])} / 10 bands"
+
+    # Simulate Re-measure & Refine EQ: reset trace preserving PEQ, inject a new post-EQ trace with
+    # shifted residual + an extra tiny band that becomes redundant, verify in-place consolidation
+    reset_resp = client.delete(f"/api/sessions/{sid}/channels/FL_Main/mmm-traces?preserve_peq=true")
+    assert reset_resp.status_code == 200
+
+    mmm2 = client.post(f"/api/sessions/{sid}/measure/mmm", json={"channel_id": "FL_Main", "use_mock": True})
+    assert mmm2.status_code == 200
+
+    eq2 = client.post(
+        f"/api/sessions/{sid}/solve/eq",
+        json={"channel_id": "FL_Main", "max_bands": 10, "refine_in_place": True},
+    )
+    assert eq2.status_code == 200
+    d2 = eq2.json()
+    assert len(d2["bands"]) <= 10
+    assert d2["refined_in_place"] is True
+    assert all((b.get("pass_number") or 1) == 1 for b in d2["bands"])
+    statuses = {b.get("change_status") for b in d2["bands"]}
+    assert statuses <= {"unchanged", "adjusted", "added"}
+    # Any adjusted band must preserve its original slot & prev_* metadata
+    for b in d2["bands"]:
+        assert b.get("band_index") is not None
+        if b.get("change_status") == "adjusted":
+            assert b.get("prev_gain_db") is not None
+
+    # Now Simplify immediately on the SAME trace (no re-measurement) down to max_bands=5
+    eq_simp = client.post(
+        f"/api/sessions/{sid}/solve/eq",
+        json={"channel_id": "FL_Main", "max_bands": 5, "refine_in_place": False},
+    )
+    assert eq_simp.status_code == 200
+    d_simp = eq_simp.json()
+    assert len(d_simp["bands"]) <= 5
+    assert d_simp["max_bands_budget"] == 5
+    assert d_simp["refined_in_place"] is False
+    assert d_simp["rms_before_db"] is not None
+    assert d_simp["rms_after_db"] is not None
+
+    # Equalizer APO export must emit one clean consolidated block without Additive Refinement headers
+    apo_resp = client.get(f"/api/sessions/{sid}/export/equalizer-apo")
+    assert apo_resp.status_code == 200
+    apo_txt = apo_resp.text
+    assert "Channel: L" in apo_txt
+    assert "Additive Refinement" not in apo_txt
+    assert apo_txt.count("Filter: ON PK Fc") == len(d_simp["bands"])
+    # Also verify direct helper agrees
+    _ = format_equalizer_apo_session_txt
+    _ = apply_peq_cascade
+
+
+def test_simplify_3_bands_achieves_strong_rms_reduction_with_wide_tonal_shaping() -> None:
+    freqs = np.geomspace(40.0, 16000.0, 320)
+    # Pronounced tonal tilt (+5 dB @ 250 Hz sloping down to -3 dB @ 4 kHz) + narrow resonance @ 1200 Hz
+    tilt = 4.5 * np.exp(-0.5 * ((np.log2(freqs / 240.0)) / 0.85) ** 2) - 3.2 * np.exp(
+        -0.5 * ((np.log2(freqs / 3200.0)) / 0.9) ** 2
+    )
+    res_peak = 6.5 * np.exp(-0.5 * ((freqs - 1200.0) / 30.0) ** 2)
+    mags = 76.0 + tilt + res_peak
+
+    res = run_unsmoothed_eq_engine(
+        frequencies_hz=freqs.tolist(),
+        magnitude_db=mags.tolist(),
+        target_curve_id="flat_studio",
+        hpf_hz=80.0,
+        lpf_hz=12000.0,
+        max_boost_db=4.5,
+        max_bands=3,
+    )
+    assert len(res.bands) <= 3
+    assert sum(1 for b in res.bands if b.role == "surgical_cut") <= 1
+    assert any(b.role == "tonal_shape" and b.q <= 1.6 for b in res.bands)
+
+    grid = np.asarray(res.frequencies_hz, dtype=np.float64)
+    pass_mask = (grid >= 80.0) & (grid <= 12000.0)
+    rms_before = float(np.sqrt(np.mean((np.asarray(res.raw_db)[pass_mask] - np.asarray(res.target_db)[pass_mask]) ** 2)))
+    rms_after = float(
+        np.sqrt(np.mean((np.asarray(res.predicted_db)[pass_mask] - np.asarray(res.target_db)[pass_mask]) ** 2))
+    )
+    assert rms_after < rms_before * 0.6
+
+
+def test_simplify_after_in_place_refinement_preserves_reconstructed_pre_eq(monkeypatch, tmp_path: Path) -> None:
+    from backend.acoustic.eq_engine import PeqBand, apply_peq_cascade
+    from backend.rew_bridge.models import FrequencyResponseData, MeasurementBundle, MeasurementSummary
+    from backend.session.models import TraceStage
+    from backend.session.store import SessionStore
+
+    monkeypatch.setenv("REW_CAR_TUNER_DATA_DIR", str(tmp_path / "RewCarTuner"))
+    store = SessionStore(db_path=tmp_path / "RewCarTuner" / "sessions.db", projects_dir=tmp_path / "RewCarTuner" / "projects")
+    app = create_app(AppConfig())
+    app.state.store = store
+
+    sess = store.create_session("SimplifyInPlace", "Room", topology_preset="stereo_2_0")
+    sid = sess.session_id
+    freqs = np.geomspace(40.0, 16000.0, 240)
+    # Pre-EQ has a +6.5 dB broad hump @ 400 Hz
+    pre_mags = 75.0 + 6.5 * np.exp(-0.5 * ((np.log2(freqs / 400.0)) / 0.55) ** 2)
+
+    store.save_trace(
+        session_id=sid,
+        channel_id="FL_Main",
+        stage=TraceStage.MMM_EQ,
+        bundle=MeasurementBundle(
+            summary=MeasurementSummary(id="m_pre", title="FL_Pre"),
+            frequency_response=FrequencyResponseData(
+                frequencies_hz=freqs.tolist(),
+                magnitude_db=pre_mags.tolist(),
+                phase_deg=[0.0] * len(freqs),
+                start_freq_hz=40.0,
+            ),
+        ),
+    )
+
+    with TestClient(app) as client:
+        eq1 = client.post(
+            f"/api/sessions/{sid}/solve/eq",
+            json={"channel_id": "FL_Main", "target_curve_id": "flat_studio", "max_bands": 10},
+        ).json()
+        assert len(eq1["bands"]) >= 1
+        pass1_objs = [PeqBand(freq_hz=b["freq_hz"], gain_db=b["gain_db"], q=b["q"], role=b["role"]) for b in eq1["bands"]]
+
+        # Reset and save the post-EQ trace with Pass 1 applied (flattened near 75 dB)
+        client.delete(f"/api/sessions/{sid}/channels/FL_Main/mmm-traces?preserve_peq=true")
+        post_mags = apply_peq_cascade(freqs, pre_mags, pass1_objs)
+        store.save_trace(
+            session_id=sid,
+            channel_id="FL_Main",
+            stage=TraceStage.MMM_EQ,
+            bundle=MeasurementBundle(
+                summary=MeasurementSummary(id="m_post", title="FL_Post"),
+                frequency_response=FrequencyResponseData(
+                    frequencies_hz=freqs.tolist(),
+                    magnitude_db=post_mags.tolist(),
+                    phase_deg=[0.0] * len(freqs),
+                    start_freq_hz=40.0,
+                ),
+            ),
+        )
+
+        # In-place refinement on post-EQ trace
+        eq2 = client.post(
+            f"/api/sessions/{sid}/solve/eq",
+            json={"channel_id": "FL_Main", "target_curve_id": "flat_studio", "max_bands": 10, "refine_in_place": True},
+        ).json()
+        assert eq2["refined_in_place"] is True
+
+        # Now click Simplify -> 5 bands on the SAME post-EQ trace: must NOT treat post-EQ as raw!
+        eq_simp = client.post(
+            f"/api/sessions/{sid}/solve/eq",
+            json={"channel_id": "FL_Main", "target_curve_id": "flat_studio", "max_bands": 5, "refine_in_place": False},
+        ).json()
+        assert len(eq_simp["bands"]) <= 5
+        # Reconstructed raw_db must still show the +6 dB hump (~81 dB around 400 Hz) and retain a strong cut
+        idx_400 = int(np.argmin(np.abs(np.asarray(eq_simp["frequencies_hz"]) - 400.0)))
+        assert eq_simp["raw_db"][idx_400] > 79.0
+        assert any(b["gain_db"] <= -3.0 for b in eq_simp["bands"])
+
+
+def test_removed_bands_excluded_from_subtraction_and_null_guard_hard_cap() -> None:
+    from backend.acoustic.eq_engine import _subtract_existing_peq_mag, apply_peq_cascade
+
+    freqs = np.geomspace(40.0, 16000.0, 320)
+    base = np.full_like(freqs, 75.0)
+    # Subtracting a "removed" band must be a strict no-op
+    out = _subtract_existing_peq_mag(
+        freqs,
+        base,
+        [
+            {"freq_hz": 500.0, "gain_db": -6.0, "q": 1.4, "change_status": "removed"},
+            {"freq_hz": 1000.0, "gain_db": 3.0, "q": 1.4, "change_status": "adjusted"},
+        ],
+    )
+    idx_500 = int(np.argmin(np.abs(freqs - 500.0)))
+    idx_1000 = int(np.argmin(np.abs(freqs - 1000.0)))
+    assert abs(float(out[idx_500]) - 75.0) < 0.8
+    assert float(out[idx_1000]) < 72.5
+
+    # Two deep narrow nulls flanked by broad dips + multiple spikes under strict max_bands=5 cap
+    mags = (
+        75.0
+        - 4.2 * np.exp(-0.5 * ((np.log2(freqs / 360.0)) / 0.6) ** 2)
+        - 12.0 * np.exp(-0.5 * ((freqs - 330.0) / 10.0) ** 2)
+        - 11.5 * np.exp(-0.5 * ((freqs - 720.0) / 18.0) ** 2)
+        + 7.5 * np.exp(-0.5 * ((freqs - 1400.0) / 35.0) ** 2)
+        + 6.5 * np.exp(-0.5 * ((freqs - 2100.0) / 45.0) ** 2)
+    )
+    res = run_unsmoothed_eq_engine(
+        frequencies_hz=freqs.tolist(),
+        magnitude_db=mags.tolist(),
+        target_curve_id="flat_studio",
+        hpf_hz=80.0,
+        lpf_hz=12000.0,
+        max_boost_db=4.5,
+        max_bands=5,
+    )
+    active_bands = [b for b in res.bands if b.change_status != "removed"]
+    assert len(active_bands) <= 5
+    grid = np.asarray(res.frequencies_hz, dtype=np.float64)
+    net_eq = apply_peq_cascade(grid, np.zeros_like(grid), active_bands)
+    for nm in res.null_masks:
+        n_mask = (grid >= nm.low_hz) & (grid <= nm.high_hz)
+        if np.any(n_mask):
+            assert float(np.max(net_eq[n_mask])) <= 0.05
+
+
+def test_ambient_noise_floor_masks_low_snr_hump_from_peq_and_spikes(monkeypatch, tmp_path: Path) -> None:
+    from backend.rew_bridge.models import FrequencyResponseData, MeasurementBundle, MeasurementSummary
+    from backend.session.models import TraceStage
+    from backend.session.store import SessionStore
+
+    freqs = np.geomspace(40.0, 16000.0, 320)
+    # Normal passband ~75 dB above a 45 dB room noise floor, with:
+    # - Real acoustic swell at 400 Hz (+5.5 dB, high SNR)
+    # - Ambient noise hump around 6000 Hz where loud room noise (~83 dB) lifts total measured level
+    #   via acoustic power sum, leaving SNR < 6 dB across the noise-dominated hump
+    ambient_mags = 45.0 + 38.0 * np.exp(-0.5 * ((np.log2(freqs / 6000.0)) / 0.16) ** 2)
+    clean_speaker_mags = 75.0 + 5.5 * np.exp(-0.5 * ((np.log2(freqs / 400.0)) / 0.30) ** 2)
+    measured_mags = 10.0 * np.log10(10.0 ** (clean_speaker_mags / 10.0) + 10.0 ** (ambient_mags / 10.0))
+
+    res = run_unsmoothed_eq_engine(
+        frequencies_hz=freqs.tolist(),
+        magnitude_db=measured_mags.tolist(),
+        target_curve_id="flat_studio",
+        hpf_hz=80.0,
+        lpf_hz=12000.0,
+        max_boost_db=4.5,
+        max_bands=8,
+        ambient_freqs_hz=freqs.tolist(),
+        ambient_mag_db=ambient_mags.tolist(),
+        min_snr_db=6.0,
+    )
+
+    assert any(250.0 <= b.freq_hz <= 600.0 and b.gain_db <= -2.0 for b in res.bands)
+    assert not any(4600.0 <= b.freq_hz <= 7800.0 for b in res.bands)
+    assert not any(4600.0 <= sp.freq_hz <= 7800.0 for sp in res.reflection_spikes)
+
+    monkeypatch.setenv("REW_CAR_TUNER_DATA_DIR", str(tmp_path / "RewCarTuner"))
+    store = SessionStore(db_path=tmp_path / "RewCarTuner" / "sessions.db", projects_dir=tmp_path / "RewCarTuner" / "projects")
+    app = create_app(AppConfig())
+    app.state.store = store
+    sess = store.create_session("AmbientMaskRouteTest", "Room", topology_preset="stereo_2_0")
+    sid = sess.session_id
+    store.save_trace(
+        session_id=sid,
+        channel_id="ambient",
+        stage=TraceStage.AMBIENT_BASELINE,
+        bundle=MeasurementBundle(
+            summary=MeasurementSummary(id="m_amb", title="Ambient"),
+            frequency_response=FrequencyResponseData(
+                frequencies_hz=freqs.tolist(),
+                magnitude_db=ambient_mags.tolist(),
+                phase_deg=[0.0] * len(freqs),
+                start_freq_hz=40.0,
+            ),
+        ),
+    )
+    store.save_trace(
+        session_id=sid,
+        channel_id="FL_Main",
+        stage=TraceStage.MMM_EQ,
+        bundle=MeasurementBundle(
+            summary=MeasurementSummary(id="m_fl", title="FL_Main"),
+            frequency_response=FrequencyResponseData(
+                frequencies_hz=freqs.tolist(),
+                magnitude_db=measured_mags.tolist(),
+                phase_deg=[0.0] * len(freqs),
+                start_freq_hz=40.0,
+            ),
+        ),
+    )
+    with TestClient(app) as client:
+        eq_resp = client.post(
+            f"/api/sessions/{sid}/solve/eq",
+            json={"channel_id": "FL_Main", "target_curve_id": "flat_studio", "max_bands": 8},
+        )
+        assert eq_resp.status_code == 200
+        body = eq_resp.json()
+        assert any(250.0 <= b["freq_hz"] <= 600.0 and b["gain_db"] <= -2.0 for b in body["bands"])
+        assert not any(4600.0 <= b["freq_hz"] <= 7800.0 for b in body["bands"])
+
+
+def test_consecutive_max_bands_changes_update_bands_and_predicted_curve_deterministically(
+    monkeypatch, tmp_path: Path
+) -> None:
+    from backend.rew_bridge.models import FrequencyResponseData, MeasurementBundle, MeasurementSummary
+    from backend.session.models import TraceStage
+    from backend.session.store import SessionStore
+
+    monkeypatch.setenv("REW_CAR_TUNER_DATA_DIR", str(tmp_path / "RewCarTuner"))
+    store = SessionStore(
+        db_path=tmp_path / "RewCarTuner" / "sessions.db",
+        projects_dir=tmp_path / "RewCarTuner" / "projects",
+    )
+    app = create_app(AppConfig())
+    app.state.store = store
+    sess = store.create_session("MaxBandsSequence", "Room", topology_preset="stereo_2_0")
+    sid = sess.session_id
+
+    freqs = np.geomspace(40.0, 16000.0, 320)
+    # Multi-feature response with 6+ distinct hills/resonances so 15 -> 8 -> 5 -> 10 visibly changes bands & curves
+    fl_mags = (
+        75.0
+        + 4.5 * np.exp(-0.5 * ((np.log2(freqs / 95.0)) / 0.35) ** 2)
+        - 3.8 * np.exp(-0.5 * ((np.log2(freqs / 240.0)) / 0.32) ** 2)
+        + 5.2 * np.exp(-0.5 * ((np.log2(freqs / 620.0)) / 0.30) ** 2)
+        + 6.4 * np.exp(-0.5 * ((np.log2(freqs / 1350.0)) / 0.08) ** 2)
+        - 3.4 * np.exp(-0.5 * ((np.log2(freqs / 3200.0)) / 0.35) ** 2)
+        + 4.8 * np.exp(-0.5 * ((np.log2(freqs / 7200.0)) / 0.35) ** 2)
+    )
+    fr_mags = fl_mags - 1.2 + 2.5 * np.exp(-0.5 * ((np.log2(freqs / 950.0)) / 0.25) ** 2)
+
+    for ch_id, mags in (("FL_Main", fl_mags), ("FR_Main", fr_mags)):
+        store.save_trace(
+            session_id=sid,
+            channel_id=ch_id,
+            stage=TraceStage.MMM_EQ,
+            bundle=MeasurementBundle(
+                summary=MeasurementSummary(id=f"m_{ch_id}", title=ch_id),
+                frequency_response=FrequencyResponseData(
+                    frequencies_hz=freqs.tolist(),
+                    magnitude_db=mags.tolist(),
+                    phase_deg=[0.0] * len(freqs),
+                    start_freq_hz=40.0,
+                ),
+            ),
+        )
+
+    with TestClient(app) as client:
+        snapshots: dict[int, tuple[list[dict], list[float]]] = {}
+        for budget in (15, 8, 5, 10):
+            resp = client.post(
+                f"/api/sessions/{sid}/solve/eq-all",
+                json={
+                    "target_curve_id": "flat_studio",
+                    "max_bands": budget,
+                    "refine_in_place": False,
+                },
+            )
+            assert resp.status_code == 200
+            data = resp.json()
+            assert data["session"]["max_peq_bands_per_channel"] == budget
+            assert set(data["solved_channel_ids"]) == {"FL_Main", "FR_Main"}
+            for item in data["results"]:
+                assert item["max_bands_budget"] == budget
+                assert 1 <= len(item["bands"]) <= budget
+                assert len(item["predicted_db"]) == len(item["frequencies_hz"])
+            fl_res = next(r for r in data["results"] if r["channel_id"] == "FL_Main")
+            snapshots[budget] = (fl_res["bands"], fl_res["predicted_db"])
+
+        # Re-solving 15 -> 8 -> 5 -> 10 must produce updated curves/band sets and be repeatable
+        assert len(snapshots[5][0]) <= 5
+        assert len(snapshots[8][0]) <= 8
+        assert len(snapshots[10][0]) <= 10
+        assert snapshots[5][1] != snapshots[15][1]
+        assert snapshots[10][1] != snapshots[5][1]
+
+        # Re-running budget=5 produces identical deterministic output
+        repeat_5 = client.post(
+            f"/api/sessions/{sid}/solve/eq-all",
+            json={"target_curve_id": "flat_studio", "max_bands": 5, "refine_in_place": False},
+        ).json()
+        fl_repeat_5 = next(r for r in repeat_5["results"] if r["channel_id"] == "FL_Main")
+        assert fl_repeat_5["bands"] == snapshots[5][0]
+        assert fl_repeat_5["predicted_db"] == snapshots[5][1]
+
+

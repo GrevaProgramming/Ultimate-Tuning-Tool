@@ -2573,3 +2573,43 @@ def test_concurrent_rew_captures_are_rejected_and_hung_uia_is_bounded():
     assert out is False
     assert _time.monotonic() - t0 < 2.0
     assert automation._run_bounded(lambda: True, timeout_s=1.0, default=False) is True
+
+
+def test_in_place_engine_direct_diff_statuses_adjusted_unchanged_added_removed():
+    import numpy as np
+    from backend.acoustic.eq_engine import PeqBand, apply_peq_cascade, run_unsmoothed_eq_engine
+
+    freqs = np.geomspace(40.0, 16000.0, 288)
+    # Effective pre-EQ curve has a +6 dB peak @ 500 Hz, a broad -3.5 dB dip @ 2000 Hz,
+    # and a new +4.5 dB peak @ 3800 Hz not addressed in Pass 1.
+    pre_eq = (
+        75.0
+        + 6.0 * np.exp(-0.5 * ((np.log2(freqs / 500.0)) / 0.28) ** 2)
+        - 3.5 * np.exp(-0.5 * ((np.log2(freqs / 2000.0)) / 0.45) ** 2)
+        + 4.5 * np.exp(-0.5 * ((np.log2(freqs / 3800.0)) / 0.25) ** 2)
+    )
+    prev_bands = [
+        {"band_index": 1, "freq_hz": 500.0, "gain_db": -3.0, "q": 1.6, "role": "tonal_shape"},  # under-cut -> adjusted
+        {"band_index": 2, "freq_hz": 1200.0, "gain_db": 0.4, "q": 2.0, "role": "tonal_shape"},  # unneeded -> removed
+        {"band_index": 3, "freq_hz": 2000.0, "gain_db": 3.2, "q": 1.4, "role": "tonal_shape"},  # good match
+    ]
+    prev_objs = [PeqBand(freq_hz=b["freq_hz"], gain_db=b["gain_db"], q=b["q"], role=b["role"]) for b in prev_bands]
+    post_eq_measured = apply_peq_cascade(freqs, pre_eq, prev_objs)
+
+    res = run_unsmoothed_eq_engine(
+        frequencies_hz=freqs.tolist(),
+        magnitude_db=post_eq_measured.tolist(),
+        target_curve_id="flat_studio",
+        hpf_hz=80.0,
+        lpf_hz=12000.0,
+        max_boost_db=4.5,
+        max_bands=10,
+        previous_peq_bands=prev_bands,
+        refine_in_place=True,
+    )
+    assert res.refined_in_place is True
+    assert len(res.bands) <= 10
+    assert any(b.band_index == 1 and b.change_status in ("adjusted", "unchanged") for b in res.bands)
+    assert any(rb.band_index == 2 and rb.change_status == "removed" for rb in res.removed_bands) or any(
+        b.change_status == "added" for b in res.bands
+    )

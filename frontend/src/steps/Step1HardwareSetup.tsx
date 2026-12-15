@@ -3,6 +3,7 @@ import { api, AudioDeviceInfo, DspMode, MicMeterReading, MicSelfTestResult, RewA
 import { DetailFlap, InfoTip } from "../components/Disclosure";
 import { FirstRunRewBanner } from "../components/FirstRunRewBanner";
 import { StepShell } from "../components/StepShell";
+import { defaultMaxPeqBandsForSession, MAX_BAND_PRESETS } from "../utils/peqCurves";
 
 function devicesRoughlyMatch(selected?: string | null, rewDev?: string | null): boolean {
   if (!selected || !rewDev) return true;
@@ -47,6 +48,7 @@ export function Step1HardwareSetup({
   const [micTestResult, setMicTestResult] = useState<MicSelfTestResult | null>(null);
   const [preset, setPreset] = useState(session.topology_preset);
   const [dspMode, setDspMode] = useState<DspMode>(session.dsp_mode);
+  const [maxPeqBands, setMaxPeqBands] = useState<number>(() => defaultMaxPeqBandsForSession(session));
   const [inputDev, setInputDev] = useState(session.input_device || "");
   const [outputDev, setOutputDev] = useState(session.output_device || "");
   const inputDevRef = useRef(inputDev);
@@ -235,6 +237,7 @@ export function Step1HardwareSetup({
   useEffect(() => {
     setPreset(session.topology_preset);
     setDspMode(session.dsp_mode);
+    setMaxPeqBands(defaultMaxPeqBandsForSession(session));
     if (session.input_device) setInputDev(session.input_device);
     if (session.output_device) setOutputDev(session.output_device);
   }, [session.session_id]);
@@ -364,6 +367,7 @@ export function Step1HardwareSetup({
             dsp_mode: session.dsp_mode,
             input_device: inputDev || null,
             output_device: outputDev || null,
+            max_peq_bands_per_channel: maxPeqBands,
             channels: session.channels,
           })
         : await api.updateTopology(session.session_id, {
@@ -371,6 +375,7 @@ export function Step1HardwareSetup({
             dsp_mode: dspMode,
             input_device: inputDev || null,
             output_device: outputDev || null,
+            max_peq_bands_per_channel: maxPeqBands,
           });
       onSessionUpdate(updated);
       if (rewStatus?.api_reachable) {
@@ -725,6 +730,28 @@ export function Step1HardwareSetup({
           <div className="muted" style={{ fontSize: "0.76rem", marginTop: "0.2rem" }}>
             Download your serial-specific <code>.cal</code> / <code>.txt</code> file from your mic manufacturer&apos;s
             website using the serial number printed on the mic.
+          </div>
+        </div>
+
+        <div className="field">
+          <span className="row" style={{ gap: "0.35rem" }}>
+            <span>Max PEQ Bands / Channel</span>
+            <InfoTip
+              label="PEQ band budget"
+              text="Limit filters to match your DSP processor (e.g. 10 for MiniDSP, 15 for Helix/Equalizer APO, or 5–8 for simple EQs)."
+            />
+          </span>
+          <div className="row" style={{ gap: "0.3rem", flexWrap: "wrap" }}>
+            {MAX_BAND_PRESETS.map((p) => (
+              <button
+                key={p.value}
+                type="button"
+                className={`btn sm ${maxPeqBands === p.value ? "primary" : ""}`}
+                onClick={() => setMaxPeqBands(p.value)}
+              >
+                {p.label}
+              </button>
+            ))}
           </div>
         </div>
       </div>

@@ -123,6 +123,7 @@ class UpdateSessionRequest(BaseModel):
     tuning_mode: Optional[TuningMode] = None
     eq_only_submode: Optional[str] = None
     iterate_eq_strategy: Optional[str] = None
+    max_peq_bands_per_channel: Optional[int] = Field(default=None, ge=1, le=31)
     notes: Optional[str] = None
 
 
@@ -171,6 +172,7 @@ class TopologyUpdateRequest(BaseModel):
     dsp_mode: DspMode = DspMode.MANUAL
     input_device: Optional[str] = None
     output_device: Optional[str] = None
+    max_peq_bands_per_channel: Optional[int] = Field(default=None, ge=1, le=31)
     channels: Optional[list[ChannelConfig]] = None
 
 
@@ -1115,6 +1117,11 @@ async def update_session(
                 "topology_preset": session.topology_preset,
                 "channels": [c.model_dump(mode="json") for c in session.channels],
                 "peq_bands_by_channel": {k: list(v) for k, v in session.peq_bands_by_channel.items()},
+                "peq_solved_trace_sig_by_channel": dict(session.peq_solved_trace_sig_by_channel),
+                "peq_applied_during_trace_by_channel": {
+                    k: list(v) for k, v in session.peq_applied_during_trace_by_channel.items()
+                },
+                "max_peq_bands_per_channel": session.max_peq_bands_per_channel,
                 "selected_target_curve_id": session.selected_target_curve_id,
                 "current_step": session.current_step,
                 "completed_steps": list(session.completed_steps),
@@ -1127,6 +1134,13 @@ async def update_session(
                 session.peq_bands_by_channel = {
                     str(k): list(v) for k, v in (restored.get("peq_bands_by_channel") or {}).items()
                 }
+                session.peq_solved_trace_sig_by_channel = {
+                    str(k): str(v) for k, v in (restored.get("peq_solved_trace_sig_by_channel") or {}).items()
+                }
+                session.peq_applied_during_trace_by_channel = {
+                    str(k): list(v) for k, v in (restored.get("peq_applied_during_trace_by_channel") or {}).items()
+                }
+                session.max_peq_bands_per_channel = restored.get("max_peq_bands_per_channel")
                 if restored.get("selected_target_curve_id"):
                     session.selected_target_curve_id = str(restored["selected_target_curve_id"])
                 if payload.current_step is None and restored.get("current_step") is not None:
@@ -1192,6 +1206,8 @@ async def update_session(
         session.iterate_eq_strategy = payload.iterate_eq_strategy
     if payload.notes is not None:
         session.notes = payload.notes
+    if payload.max_peq_bands_per_channel is not None:
+        session.max_peq_bands_per_channel = int(payload.max_peq_bands_per_channel)
     return store.save_session(session)
 
 
@@ -1533,6 +1549,8 @@ async def update_topology(
     session.dsp_mode = payload.dsp_mode
     session.input_device = payload.input_device
     session.output_device = payload.output_device
+    if payload.max_peq_bands_per_channel is not None:
+        session.max_peq_bands_per_channel = int(payload.max_peq_bands_per_channel)
     if payload.channels is not None:
         session.channels = payload.channels
     elif payload.topology_preset != prev_preset or len(session.channels) == 0:

@@ -39,6 +39,13 @@ class TuningMode(str, Enum):
     EQ_ONLY = "eq_only"
 
 
+def default_max_peq_bands(dsp_mode: DspMode, tuning_mode: TuningMode) -> int:
+    """Default per-channel PEQ band limit based on target processor / workflow mode."""
+    if tuning_mode == TuningMode.EQ_ONLY or dsp_mode == DspMode.HELIX:
+        return 15
+    return 10
+
+
 class PresetSnapshotRecord(BaseModel):
     """Metadata record for an uploaded hardware DSP preset file stored in the session vault."""
 
@@ -274,7 +281,10 @@ class TuningSession(BaseModel):
     ear_checks: list[EarCheckResult] = Field(default_factory=list)
     selected_target_curve_id: str = "audiofrog_wehmeyer"
     max_boost_db: float = 4.5
+    max_peq_bands_per_channel: Optional[int] = Field(default=None, ge=1, le=31)
     peq_bands_by_channel: dict[str, list[dict[str, Any]]] = Field(default_factory=dict)
+    peq_solved_trace_sig_by_channel: dict[str, str] = Field(default_factory=dict)
+    peq_applied_during_trace_by_channel: dict[str, list[dict[str, Any]]] = Field(default_factory=dict)
     change_log: list[dict[str, str]] = Field(default_factory=list)
     apf_recommendations: list[dict[str, Any]] = Field(default_factory=list)
     last_ta_solve_sig: dict[str, str] = Field(default_factory=dict)

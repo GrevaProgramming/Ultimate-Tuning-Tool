@@ -10,16 +10,18 @@ import {
   TracePlotData,
   TuningSession,
 } from "../api/client";
-import { AcousticChart, AcousticChartSeries } from "../components/AcousticChart";
+import { AcousticChart, AcousticChartPeqOverlay, AcousticChartSeries } from "../components/AcousticChart";
 import { AdvancedSettingsCog } from "../components/AdvancedSettingsCog";
 import { AllHiddenChartPlaceholder, ChannelLegendBar } from "../components/ChannelLegendBar";
 import { ChannelMutePrompt, isFastModeEnabled, MutePromptTarget } from "../components/ChannelMutePrompt";
 import { DetailFlap } from "../components/Disclosure";
 import { HeadroomBar } from "../components/HeadroomBar";
-import { ManualDspCard } from "../components/ManualDspCard";
+import { ManualDspCard, ManualDspChannelTab } from "../components/ManualDspCard";
+import { MaxBandsControl } from "../components/MaxBandsControl";
 import { StepShell } from "../components/StepShell";
 import { VisualGuide } from "../components/VisualGuide";
 import { soloChannelInHiddenSet, toggleChannelInHiddenSet } from "../utils/channelVisibility";
+import { defaultMaxPeqBandsForSession, getSpeakerColorFamily, SpeakerColorFamily } from "../utils/peqCurves";
 
 const COMPARE_PALETTE = ["#34d399", "#f59e0b", "#38bdf8", "#a78bfa", "#ff8ca0", "#fb7185", "#2dd4bf"];
 
@@ -72,6 +74,7 @@ function extractAppliedMirrors(session: TuningSession): Record<string, LrDipComp
 export function Step7UnsmoothedEq({ session, useMock, onSessionUpdate, onNext }: Props) {
   const [channelId, setChannelId] = useState(session.channels[0]?.id || "");
   const [maxBoost, setMaxBoost] = useState(session.max_boost_db || 4.5);
+  const [maxBands, setMaxBands] = useState<number>(() => defaultMaxPeqBandsForSession(session));
   const [powerAverages, setPowerAverages] = useState<number | "auto">("auto");
   const [eqPassNum, setEqPassNum] = useState<number>(1);
   const [showOppositeDelta, setShowOppositeDelta] = useState(true);
@@ -79,6 +82,10 @@ export function Step7UnsmoothedEq({ session, useMock, onSessionUpdate, onNext }:
   const [showRawCurve, setShowRawCurve] = useState(true);
   const [showAfterCurve, setShowAfterCurve] = useState(true);
   const [showTargetCurve, setShowTargetCurve] = useState(true);
+  const [showPeqFilters, setShowPeqFilters] = useState(false);
+  const [showAnnotations, setShowAnnotations] = useState(false);
+  const [showAmbientFloor, setShowAmbientFloor] = useState(false);
+  const [ambientPlot, setAmbientPlot] = useState<TracePlotData | null>(null);
   const [exportNotice, setExportNotice] = useState<string | null>(null);
   const [mmmCountsByCh, setMmmCountsByCh] = useState<Record<string, number>>({});
   const [plotsByCh, setPlotsByCh] = useState<Record<string, TracePlotData>>({});
@@ -105,6 +112,9 @@ export function Step7UnsmoothedEq({ session, useMock, onSessionUpdate, onNext }:
   const [busy, setBusy] = useState(false);
   const [err, setErr] = useState<string | null>(null);
   const peqFileRef = useRef<HTMLInputElement | null>(null);
+  const solveSeqRef = useRef(0);
+  const solvingRef = useRef(false);
+  const queuedBudgetRef = useRef<number | null>(null);
 
   const loadWorkspaceData = useCallback(async () => {
     try {
@@ -137,6 +147,14 @@ export function Step7UnsmoothedEq({ session, useMock, onSessionUpdate, onNext }:
         if (p) nextPlots[cid] = p;
       }
       setPlotsByCh(nextPlots);
+
+      const ambTrace = allTraces.filter((t) => t.stage === "ambient_baseline").pop() || null;
+      if (ambTrace) {
+        const ambPlot = await api.getTracePlot(session.session_id, ambTrace.trace_id).catch(() => null);
+        setAmbientPlot(ambPlot);
+      } else {
+        setAmbientPlot(null);
+      }
     } catch {
       // Initial fetch failure is surfaced only on user action
     }
@@ -145,13 +163,18 @@ export function Step7UnsmoothedEq({ session, useMock, onSessionUpdate, onNext }:
   const channelSig = session.channels.map((c) => c.id).join(",");
 
   useEffect(() => {
+    solveSeqRef.current += 1;
+    queuedBudgetRef.current = null;
     setResultsByCh({});
     setPlotsByCh({});
     setMmmCountsByCh({});
     setBatchSummary(null);
     setPendingDipOffers([]);
     setHiddenChartChannels(new Set());
+    setAmbientPlot(null);
+    setShowAmbientFloor(false);
     setExportNotice(null);
+    setMaxBands(defaultMaxPeqBandsForSession(session));
     setChannelId((prev) => (session.channels.some((c) => c.id === prev) ? prev : session.channels[0]?.id || ""));
   }, [session.session_id, session.tuning_mode, channelSig]);
 
@@ -303,9 +326,12 @@ export function Step7UnsmoothedEq({ session, useMock, onSessionUpdate, onNext }:
     });
   };
 
-  const handleSolveOne = async (targetCid?: string) => {
+  const handleSolveOne = async (targetCid?: string, budgetOverride?: number, refineInPlace = true) => {
     const cid = targetCid || channelId;
     if (!cid) return;
+    const effBudget = budgetOverride ?? maxBands;
+    const seq = ++solveSeqRef.current;
+    solvingRef.current = true;
     setChannelId(cid);
     setBusy(true);
     setErr(null);
@@ -315,10 +341,13 @@ export function Step7UnsmoothedEq({ session, useMock, onSessionUpdate, onNext }:
         channel_id: cid,
         target_curve_id: session.selected_target_curve_id,
         max_boost_db: maxBoost,
+        max_bands: effBudget,
         higher_accuracy: powerAverages === "auto" || powerAverages >= 2,
         power_averages: powerAverages === "auto" ? undefined : powerAverages,
         use_weakest_speaker_leveling: true,
+        refine_in_place: refineInPlace,
       });
+      if (seq !== solveSeqRef.current) return;
       setResultsByCh((prev) => ({ ...prev, [cid]: res }));
       const soloWarnings = [...(res.warnings || [])];
       if (res.lr_divergence_warning && !soloWarnings.includes(res.lr_divergence_warning)) {
@@ -333,62 +362,111 @@ export function Step7UnsmoothedEq({ session, useMock, onSessionUpdate, onNext }:
       onSessionUpdate(res.session);
       api.getPairTargets(session.session_id).then(setPairTargets).catch(() => {});
     } catch (ex) {
-      setErr(ex instanceof Error ? ex.message : String(ex));
+      if (seq === solveSeqRef.current) {
+        setErr(ex instanceof Error ? ex.message : String(ex));
+      }
     } finally {
-      setBusy(false);
+      solvingRef.current = false;
+      const pending = queuedBudgetRef.current;
+      if (pending !== null) {
+        queuedBudgetRef.current = null;
+        void requestBudgetSolve(pending);
+      } else {
+        setBusy(false);
+      }
     }
   };
 
-  const handleSolveAll = async () => {
+  const applyBatchSolveResult = (res: Awaited<ReturnType<typeof api.solveAllEq>>) => {
+    setResultsByCh((prev) => {
+      const nextMap: Record<string, SolveEqResponse> = { ...prev };
+      for (const item of res.results) {
+        nextMap[item.channel_id] = item;
+      }
+      return nextMap;
+    });
+    if (res.solved_channel_ids.length > 0) {
+      setChannelId((prev) => (res.results.some((r) => r.channel_id === prev) ? prev : res.solved_channel_ids[0]));
+    }
+    setBatchSummary({
+      solved: res.solved_channel_ids.length,
+      skipped: res.skipped_channel_ids.length,
+      limiting: res.limiting_channel_label,
+      shiftDb: res.target_shift_db,
+    });
+    if (res.headroom) setHeadroom(res.headroom);
+    const combinedWarnings = [...(res.warnings || []), ...Object.values(res.lr_divergence_warnings || {})];
+    for (const item of res.results) {
+      if (item.lr_divergence_warning && !combinedWarnings.includes(item.lr_divergence_warning)) {
+        combinedWarnings.push(item.lr_divergence_warning);
+      }
+      for (const w of item.warnings || []) {
+        if (!combinedWarnings.includes(w)) combinedWarnings.push(w);
+      }
+    }
+    setEqWarnings(Array.from(new Set(combinedWarnings)));
+    const batchOffers = Object.values(res.lr_dip_compensation_offers || {});
+    if (batchOffers.length > 0) {
+      setPendingDipOffers((prev) => {
+        const incomingKeys = new Set(batchOffers.map((o) => o.pair_key));
+        return [...prev.filter((o) => !incomingKeys.has(o.pair_key)), ...batchOffers];
+      });
+    }
+    onSessionUpdate(res.session);
+    api.getPairTargets(session.session_id).then(setPairTargets).catch(() => {});
+  };
+
+  const handleSolveAll = async (budgetOverride?: number, refineInPlace = true) => {
+    const effBudget = budgetOverride ?? maxBands;
+    const seq = ++solveSeqRef.current;
+    solvingRef.current = true;
     setBusy(true);
     setErr(null);
     try {
       const res = await api.solveAllEq(session.session_id, {
         target_curve_id: session.selected_target_curve_id,
         max_boost_db: maxBoost,
+        max_bands: effBudget,
         higher_accuracy: powerAverages === "auto" || powerAverages >= 2,
         power_averages: powerAverages === "auto" ? undefined : powerAverages,
         use_weakest_speaker_leveling: true,
+        refine_in_place: refineInPlace,
       });
-      const nextMap: Record<string, SolveEqResponse> = { ...resultsByCh };
-      for (const item of res.results) {
-        nextMap[item.channel_id] = item;
-      }
-      setResultsByCh(nextMap);
-      if (res.solved_channel_ids.length > 0 && !nextMap[channelId]) {
-        setChannelId(res.solved_channel_ids[0]);
-      }
-      setBatchSummary({
-        solved: res.solved_channel_ids.length,
-        skipped: res.skipped_channel_ids.length,
-        limiting: res.limiting_channel_label,
-        shiftDb: res.target_shift_db,
-      });
-      if (res.headroom) setHeadroom(res.headroom);
-      const combinedWarnings = [...(res.warnings || []), ...Object.values(res.lr_divergence_warnings || {})];
-      for (const item of res.results) {
-        if (item.lr_divergence_warning && !combinedWarnings.includes(item.lr_divergence_warning)) {
-          combinedWarnings.push(item.lr_divergence_warning);
-        }
-        for (const w of item.warnings || []) {
-          if (!combinedWarnings.includes(w)) combinedWarnings.push(w);
-        }
-      }
-      setEqWarnings(Array.from(new Set(combinedWarnings)));
-      const batchOffers = Object.values(res.lr_dip_compensation_offers || {});
-      if (batchOffers.length > 0) {
-        setPendingDipOffers((prev) => {
-          const incomingKeys = new Set(batchOffers.map((o) => o.pair_key));
-          return [...prev.filter((o) => !incomingKeys.has(o.pair_key)), ...batchOffers];
-        });
-      }
-      onSessionUpdate(res.session);
-      api.getPairTargets(session.session_id).then(setPairTargets).catch(() => {});
+      if (seq !== solveSeqRef.current) return;
+      applyBatchSolveResult(res);
     } catch (ex) {
-      setErr(ex instanceof Error ? ex.message : String(ex));
+      if (seq === solveSeqRef.current) {
+        setErr(ex instanceof Error ? ex.message : String(ex));
+      }
     } finally {
-      setBusy(false);
+      solvingRef.current = false;
+      const pending = queuedBudgetRef.current;
+      if (pending !== null) {
+        queuedBudgetRef.current = null;
+        void requestBudgetSolve(pending);
+      } else {
+        setBusy(false);
+      }
     }
+  };
+
+  const requestBudgetSolve = async (nextBudget: number) => {
+    setMaxBands(nextBudget);
+    const hasMeasured = session.channels.some((c) => Boolean(plotsByCh[c.id])) || Object.keys(resultsByCh).length > 0;
+    if (!hasMeasured) {
+      try {
+        const upd = await api.updateSession(session.session_id, { max_peq_bands_per_channel: nextBudget });
+        onSessionUpdate(upd);
+      } catch {
+        // ignore background pref save failure
+      }
+      return;
+    }
+    if (solvingRef.current) {
+      queuedBudgetRef.current = nextBudget;
+      return;
+    }
+    await handleSolveAll(nextBudget, false);
   };
 
   const applyMirrorUpdateToChannel = (res: Awaited<ReturnType<typeof api.applyMirrorDip>>) => {
@@ -890,11 +968,34 @@ export function Step7UnsmoothedEq({ session, useMock, onSessionUpdate, onNext }:
           })}
         </div>
 
-        {/* Solve action placed BELOW the measurement checklist */}
+        {/* Solve & Max Bands bar placed BELOW the measurement checklist */}
+        {(() => {
+          const activeBudgetRes = (activeCh && resultsByCh[activeCh.id]) || result;
+          return (
+            <MaxBandsControl
+              budget={maxBands}
+              usedBands={
+                activeBudgetRes
+                  ? activeBudgetRes.bands.filter((b) => b.change_status !== "removed").length
+                  : null
+              }
+              rmsBeforeDb={activeBudgetRes?.rms_before_db ?? null}
+              rmsAfterDb={activeBudgetRes?.rms_after_db ?? null}
+              canSimplify={Object.keys(resultsByCh).length > 0 || measuredCount > 0}
+              busy={busy}
+              onSelectBudget={(nextBudget) => {
+                void requestBudgetSolve(nextBudget);
+              }}
+              onSimplify={(nextBudget) => {
+                void requestBudgetSolve(nextBudget);
+              }}
+            />
+          );
+        })()}
         <div className="row" style={{ justifyContent: "flex-end" }}>
           <button
             className="btn primary"
-            onClick={handleSolveAll}
+            onClick={() => handleSolveAll()}
             disabled={busy}
             title="Press after taking measurements"
           >
@@ -952,15 +1053,15 @@ export function Step7UnsmoothedEq({ session, useMock, onSessionUpdate, onNext }:
 
         {/* Interactive Multi-Speaker / Per-Speaker Graph */}
         {(result || preSolveChart || Object.keys(plotsByCh).length > 0) && activeCh && (() => {
+          const familyById: Record<string, SpeakerColorFamily> = Object.fromEntries(
+            session.channels.map((c, idx) => [c.id, getSpeakerColorFamily(idx)])
+          );
           const measuredChartChannels = session.channels.filter((c) => Boolean(resultsByCh[c.id] || plotsByCh[c.id]?.fr));
           const measuredChartIds = measuredChartChannels.map((c) => c.id);
-          const colorById = Object.fromEntries(
-            measuredChartChannels.map((c, idx) => [c.id, COMPARE_PALETTE[idx % COMPARE_PALETTE.length]])
-          );
           const legendItems = measuredChartChannels.map((c) => ({
             id: c.id,
             label: c.label,
-            color: colorById[c.id],
+            color: familyById[c.id]?.raw || COMPARE_PALETTE[0],
           }));
           const visibleChartChannels = measuredChartChannels.filter((c) => !hiddenChartChannels.has(c.id));
           const toggleChartChannel = (cid: string) => {
@@ -986,75 +1087,172 @@ export function Step7UnsmoothedEq({ session, useMock, onSessionUpdate, onNext }:
           const cardResult = resultsByCh[activeCh.id] || soloRes || result;
 
           const compareSeries: AcousticChartSeries[] = isMultiCompare
-            ? visibleChartChannels
-                .map((c): AcousticChartSeries | null => {
-                  const r = resultsByCh[c.id];
-                  const p = plotsByCh[c.id]?.fr;
-                  if (r) {
-                    const useAfter = showAfterCurve && r.predicted_db.length > 0;
-                    return {
-                      id: c.id,
-                      label: `${c.label} (${useAfter ? "After-EQ" : "Raw"})`,
-                      color: colorById[c.id],
-                      frequencies_hz: r.frequencies_hz,
-                      magnitude_db: useAfter ? r.predicted_db : r.raw_db,
-                    };
-                  }
-                  if (p && showRawCurve) {
-                    return {
-                      id: c.id,
+            ? visibleChartChannels.flatMap((c): AcousticChartSeries[] => {
+                const fam = familyById[c.id] || getSpeakerColorFamily(0);
+                const r = resultsByCh[c.id];
+                const p = plotsByCh[c.id]?.fr;
+                const out: AcousticChartSeries[] = [];
+                if (r) {
+                  if (showRawCurve || !showAfterCurve) {
+                    out.push({
+                      id: `${c.id}_raw`,
                       label: `${c.label} (Raw)`,
-                      color: colorById[c.id],
-                      frequencies_hz: p.frequencies_hz,
-                      magnitude_db: p.magnitude_db,
-                    };
+                      color: fam.raw,
+                      strokeWidth: 2.0,
+                      opacity: showAfterCurve && r.predicted_db.length > 0 ? 0.68 : 1,
+                      frequencies_hz: r.frequencies_hz,
+                      magnitude_db: r.raw_db,
+                    });
                   }
-                  return null;
-                })
-                .filter((x): x is AcousticChartSeries => x !== null)
+                  if (showAfterCurve && r.predicted_db.length > 0) {
+                    out.push({
+                      id: `${c.id}_est`,
+                      label: `${c.label} (Estimated After-EQ)`,
+                      color: fam.afterEq,
+                      dashArray: "3 2",
+                      strokeWidth: 1.35,
+                      opacity: 0.92,
+                      frequencies_hz: r.frequencies_hz,
+                      magnitude_db: r.predicted_db,
+                    });
+                  }
+                } else if (p && showRawCurve) {
+                  out.push({
+                    id: `${c.id}_raw`,
+                    label: `${c.label} (Raw)`,
+                    color: fam.raw,
+                    strokeWidth: 2.0,
+                    frequencies_hz: p.frequencies_hz,
+                    magnitude_db: p.magnitude_db,
+                  });
+                }
+                return out;
+              })
             : [];
+          const hpfVals = visibleChartChannels
+            .map((c) => c.dsp_state.hpf_hz ?? c.min_safe_hz)
+            .filter((v): v is number => v != null && v > 0);
+          const lpfVals = visibleChartChannels
+            .map((c) => c.dsp_state.lpf_hz)
+            .filter((v): v is number => v != null && v > 0);
+          const multiPassbandHz: [number | null, number | null] = [
+            hpfVals.length > 0 ? Math.min(...hpfVals) : null,
+            lpfVals.length > 0 && lpfVals.length === visibleChartChannels.length ? Math.max(...lpfVals) : null,
+          ];
 
           const refRes =
             resultsByCh[activeCh.id] ||
             visibleChartChannels.map((c) => resultsByCh[c.id]).find(Boolean) ||
             result;
 
+          const peqOverlays: AcousticChartPeqOverlay[] = showPeqFilters
+            ? visibleChartChannels
+                .map((c): AcousticChartPeqOverlay | null => {
+                  const r = resultsByCh[c.id];
+                  const activeBands = (r?.bands || []).filter((b) => b.change_status !== "removed");
+                  if (!r || !activeBands.length) return null;
+                  const refCurve = r.pair_target_db?.length ? r.pair_target_db : r.target_db;
+                  if (!refCurve?.length) return null;
+                  const fam = familyById[c.id] || getSpeakerColorFamily(0);
+                  return {
+                    id: c.id,
+                    label: c.label,
+                    color: fam.netPeq,
+                    bands: activeBands,
+                    frequencies_hz: r.frequencies_hz,
+                    reference_db: refCurve,
+                  };
+                })
+                .filter((x): x is AcousticChartPeqOverlay => x !== null)
+            : [];
+
+          const soloFam = familyById[soloCh.id] || getSpeakerColorFamily(0);
+          const solvedDspTabs: ManualDspChannelTab[] = session.channels
+            .filter((c) => Boolean(resultsByCh[c.id]))
+            .map((c) => ({
+              id: c.id,
+              label: c.label,
+              color: familyById[c.id]?.raw || COMPARE_PALETTE[0],
+              bandCount: resultsByCh[c.id].bands.filter((b) => b.change_status !== "removed").length,
+            }));
+
+          const chartControls = (
+            <div className="row" style={{ justifyContent: "space-between", flexWrap: "wrap", gap: "0.45rem" }}>
+              <ChannelLegendBar
+                items={legendItems}
+                hiddenIds={hiddenChartChannels}
+                onToggle={toggleChartChannel}
+                onSolo={soloChartChannel}
+                onShowAll={() => setHiddenChartChannels(new Set())}
+              />
+
+              <div className="row" style={{ gap: "0.65rem", flexWrap: "wrap", fontSize: "0.78rem" }}>
+                <label className="row" style={{ gap: "0.25rem", cursor: "pointer" }}>
+                  <input type="checkbox" checked={showRawCurve} onChange={(e) => setShowRawCurve(e.target.checked)} />
+                  <span>Raw</span>
+                </label>
+                <label className="row" style={{ gap: "0.25rem", cursor: "pointer" }}>
+                  <input type="checkbox" checked={showAfterCurve} onChange={(e) => setShowAfterCurve(e.target.checked)} />
+                  <span>Estimated After-EQ</span>
+                </label>
+                <label className="row" style={{ gap: "0.25rem", cursor: "pointer" }}>
+                  <input type="checkbox" checked={showTargetCurve} onChange={(e) => setShowTargetCurve(e.target.checked)} />
+                  <span>Target</span>
+                </label>
+                <label
+                  className="row"
+                  style={{ gap: "0.25rem", cursor: "pointer" }}
+                  title="Overlay each visible speaker's cumulative Net PEQ transfer curve centered around its target line"
+                >
+                  <input type="checkbox" checked={showPeqFilters} onChange={(e) => setShowPeqFilters(e.target.checked)} />
+                  <span>PEQ Filters</span>
+                </label>
+                <label
+                  className="row"
+                  style={{ gap: "0.25rem", cursor: "pointer" }}
+                  title="Show detected Null Masks & Reflection Spikes"
+                >
+                  <input
+                    type="checkbox"
+                    checked={showAnnotations}
+                    onChange={(e) => setShowAnnotations(e.target.checked)}
+                  />
+                  <span>Annotations</span>
+                </label>
+                <label
+                  className="row"
+                  style={{ gap: "0.25rem", cursor: ambientPlot?.fr ? "pointer" : "not-allowed", opacity: ambientPlot?.fr ? 1 : 0.55 }}
+                  title={
+                    ambientPlot?.fr
+                      ? "Overlay the saved cabin ambient noise floor to inspect SNR margin"
+                      : "Capture Ambient Cabin Baseline in Step 2 to enable"
+                  }
+                >
+                  <input
+                    type="checkbox"
+                    disabled={!ambientPlot?.fr}
+                    checked={showAmbientFloor && Boolean(ambientPlot?.fr)}
+                    onChange={(e) => setShowAmbientFloor(e.target.checked)}
+                  />
+                  <span>Ambient Floor</span>
+                </label>
+                {!isMultiCompare && soloOppPlot?.fr && soloOpp && soloPlot?.fr && (
+                  <label className="row" style={{ gap: "0.35rem", cursor: "pointer" }}>
+                    <input
+                      type="checkbox"
+                      checked={showOppositeDelta}
+                      onChange={(e) => setShowOppositeDelta(e.target.checked)}
+                    />
+                    <span>L/R Delta vs {soloOpp.label}</span>
+                  </label>
+                )}
+              </div>
+            </div>
+          );
+
           return (
             <div style={{ display: "flex", flexDirection: "column", gap: "0.75rem" }}>
-              <div className="row" style={{ justifyContent: "space-between", flexWrap: "wrap", gap: "0.45rem" }}>
-                <ChannelLegendBar
-                  items={legendItems}
-                  hiddenIds={hiddenChartChannels}
-                  onToggle={toggleChartChannel}
-                  onSolo={soloChartChannel}
-                  onShowAll={() => setHiddenChartChannels(new Set())}
-                />
-
-                <div className="row" style={{ gap: "0.65rem", flexWrap: "wrap", fontSize: "0.78rem" }}>
-                  <label className="row" style={{ gap: "0.25rem", cursor: "pointer" }}>
-                    <input type="checkbox" checked={showRawCurve} onChange={(e) => setShowRawCurve(e.target.checked)} />
-                    <span>Raw</span>
-                  </label>
-                  <label className="row" style={{ gap: "0.25rem", cursor: "pointer" }}>
-                    <input type="checkbox" checked={showAfterCurve} onChange={(e) => setShowAfterCurve(e.target.checked)} />
-                    <span>After-EQ</span>
-                  </label>
-                  <label className="row" style={{ gap: "0.25rem", cursor: "pointer" }}>
-                    <input type="checkbox" checked={showTargetCurve} onChange={(e) => setShowTargetCurve(e.target.checked)} />
-                    <span>Target</span>
-                  </label>
-                  {!isMultiCompare && soloOppPlot?.fr && soloOpp && soloPlot?.fr && (
-                    <label className="row" style={{ gap: "0.35rem", cursor: "pointer" }}>
-                      <input
-                        type="checkbox"
-                        checked={showOppositeDelta}
-                        onChange={(e) => setShowOppositeDelta(e.target.checked)}
-                      />
-                      <span>L/R Delta vs {soloOpp.label}</span>
-                    </label>
-                  )}
-                </div>
-              </div>
+              {chartControls}
 
               {measuredChartChannels.length > 0 && visibleChartChannels.length === 0 ? (
                 <AllHiddenChartPlaceholder
@@ -1074,9 +1272,17 @@ export function Step7UnsmoothedEq({ session, useMock, onSessionUpdate, onNext }:
                         : refRes.target_db
                       : preSolveChart?.targetDb
                   }
+                  ambientPlot={ambientPlot}
+                  passbandHz={multiPassbandHz}
                   showRaw={showRawCurve}
                   showPredicted={showAfterCurve}
                   showTarget={showTargetCurve}
+                  showPeqFilters={showPeqFilters}
+                  showAnnotations={showAnnotations}
+                  showAmbient={showAmbientFloor}
+                  peqOverlays={peqOverlays}
+                  enableInspector
+                  inspectorControls={chartControls}
                 />
               ) : soloRes ? (
                 <AcousticChart
@@ -1098,21 +1304,35 @@ export function Step7UnsmoothedEq({ session, useMock, onSessionUpdate, onNext }:
                   }
                   nullMasks={soloRes.null_masks}
                   reflectionSpikes={soloRes.reflection_spikes}
+                  ambientPlot={ambientPlot}
                   passbandHz={[soloCh.dsp_state.hpf_hz ?? null, soloCh.dsp_state.lpf_hz ?? null]}
+                  rawColor={soloFam.raw}
+                  predictedColor={soloFam.afterEq}
                   showRaw={showRawCurve}
                   showPredicted={showAfterCurve}
                   showTarget={showTargetCurve}
+                  showPeqFilters={showPeqFilters}
+                  showAnnotations={showAnnotations}
+                  showAmbient={showAmbientFloor}
+                  peqOverlays={peqOverlays}
                   titleOverride={`${soloCh.label} — Solve EQ`}
+                  enableInspector
+                  inspectorControls={chartControls}
                 />
               ) : soloPlot?.fr ? (
                 <AcousticChart
                   plot={soloPlot}
                   mode="fr"
+                  ambientPlot={ambientPlot}
                   passbandHz={[soloCh.dsp_state.hpf_hz ?? null, soloCh.dsp_state.lpf_hz ?? null]}
+                  rawColor={soloFam.raw}
                   showRaw={showRawCurve}
                   showPredicted={false}
                   showTarget={false}
+                  showAmbient={showAmbientFloor}
                   titleOverride={`${soloCh.label} — Measured MMM`}
+                  enableInspector
+                  inspectorControls={chartControls}
                 />
               ) : preSolveChart ? (
                 <AcousticChart
@@ -1131,11 +1351,15 @@ export function Step7UnsmoothedEq({ session, useMock, onSessionUpdate, onNext }:
                         }
                       : null
                   }
+                  ambientPlot={ambientPlot}
                   passbandHz={[activeCh.dsp_state.hpf_hz ?? null, activeCh.dsp_state.lpf_hz ?? null]}
                   showRaw={showRawCurve}
                   showPredicted={showAfterCurve}
                   showTarget={showTargetCurve}
+                  showAmbient={showAmbientFloor}
                   titleOverride={`${activeCh.label} — Solve EQ`}
+                  enableInspector
+                  inspectorControls={chartControls}
                 />
               ) : null}
 
@@ -1176,7 +1400,12 @@ export function Step7UnsmoothedEq({ session, useMock, onSessionUpdate, onNext }:
                     </div>
                   </DetailFlap>
 
-                  <ManualDspCard card={cardResult.dsp_card} />
+                  <ManualDspCard
+                    card={cardResult.dsp_card}
+                    channelTabs={solvedDspTabs}
+                    activeChannelId={cardResult.channel_id}
+                    onSelectChannel={(cid) => setChannelId(cid)}
+                  />
                 </>
               )}
             </div>

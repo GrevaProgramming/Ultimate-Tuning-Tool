@@ -27,22 +27,30 @@ export function computePassbandEqYAxis(opts: {
 
   const inBandTarget: number[] = [];
   const inBandAll: number[] = [];
+  const corePassbandVals: number[] = [];
+  const hasExplicitBounds = Boolean((hpfHz && hpfHz > 0) || (lpfHz && lpfHz > 0));
+  const coreLo = hasExplicitBounds ? loHz : Math.max(loHz, 80);
+  const coreHi = hasExplicitBounds ? hiHz : Math.min(hiHz, 8000);
 
   for (let i = 0; i < freqs.length; i++) {
     const f = freqs[i];
     if (!Number.isFinite(f) || f < loHz || f > hiHz) continue;
+    const isCore = f >= coreLo && f <= coreHi;
     if (targetDb && i < targetDb.length && Number.isFinite(targetDb[i])) {
       inBandTarget.push(targetDb[i]);
     }
     if (rawDb && i < rawDb.length && Number.isFinite(rawDb[i])) {
       inBandAll.push(rawDb[i]);
+      if (isCore) corePassbandVals.push(rawDb[i]);
     }
     if (predictedDb && i < predictedDb.length && Number.isFinite(predictedDb[i])) {
       inBandAll.push(predictedDb[i]);
+      if (isCore) corePassbandVals.push(predictedDb[i]);
     }
     for (const arr of extraDb) {
       if (arr && i < arr.length && Number.isFinite(arr[i])) {
         inBandAll.push(arr[i]);
+        if (isCore) corePassbandVals.push(arr[i]);
       }
     }
   }
@@ -65,7 +73,14 @@ export function computePassbandEqYAxis(opts: {
   const rawMin = Math.min(...combined);
   const rawMax = Math.max(...combined);
 
-  const effFloor = targetMin != null ? Math.max(rawMin - 5, targetMin - 18) : rawMin - 5;
+  let effFloor: number;
+  if (targetMin != null) {
+    effFloor = Math.max(rawMin - 5, targetMin - 18);
+  } else {
+    const corePool = corePassbandVals.length > 0 ? corePassbandVals : inBandAll;
+    const midMed = corePool.length > 0 ? medianOf(corePool) : medianOf(combined);
+    effFloor = Math.max(rawMin - 5, midMed - 22);
+  }
   const effCeil = targetMax != null ? Math.max(rawMax + 5, targetMax + 8) : rawMax + 5;
 
   let minDb = Math.floor(effFloor / 5) * 5;

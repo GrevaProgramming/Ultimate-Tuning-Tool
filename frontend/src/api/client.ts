@@ -106,6 +106,7 @@ export interface TuningSession {
   ear_checks: EarCheckResult[];
   selected_target_curve_id: string;
   max_boost_db: number;
+  max_peq_bands_per_channel?: number | null;
   peq_bands_by_channel?: Record<string, PeqBand[]>;
   last_ta_solve_sig?: Record<string, string>;
   lr_dip_offers_by_pair?: Record<string, LrDipCompensationOffer & { trace_sig?: string }>;
@@ -273,6 +274,8 @@ export interface DspInstructionRow {
   value: string;
   notes: string;
   confirmed: boolean;
+  change_status?: "unchanged" | "adjusted" | "added" | "removed" | null;
+  prev_value?: string | null;
 }
 
 export interface DspInstructionCard {
@@ -280,6 +283,7 @@ export interface DspInstructionCard {
   subtitle: string;
   mode: string;
   warning_banner: string | null;
+  budget_summary?: string | null;
   rows: DspInstructionRow[];
   copy_text: string;
 }
@@ -339,6 +343,11 @@ export interface PeqBand {
   role: string;
   notes: string;
   pass_number?: number | null;
+  band_index?: number | null;
+  change_status?: "unchanged" | "adjusted" | "added" | "removed" | null;
+  prev_freq_hz?: number | null;
+  prev_gain_db?: number | null;
+  prev_q?: number | null;
 }
 
 export interface ChannelHeadroomAudit {
@@ -373,8 +382,13 @@ export interface SolveEqResponse {
   null_masks: NullMaskZone[];
   reflection_spikes: ReflectionSpikeMarker[];
   bands: PeqBand[];
+  removed_bands?: PeqBand[];
   dsp_card: DspInstructionCard;
   session: TuningSession;
+  max_bands_budget?: number;
+  rms_before_db?: number | null;
+  rms_after_db?: number | null;
+  refined_in_place?: boolean;
   traces_averaged: number;
   limiting_channel_id?: string | null;
   limiting_channel_label?: string | null;
@@ -906,6 +920,7 @@ export const api = {
       dsp_mode: DspMode;
       input_device: string | null;
       output_device: string | null;
+      max_peq_bands_per_channel?: number | null;
       channels?: ChannelConfig[];
     }
   ) =>
@@ -1198,9 +1213,11 @@ export const api = {
       channel_id: string;
       target_curve_id?: string;
       max_boost_db?: number;
+      max_bands?: number;
       higher_accuracy?: boolean;
       power_averages?: number;
       use_weakest_speaker_leveling?: boolean;
+      refine_in_place?: boolean;
       append_refinement?: boolean;
     }
   ) =>
@@ -1213,9 +1230,11 @@ export const api = {
     payload: {
       target_curve_id?: string;
       max_boost_db?: number;
+      max_bands?: number;
       higher_accuracy?: boolean;
       power_averages?: number;
       use_weakest_speaker_leveling?: boolean;
+      refine_in_place?: boolean;
       append_refinement?: boolean;
     }
   ) =>
