@@ -100,8 +100,8 @@ export function App() {
   useEffect(() => {
     let mounted = true;
     let inFlight: AbortController | null = null;
-    const id = window.setInterval(() => {
-      if (document.hidden || hasActiveCaptureRequests()) return;
+    const checkNow = () => {
+      if (!mounted || document.hidden || hasActiveCaptureRequests()) return;
       inFlight?.abort();
       const controller = new AbortController();
       inFlight = controller;
@@ -117,10 +117,13 @@ export function App() {
             setRewStatus((prev) => (prev ? { ...prev, api_reachable: false } : prev));
           }
         });
-    }, 12000);
+    };
+    const id = window.setInterval(checkNow, 4000);
+    window.addEventListener("focus", checkNow);
     return () => {
       mounted = false;
       window.clearInterval(id);
+      window.removeEventListener("focus", checkNow);
       inFlight?.abort();
     };
   }, []);
@@ -624,6 +627,9 @@ export function App() {
             <Step8PhaseAlignment
               session={activeSession}
               useMock={useMock}
+              rewStatus={rewStatus}
+              onRewStatusChange={setRewStatus}
+              onGoToSetup={() => requestStepNavigation(1, "enter")}
               onSessionUpdate={handleSessionUpdate}
               onNext={() => requestStepNavigation(9, "complete")}
             />

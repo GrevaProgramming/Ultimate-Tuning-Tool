@@ -8,8 +8,10 @@ import ctypes.wintypes
 import os
 import re
 import sys
+import threading
 import time
-from typing import Callable, Optional, Protocol
+from contextlib import asynccontextmanager
+from typing import Any, AsyncIterator, Callable, Optional, Protocol
 
 from backend.audio.generator import SignalType, TestSignalPlayer
 from backend.config import AppConfig, TriggerMode
@@ -34,6 +36,45 @@ _SW_MINIMIZE = 6
 _SW_SHOWMINNOACTIVE = 7
 _SW_RESTORE = 9
 
+
+class RewBusyError(RuntimeError):
+    """Raised when a second REW capture is requested while one is still running."""
+
+
+_CAPTURE_LOCKS: dict[int, asyncio.Lock] = {}
+
+
+@asynccontextmanager
+async def _capture_guard() -> AsyncIterator[None]:
+    """Serialize REW-driving captures: reject (not queue) a duplicate while one is in flight."""
+    loop_key = id(asyncio.get_running_loop())
+    lock = _CAPTURE_LOCKS.setdefault(loop_key, asyncio.Lock())
+    if lock.locked():
+        raise RewBusyError(
+            "Another REW measurement is still running — wait for it to finish, then try again."
+        )
+    async with lock:
+        yield
+
+
+def _run_bounded(fn: Callable[[], Any], timeout_s: float, default: Any) -> Any:
+    """Run a possibly-hanging UIA call on a daemon thread so a stuck Java window can't stall a sweep."""
+    box: list[Any] = [default]
+
+    def _work() -> None:
+        try:
+            box[0] = fn()
+        except Exception:
+            box[0] = default
+
+    th = threading.Thread(target=_work, daemon=True)
+    th.start()
+    th.join(max(0.05, float(timeout_s)))
+    if th.is_alive():
+        record_event("rew_bridge", "uia_call_timeout", {"timeout_s": timeout_s}, level="WARN")
+        return default
+    return box[0]
+
 _UPDATE_DIALOG_NEEDLES = (
     "update available",
     "new version",
@@ -56,20 +97,81 @@ _LEVEL_WARNING_DIALOG_NEEDLES = (
     "message",
     "warning",
 )
-_OTHER_BLOCKING_DIALOG_NEEDLES = (
+_DEVICE_CHANGE_DIALOG_NEEDLES = (
     "audio device list has changed",
+    "audio devices changed",
+    "new audio device",
+    "device list has changed",
+    "soundcard",
+)
+_ERROR_DIALOG_NEEDLES = (
+    "error",
+    "failed",
+    "unable to",
+    "cannot ",
+    "unavailable",
+    "line unavailable",
+    "timing reference",
+    "no timing",
+    "exception",
+    "problem",
+    "alert",
+    "notice",
+    "invalid",
+    "calibration",
+    "overload",
+    "timeout",
+    "not found",
+    "not connected",
+    "in use",
+    "busy",
+    "sample rate",
+    "confirm",
+    "information",
+)
+_OTHER_BLOCKING_DIALOG_NEEDLES = (
     "previous measurements found",
     "mic cal error",
+)
+_KNOWN_OPERATIONAL_WINDOW_NEEDLES = (
+    "make a measurement",
+    "measuring",
+    "rta",
+    "spectrum",
+    "generator",
+    "signal generator",
+    "preferences",
+    "eq",
+    "spl meter",
+    "scope",
+    "overlays",
+    "level meters",
 )
 _BLOCKING_DIALOG_NEEDLES = (
     _UPDATE_DIALOG_NEEDLES
     + _SPL_CAL_NEEDLES
+    + _DEVICE_CHANGE_DIALOG_NEEDLES
     + _LEVEL_WARNING_DIALOG_NEEDLES
+    + _ERROR_DIALOG_NEEDLES
     + _OTHER_BLOCKING_DIALOG_NEEDLES
 )
 
 
-def _is_blocking_dialog_title(title: str) -> bool:
+def _get_window_class_name(hwnd: int) -> str:
+    if os.name != "nt" or not hwnd:
+        return ""
+    try:
+        user32 = ctypes.windll.user32
+        if not hasattr(user32, "GetClassNameW"):
+            return ""
+        buf = ctypes.create_unicode_buffer(128)
+        n = int(user32.GetClassNameW(hwnd, buf, 128))
+        return str(buf.value[:n]) if n > 0 else ""
+    except Exception:
+        return ""
+
+
+def _is_blocking_dialog_title(title: str, class_name: str = "") -> bool:
     low = (title or "").strip().lower()
     if not low:
         return False
@@ -79,7 +181,11 @@ def _is_blocking_dialog_title(title: str) -> bool:
         return True
     if "room eq wizard" in low or re.search(r"\brew\s+v\d", low):
         return False
-    return any(needle in low for needle in _BLOCKING_DIALOG_NEEDLES)
+    if any(needle in low for needle in _BLOCKING_DIALOG_NEEDLES):
+        return True
+    if class_name in ("SunAwtDialog", "#32770") and not any(op in low for op in _KNOWN_OPERATIONAL_WINDOW_NEEDLES):
+        return True
+    return False
 
 
 class SweepTriggerBackend(Protocol):
@@ -390,6 +496,13 @@ def _ensure_foreground(hwnd: int, attempts: int = 4) -> bool:
         if _focus_hwnd(hwnd) or int(user32.GetForegroundWindow()) == hwnd:
             return True
         _press_key(_VK_F24)  # harmless input event that lifts Windows' foreground lock
+        try:
+            if hasattr(user32, "AllowSetForegroundWindow"):
+                user32.AllowSetForegroundWindow(-1)
+            if hasattr(user32, "SwitchToThisWindow"):
+                user32.SwitchToThisWindow(hwnd, True)
+        except Exception:
+            pass
         time.sleep(0.12)
     return int(user32.GetForegroundWindow()) == hwnd
 
@@ -474,6 +587,16 @@ class WindowsUiaSweepTrigger:
         return rew_hwnd, rew_pids
 
     def _try_pywinauto_invoke(self, pid: int, title_regex: str, button_titles: tuple[str, ...]) -> bool:
+        """Best-effort UIA control invoke via pywinauto, bounded so a busy Java window can't stall sweeps."""
+        return bool(
+            _run_bounded(
+                lambda: self._pywinauto_invoke_impl(pid, title_regex, button_titles),
+                timeout_s=3.0,
+                default=False,
+            )
+        )
+
+    def _pywinauto_invoke_impl(self, pid: int, title_regex: str, button_titles: tuple[str, ...]) -> bool:
         """Best-effort UIA control invoke via pywinauto, scoped to REW's PID."""
         try:
             if getattr(sys, "frozen", False):
@@ -526,6 +649,16 @@ class WindowsUiaSweepTrigger:
         return False
 
     def _try_dismiss_dialog_buttons(self, pid: int, title: str, button_titles: tuple[str, ...]) -> bool:
+        """Click a safe dismiss button via UIA on REW's PID, bounded against hung Java windows."""
+        return bool(
+            _run_bounded(
+                lambda: self._dismiss_dialog_buttons_impl(pid, title, button_titles),
+                timeout_s=3.0,
+                default=False,
+            )
+        )
+
+    def _dismiss_dialog_buttons_impl(self, pid: int, title: str, button_titles: tuple[str, ...]) -> bool:
         """Click an exact safe dismiss button (e.g. Later/No/Skip/Cancel/Close) via UIA on REW's PID."""
         import re
 
@@ -561,13 +694,15 @@ class WindowsUiaSweepTrigger:
         enum_fn: Optional[Callable[[], list[tuple[int, int, str]]]] = None,
         click_fn: Optional[Callable[[int, str, tuple[str, ...]], bool]] = None,
         accept_key_fn: Optional[Callable[[int], None]] = None,
+        class_name_fn: Optional[Callable[[int], str]] = None,
     ) -> int:
-        """Close non-sweep modal REW popups (update, SPL cal, SNR/headroom, device) scoped to REW PIDs."""
+        """Close non-sweep modal REW popups (update, SPL cal, device change, errors, SNR/headroom) scoped to REW PIDs."""
         if os.name != "nt":
             return 0
         user32 = ctypes.windll.user32
         _rew_hwnd, rew_pids, windows = _discover_rew_windows(enum_fn=enum_fn)
         dismiss_click = click_fn or self._try_dismiss_dialog_buttons
+        get_cls = class_name_fn or _get_window_class_name
 
         def _accept_enter(target_hwnd: int) -> None:
             if accept_key_fn is not None:
@@ -577,6 +712,14 @@ class WindowsUiaSweepTrigger:
                 time.sleep(0.05)
                 _press_key(_VK_RETURN)
 
+        def _wm_close_if_still_open(target_hwnd: int) -> bool:
+            if accept_key_fn is None and hasattr(user32, "IsWindowVisible") and bool(user32.IsWindowVisible(target_hwnd)):
+                time.sleep(0.08)
+                if bool(user32.IsWindowVisible(target_hwnd)) and hasattr(user32, "PostMessageW"):
+                    user32.PostMessageW(target_hwnd, _WM_CLOSE, 0, 0)
+                    return True
+            return False
+
         closed = 0
         for hwnd, pid, title in windows:
             if _rew_hwnd and hwnd == _rew_hwnd:
@@ -584,7 +727,8 @@ class WindowsUiaSweepTrigger:
             if rew_pids and pid not in rew_pids:
                 continue
             low = (title or "").lower()
-            if not _is_blocking_dialog_title(title):
+            cls_name = get_cls(hwnd)
+            if not _is_blocking_dialog_title(title, cls_name):
                 continue
 
             if any(k in low for k in _UPDATE_DIALOG_NEEDLES):
@@ -596,6 +740,21 @@ class WindowsUiaSweepTrigger:
                     "rew_bridge",
                     "dialog_dismissed",
                     {"title": title, "kind": "update", "method": "uia" if used_uia else "wm_close"},
+                )
+                closed += 1
+                continue
+
+            if any(k in low for k in _DEVICE_CHANGE_DIALOG_NEEDLES):
+                # Java Swing device-list prompt ignores WM_CLOSE; confirm Yes/OK/Reload or Enter first.
+                used_uia = dismiss_click(pid, title, ("Yes", "OK", "Reload", "Continue"))
+                method = "uia"
+                if not used_uia:
+                    _accept_enter(hwnd)
+                    method = "enter+wm_close" if _wm_close_if_still_open(hwnd) else "enter"
+                record_event(
+                    "rew_bridge",
+                    "dialog_dismissed",
+                    {"title": title, "kind": "device_change", "method": method},
                 )
                 closed += 1
                 continue
@@ -630,13 +789,37 @@ class WindowsUiaSweepTrigger:
                 closed += 1
                 continue
 
-            used_uia = dismiss_click(pid, title, ("OK", "Close"))
+            if any(k in low for k in _ERROR_DIALOG_NEEDLES):
+                cleaned = " ".join(title.split()).strip()
+                if cleaned and cleaned not in self.last_dismissed_warnings:
+                    self.last_dismissed_warnings.append(cleaned)
+                used_uia = dismiss_click(pid, title, ("OK", "Continue", "Close", "Yes", "Dismiss", "Cancel"))
+                method = "uia"
+                if not used_uia:
+                    _accept_enter(hwnd)
+                    method = "enter+wm_close" if _wm_close_if_still_open(hwnd) else "enter"
+                record_event(
+                    "rew_bridge",
+                    "dialog_dismissed",
+                    {"title": cleaned or title, "kind": "error_dialog", "method": method},
+                )
+                closed += 1
+                continue
+
+            cleaned = " ".join(title.split()).strip()
+            if cls_name in ("SunAwtDialog", "#32770") and cleaned and cleaned not in self.last_dismissed_warnings:
+                self.last_dismissed_warnings.append(cleaned)
+            used_uia = dismiss_click(pid, title, ("OK", "Close", "Yes", "Continue"))
+            method = "uia"
             if not used_uia:
-                user32.PostMessageW(hwnd, _WM_CLOSE, 0, 0)
+                _accept_enter(hwnd)
+                method = "enter+wm_close" if _wm_close_if_still_open(hwnd) else "enter"
+                if not used_uia and hasattr(user32, "PostMessageW") and accept_key_fn is None and method == "enter":
+                    pass
             record_event(
                 "rew_bridge",
                 "dialog_dismissed",
-                {"title": title, "kind": "other_blocker", "method": "uia" if used_uia else "wm_close"},
+                {"title": cleaned or title, "kind": "unknown_modal" if cls_name in ("SunAwtDialog", "#32770") else "other_blocker", "method": method},
             )
             closed += 1
         return closed
@@ -645,7 +828,9 @@ class WindowsUiaSweepTrigger:
         if os.name != "nt":
             raise RuntimeError("WindowsUiaSweepTrigger is only supported on Windows.")
 
+        caller_hwnd = self._get_foreground_hwnd()
         rew_hwnd_to_minimize: Optional[int] = None
+        brought_rew_forward = False
         try:
             if self.dismiss_blocking_dialogs():
                 time.sleep(0.12)
@@ -658,17 +843,40 @@ class WindowsUiaSweepTrigger:
             measure_hwnd = _find_measure_window(rew_pids, rew_hwnd, known_before, timeout_s=0.06)
 
             if measure_hwnd is None:
-                # Strictly non-activating UIA button invocation on REW's main window, with SW_SHOWNOACTIVATE fallback if iconic.
-                self._invoke_with_minimized_fallback(
+                # Try strictly non-activating UIA first; Java Swing without Access Bridge falls back to Ctrl+M.
+                uia_opened = self._invoke_with_minimized_fallback(
                     rew_pid, "(?i).*(rew|room eq wizard).*", ("Measure",), rew_hwnd
                 )
-                poll_deadline = time.monotonic() + max(self.post_open_delay_s, 1.5)
+                poll_deadline = time.monotonic() + (max(self.post_open_delay_s, 1.5) if uia_opened else 0.25)
                 while time.monotonic() < poll_deadline:
                     if self.dismiss_blocking_dialogs():
-                        time.sleep(0.10)
-                    measure_hwnd = _find_measure_window(rew_pids, rew_hwnd, known_before, timeout_s=0.10)
+                        time.sleep(0.08)
+                    measure_hwnd = _find_measure_window(rew_pids, rew_hwnd, known_before, timeout_s=0.08)
                     if measure_hwnd is not None:
                         break
+
+                if measure_hwnd is None:
+                    if not _ensure_foreground(rew_hwnd):
+                        record_event(
+                            "rew_bridge",
+                            "free_trigger_failed",
+                            {"step": "focus_main", "was_minimized": was_iconic},
+                            level="ERROR",
+                        )
+                        raise RuntimeError(
+                            "UTT could not bring REW forward to start the sweep (Windows blocked the focus change). "
+                            "Click once on the REW window, then press Re-Sweep."
+                        )
+                    brought_rew_forward = True
+                    time.sleep(0.08)
+                    _press_combo(_VK_CONTROL, _VK_M)
+                    hk_deadline = time.monotonic() + max(self.post_open_delay_s, 1.8)
+                    while time.monotonic() < hk_deadline:
+                        if self.dismiss_blocking_dialogs():
+                            time.sleep(0.08)
+                        measure_hwnd = _find_measure_window(rew_pids, rew_hwnd, known_before, timeout_s=0.08)
+                        if measure_hwnd is not None:
+                            break
 
             record_event(
                 "rew_bridge",
@@ -677,13 +885,14 @@ class WindowsUiaSweepTrigger:
                     "was_minimized": was_iconic,
                     "measure_window_found": measure_hwnd is not None,
                     "measure_window_title": _window_title(measure_hwnd) if measure_hwnd else None,
+                    "used_hotkey_fallback": brought_rew_forward,
                 },
             )
 
             if measure_hwnd is None:
                 raise RuntimeError(
-                    "Could not open REW's 'Make a measurement' dialog cleanly in the background. "
-                    "Click 'Measure' once inside REW, then click Re-Sweep."
+                    "Could not open REW's 'Make a measurement' dialog automatically. "
+                    "Click 'Measure' once inside REW, verify settings, then click Re-Sweep."
                 )
 
             invoked = self._invoke_with_minimized_fallback(
@@ -693,29 +902,43 @@ class WindowsUiaSweepTrigger:
                 measure_hwnd,
             )
             if not invoked:
-                record_event(
-                    "rew_bridge",
-                    "free_trigger_failed",
-                    {"step": "uia_invoke_start", "measure_window_found": True},
-                    level="ERROR",
-                )
-                raise RuntimeError(
-                    "UTT could not trigger REW's Start button silently in the background. "
-                    "Verify REW's Measure dialog is not blocked by an open popup."
-                )
-
-            time.sleep(0.12)
-            self.dismiss_blocking_dialogs()
+                if not _ensure_foreground(measure_hwnd):
+                    record_event(
+                        "rew_bridge",
+                        "free_trigger_failed",
+                        {"step": "focus_measure", "measure_window_found": True},
+                        level="ERROR",
+                    )
+                    raise RuntimeError(
+                        "UTT could not focus REW's Measure window to press Start. "
+                        "Click Start inside REW's Measure window."
+                    )
+                brought_rew_forward = True
+                time.sleep(0.08)
+                _press_combo(_VK_MENU, _VK_S)
+                time.sleep(0.15)
+                self.dismiss_blocking_dialogs()
+                if _find_measure_window(rew_pids, rew_hwnd, known_before, timeout_s=0.06) is not None:
+                    _press_key(_VK_SPACE)
+                    time.sleep(0.12)
+                    self.dismiss_blocking_dialogs()
+            else:
+                time.sleep(0.12)
+                self.dismiss_blocking_dialogs()
         finally:
             if rew_hwnd_to_minimize:
                 _safe_minimize_rew(rew_hwnd_to_minimize)
+            if brought_rew_forward:
+                self._restore_foreground_hwnd(caller_hwnd)
 
     def trigger_rew_rta(self, action: str = "toggle") -> None:
-        """Trigger REW's RTA window via strictly non-activating UIA InvokePattern, keeping REW minimized."""
+        """Trigger REW's RTA window via UIA InvokePattern, falling back to Swing hotkeys if needed."""
         if os.name != "nt":
             raise RuntimeError("WindowsUiaSweepTrigger is only supported on Windows.")
 
+        caller_hwnd = self._get_foreground_hwnd()
         rew_hwnd_to_minimize: Optional[int] = None
+        brought_rew_forward = False
         try:
             self.dismiss_blocking_dialogs()
             rew_hwnd, rew_pids = self._find_rew_context()
@@ -726,21 +949,45 @@ class WindowsUiaSweepTrigger:
                 or _wait_for_pid_window(rew_pids, "spectrum", timeout_s=0.06)
             )
             if rta_hwnd is None:
-                self._invoke_with_minimized_fallback(rew_pid, "(?i).*(rew|room eq wizard).*", ("RTA",), rew_hwnd)
+                uia_rta = self._invoke_with_minimized_fallback(rew_pid, "(?i).*(rew|room eq wizard).*", ("RTA",), rew_hwnd)
                 rta_hwnd = (
-                    _wait_for_pid_window(rew_pids, "rta", timeout_s=self.post_open_delay_s)
+                    _wait_for_pid_window(rew_pids, "rta", timeout_s=(self.post_open_delay_s if uia_rta else 0.25))
                     or _wait_for_pid_window(rew_pids, "spectrum", timeout_s=0.08)
-                    or rew_hwnd
                 )
+                if rta_hwnd is None:
+                    if not _ensure_foreground(rew_hwnd):
+                        raise RuntimeError("UTT could not bring REW forward to open RTA.")
+                    brought_rew_forward = True
+                    time.sleep(0.08)
+                    user32 = ctypes.windll.user32
+                    user32.keybd_event(_VK_CONTROL, 0, 0, 0)
+                    user32.keybd_event(_VK_SHIFT, 0, 0, 0)
+                    user32.keybd_event(_VK_T, 0, 0, 0)
+                    time.sleep(0.03)
+                    user32.keybd_event(_VK_T, 0, _KEYEVENTF_KEYUP, 0)
+                    user32.keybd_event(_VK_SHIFT, 0, _KEYEVENTF_KEYUP, 0)
+                    user32.keybd_event(_VK_CONTROL, 0, _KEYEVENTF_KEYUP, 0)
+                    rta_hwnd = (
+                        _wait_for_pid_window(rew_pids, "rta", timeout_s=max(self.post_open_delay_s, 1.5))
+                        or _wait_for_pid_window(rew_pids, "spectrum", timeout_s=0.08)
+                        or rew_hwnd
+                    )
 
             norm = action.strip().lower()
             btn_titles = ("Save",) if norm == "save" else ("Start", "Stop")
             if self._invoke_with_minimized_fallback(rew_pid, "(?i).*(rta|spectrum).*", btn_titles, rta_hwnd):
                 return
-            raise RuntimeError(f"Could not trigger REW RTA '{norm}' via background UIA InvokePattern.")
+            if not _ensure_foreground(rta_hwnd):
+                raise RuntimeError(f"Could not trigger REW RTA '{norm}' via background UIA or hotkey.")
+            brought_rew_forward = True
+            time.sleep(0.08)
+            _press_combo(_VK_MENU, _VK_S if norm == "save" else _VK_T)
+            time.sleep(0.15)
         finally:
             if rew_hwnd_to_minimize:
                 _safe_minimize_rew(rew_hwnd_to_minimize)
+            if brought_rew_forward:
+                self._restore_foreground_hwnd(caller_hwnd)
 
 
 class SweepCoordinator:
@@ -759,6 +1006,15 @@ class SweepCoordinator:
         self.poll_interval_s = poll_interval_s
 
     async def capture_sweep(
+        self,
+        request: SweepRequest,
+        on_status: Optional[Callable[[str], None]] = None,
+    ) -> tuple[SweepResult, MeasurementBundle]:
+        """Serialized REW sweep capture; a concurrent second request is rejected with RewBusyError."""
+        async with _capture_guard():
+            return await self._capture_sweep_locked(request, on_status)
+
+    async def _capture_sweep_locked(
         self,
         request: SweepRequest,
         on_status: Optional[Callable[[str], None]] = None,
@@ -921,7 +1177,12 @@ class MmmCoordinator:
         self.signal_player = signal_player
         self.uia_trigger = uia_trigger or WindowsUiaSweepTrigger()
 
-    async def capture_mmm(
+    async def capture_mmm(self, *args: Any, **kwargs: Any) -> tuple[SweepResult, MeasurementBundle]:
+        """Serialized MMM capture; a concurrent second request is rejected with RewBusyError."""
+        async with _capture_guard():
+            return await self._capture_mmm_locked(*args, **kwargs)
+
+    async def _capture_mmm_locked(
         self,
         label: str,
         duration_s: float = 8.0,

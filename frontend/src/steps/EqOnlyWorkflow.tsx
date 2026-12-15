@@ -11,11 +11,13 @@ import {
   TuningSession,
 } from "../api/client";
 import { AcousticChart, AcousticChartSeries } from "../components/AcousticChart";
+import { AllHiddenChartPlaceholder, ChannelLegendBar } from "../components/ChannelLegendBar";
 import { DetailFlap } from "../components/Disclosure";
 import { ManualDspCard } from "../components/ManualDspCard";
 import { RewOfflineBanner } from "../components/RewOfflineBanner";
 import { StepShell } from "../components/StepShell";
 import { SweepLevelBanner } from "../components/SweepLevelBanner";
+import { soloChannelInHiddenSet, toggleChannelInHiddenSet } from "../utils/channelVisibility";
 import { Step1HardwareSetup } from "./Step1HardwareSetup";
 
 const COMPARE_COLORS = ["#34d399", "#f59e0b", "#38bdf8", "#a78bfa", "#ff8ca0"];
@@ -62,7 +64,8 @@ export function EqOnlyWorkflow({
   const [mmmTraces, setMmmTraces] = useState<TraceRecord[]>([]);
   const [plotsByCh, setPlotsByCh] = useState<Record<string, TracePlotData>>({});
   const [resultsByCh, setResultsByCh] = useState<Record<string, SolveEqResponse>>({});
-  const [selectedChartCh, setSelectedChartCh] = useState<string>(session.channels[0]?.id || "");
+  const [hiddenChartChannels, setHiddenChartChannels] = useState<Set<string>>(() => new Set());
+  const [focusedChartCh, setFocusedChartCh] = useState<string>(session.channels[0]?.id || "");
   const [showRaw, setShowRaw] = useState<boolean>(true);
   const [showPredicted, setShowPredicted] = useState<boolean>(true);
   const [showTarget, setShowTarget] = useState<boolean>(true);
@@ -122,8 +125,9 @@ export function EqOnlyWorkflow({
     setPlotsByCh({});
     setActiveEq(null);
     setExportMsg(null);
-    setSelectedChartCh((prev) =>
-      prev === "__all__" || session.channels.some((c) => c.id === prev) ? prev : session.channels[0]?.id || ""
+    setHiddenChartChannels(new Set());
+    setFocusedChartCh((prev) =>
+      session.channels.some((c) => c.id === prev) ? prev : session.channels[0]?.id || ""
     );
     void loadTraces();
     api.getTargets().then(setTargets).catch(() => {});
@@ -296,7 +300,13 @@ export function EqOnlyWorkflow({
         max_boost_db: maxBoostDb,
       });
       setResultsByCh((prev) => ({ ...prev, [channelId]: res }));
-      setSelectedChartCh(channelId);
+      setFocusedChartCh(channelId);
+      setHiddenChartChannels((prev) => {
+        if (!prev.has(channelId)) return prev;
+        const next = new Set(prev);
+        next.delete(channelId);
+        return next;
+      });
       setActiveEq(res);
       onSessionUpdate(res.session);
     } catch (ex) {
@@ -336,9 +346,10 @@ export function EqOnlyWorkflow({
         nextResults[item.channel_id] = item;
       }
       setResultsByCh(nextResults);
+      setHiddenChartChannels(new Set());
       if (allRes.results.length > 0) {
         setActiveEq(allRes.results[0]);
-        setSelectedChartCh((prev) => (prev === "__all__" || nextResults[prev] ? prev : allRes.results[0].channel_id));
+        setFocusedChartCh((prev) => (nextResults[prev] ? prev : allRes.results[0].channel_id));
       }
       setStatusMsg(
         hasExistingBands
@@ -764,70 +775,78 @@ export function EqOnlyWorkflow({
       {(() => {
         const chWithData = session.channels.filter((c) => Boolean(resultsByCh[c.id] || plotsByCh[c.id]?.fr));
         if (chWithData.length === 0 && !activeEq) return null;
-        const effectiveSelected =
-          selectedChartCh === "__all__" && chWithData.length >= 2
-            ? "__all__"
-            : chWithData.some((c) => c.id === selectedChartCh)
-            ? selectedChartCh
-            : activeEq?.channel_id || chWithData[0]?.id || "";
-        const selChannel = session.channels.find((c) => c.id === effectiveSelected) || null;
-        const selEq = (selChannel && resultsByCh[selChannel.id]) || (activeEq?.channel_id === selChannel?.id ? activeEq : null);
+        const chWithDataIds = chWithData.map((c) => c.id);
+        const colorById = Object.fromEntries(
+          chWithData.map((c, idx) => [c.id, COMPARE_COLORS[idx % COMPARE_COLORS.length]])
+        );
+        const legendItems = chWithData.map((c) => ({
+          id: c.id,
+          label: c.label,
+          color: colorById[c.id],
+        }));
+        const visibleChs = chWithData.filter((c) => !hiddenChartChannels.has(c.id));
+        const toggleChartChannel = (cid: string) => {
+          setHiddenChartChannels((prev) => {
+            const next = toggleChannelInHiddenSet(prev, cid, chWithDataIds);
+            if (!next.has(cid)) setFocusedChartCh(cid);
+            return next;
+          });
+        };
+        const soloChartChannel = (cid: string) => {
+          setFocusedChartCh(cid);
+          setHiddenChartChannels(soloChannelInHiddenSet(cid, chWithDataIds));
+        };
+
+        const isMultiCompare = visibleChs.length >= 2;
+        const selChannel =
+          visibleChs.length === 1
+            ? visibleChs[0]
+            : session.channels.find((c) => c.id === focusedChartCh) || chWithData[0] || null;
+        const selEq =
+          (selChannel && resultsByCh[selChannel.id]) ||
+          visibleChs.map((c) => resultsByCh[c.id]).find(Boolean) ||
+          activeEq;
         const selPlot = selChannel ? plotsByCh[selChannel.id] : null;
-        const compareSeries: AcousticChartSeries[] =
-          effectiveSelected === "__all__"
-            ? chWithData
-                .map((c, idx): AcousticChartSeries | null => {
-                  const r = resultsByCh[c.id];
-                  const p = plotsByCh[c.id]?.fr;
-                  if (r) {
-                    const useAfter = showPredicted && r.predicted_db.length > 0;
-                    return {
-                      id: c.id,
-                      label: `${c.label} (${useAfter ? "After-EQ" : "Raw"})`,
-                      color: COMPARE_COLORS[idx % COMPARE_COLORS.length],
-                      frequencies_hz: r.frequencies_hz,
-                      magnitude_db: useAfter ? r.predicted_db : r.raw_db,
-                    };
-                  }
-                  if (p && showRaw) {
-                    return {
-                      id: c.id,
-                      label: `${c.label} (Raw)`,
-                      color: COMPARE_COLORS[idx % COMPARE_COLORS.length],
-                      frequencies_hz: p.frequencies_hz,
-                      magnitude_db: p.magnitude_db,
-                    };
-                  }
-                  return null;
-                })
-                .filter((s): s is AcousticChartSeries => s !== null)
-            : [];
-        const refEq = chWithData.map((c) => resultsByCh[c.id]).find(Boolean) || activeEq;
+        const compareSeries: AcousticChartSeries[] = isMultiCompare
+          ? visibleChs
+              .map((c): AcousticChartSeries | null => {
+                const r = resultsByCh[c.id];
+                const p = plotsByCh[c.id]?.fr;
+                if (r) {
+                  const useAfter = showPredicted && r.predicted_db.length > 0;
+                  return {
+                    id: c.id,
+                    label: `${c.label} (${useAfter ? "After-EQ" : "Raw"})`,
+                    color: colorById[c.id],
+                    frequencies_hz: r.frequencies_hz,
+                    magnitude_db: useAfter ? r.predicted_db : r.raw_db,
+                  };
+                }
+                if (p && showRaw) {
+                  return {
+                    id: c.id,
+                    label: `${c.label} (Raw)`,
+                    color: colorById[c.id],
+                    frequencies_hz: p.frequencies_hz,
+                    magnitude_db: p.magnitude_db,
+                  };
+                }
+                return null;
+              })
+              .filter((s): s is AcousticChartSeries => s !== null)
+          : [];
+        const refEq = (selChannel && resultsByCh[selChannel.id]) || chWithData.map((c) => resultsByCh[c.id]).find(Boolean) || activeEq;
 
         return (
           <div style={{ display: "flex", flexDirection: "column", gap: "0.65rem" }}>
             <div className="row" style={{ justifyContent: "space-between", flexWrap: "wrap", gap: "0.45rem" }}>
-              <div className="row" style={{ gap: "0.35rem", flexWrap: "wrap" }}>
-                {session.channels.map((ch) => (
-                  <button
-                    key={`pill-${ch.id}`}
-                    type="button"
-                    className={`btn sm ${effectiveSelected === ch.id ? "primary" : ""}`}
-                    onClick={() => setSelectedChartCh(ch.id)}
-                  >
-                    {ch.label}
-                  </button>
-                ))}
-                {chWithData.length >= 2 && (
-                  <button
-                    type="button"
-                    className={`btn sm ${effectiveSelected === "__all__" ? "primary" : ""}`}
-                    onClick={() => setSelectedChartCh("__all__")}
-                  >
-                    Compare All
-                  </button>
-                )}
-              </div>
+              <ChannelLegendBar
+                items={legendItems}
+                hiddenIds={hiddenChartChannels}
+                onToggle={toggleChartChannel}
+                onSolo={soloChartChannel}
+                onShowAll={() => setHiddenChartChannels(new Set())}
+              />
               <div className="row" style={{ gap: "0.6rem", fontSize: "0.78rem" }}>
                 <label className="row" style={{ gap: "0.25rem", cursor: "pointer" }}>
                   <input type="checkbox" checked={showRaw} onChange={(e) => setShowRaw(e.target.checked)} />
@@ -844,17 +863,25 @@ export function EqOnlyWorkflow({
               </div>
             </div>
 
-            {effectiveSelected === "__all__" && compareSeries.length > 0 ? (
-              <AcousticChart
-                plot={null}
-                mode="fr"
-                series={compareSeries}
-                freqsOverrideHz={refEq?.frequencies_hz}
-                targetDb={refEq?.target_db}
-                showRaw={showRaw}
-                showPredicted={showPredicted}
-                showTarget={showTarget}
+            {chWithData.length > 0 && visibleChs.length === 0 ? (
+              <AllHiddenChartPlaceholder
+                count={chWithData.length}
+                onShowAll={() => setHiddenChartChannels(new Set())}
               />
+            ) : isMultiCompare && compareSeries.length > 0 ? (
+              <>
+                <AcousticChart
+                  plot={null}
+                  mode="fr"
+                  series={compareSeries}
+                  freqsOverrideHz={refEq?.frequencies_hz}
+                  targetDb={refEq?.target_db}
+                  showRaw={showRaw}
+                  showPredicted={showPredicted}
+                  showTarget={showTarget}
+                />
+                {selEq && <ManualDspCard card={selEq.dsp_card} />}
+              </>
             ) : selEq ? (
               <>
                 <AcousticChart

@@ -17,6 +17,21 @@ export interface AcousticChartSeries {
   magnitude_db: number[];
 }
 
+export interface AcousticChartEtcSeries {
+  id: string;
+  label: string;
+  color: string;
+  plot: TracePlotData;
+}
+
+export interface AcousticChartPhaseSeries {
+  id: string;
+  label: string;
+  color: string;
+  frequencies_hz: number[];
+  phase_deg: number[];
+}
+
 interface Props {
   plot: TracePlotData | null;
   mode:
@@ -31,6 +46,8 @@ interface Props {
     | "phase_sum"
     | "pair_targets";
   series?: AcousticChartSeries[];
+  etcSeries?: AcousticChartEtcSeries[];
+  phaseSeries?: AcousticChartPhaseSeries[];
   markerHz?: number;
   targetDb?: number[];
   unshiftedTargetDb?: number[];
@@ -63,6 +80,36 @@ interface Props {
 }
 
 const PAIR_COLORS = ["#f59e0b", "#34d399", "#38bdf8", "#a78bfa", "#ff8ca0"];
+
+function buildWrappedPhaseSegments(
+  freqs: number[],
+  phases: number[],
+  xFn: (f: number) => number,
+  yFn: (deg: number) => number
+): string[] {
+  const segments: string[] = [];
+  let cur: string[] = [];
+  let prevPhase: number | null = null;
+  const n = Math.min(freqs.length, phases.length);
+  for (let i = 0; i < n; i++) {
+    const f = freqs[i];
+    const p = phases[i];
+    if (!Number.isFinite(f) || !Number.isFinite(p) || f < 20 || f > 20000) {
+      if (cur.length >= 2) segments.push(cur.join(" "));
+      cur = [];
+      prevPhase = null;
+      continue;
+    }
+    if (prevPhase !== null && Math.abs(p - prevPhase) > 180) {
+      if (cur.length >= 2) segments.push(cur.join(" "));
+      cur = [];
+    }
+    cur.push(`${xFn(f).toFixed(1)},${yFn(p).toFixed(1)}`);
+    prevPhase = p;
+  }
+  if (cur.length >= 2) segments.push(cur.join(" "));
+  return segments;
+}
 
 function filterAudiblePoints(
   freqs: number[],
@@ -211,6 +258,8 @@ export function AcousticChart({
   plot,
   mode,
   series = [],
+  etcSeries = [],
+  phaseSeries = [],
   markerHz,
   targetDb,
   unshiftedTargetDb,
@@ -250,6 +299,15 @@ export function AcousticChart({
     x: number;
     y: number;
   } | null>(null);
+  const [multiEtcHoverMs, setMultiEtcHoverMs] = useState<number | null>(null);
+  const [phaseSumHover, setPhaseSumHover] = useState<{
+    freq_hz: number;
+    before_db: number;
+    after_db: number;
+    x: number;
+    yBefore: number;
+    yAfter: number;
+  } | null>(null);
 
   const hasEqOverlay = Boolean(freqsOverrideHz?.length && rawOverrideDb?.length);
   const hasTargetOnly = mode === "fr" && Boolean(freqsOverrideHz?.length && targetDb?.length);
@@ -260,7 +318,9 @@ export function AcousticChart({
     (mode === "pair_targets" && Boolean(pairTargets?.pairs?.length)) ||
     (mode === "phase_sum" && Boolean(sumSeries?.freqsHz?.length)) ||
     (mode === "snr" && Boolean(series.length > 0 || plot?.fr || ambientPlot?.fr)) ||
-    (mode === "fr" && series.length > 0);
+    (mode === "fr" && series.length > 0) ||
+    (mode === "impulse" && Boolean(etcSeries.length > 0)) ||
+    (mode === "phase" && Boolean(phaseSeries.length > 0));
 
   if (!plot && !hasEqOverlay && !hasTargetOnly && !hasPhaseDelta && !hasSpecial) {
     return (
@@ -800,18 +860,78 @@ export function AcousticChart({
     );
   }
 
-  if (mode === "phase" && plot?.fr?.phase_deg?.length) {
-    const { frequencies_hz, phase_deg } = plot.fr;
-    const yOf = (deg: number) => H / 2 - (Math.max(-180, Math.min(180, deg)) / 180) * (H / 2 - PAD);
-    const pts = frequencies_hz.map((f, i) => `${xOf(f).toFixed(1)},${yOf(phase_deg[i]).toFixed(1)}`).join(" ");
+  if (mode === "phase" && (phaseSeries.length > 0 || plot?.fr?.phase_deg?.length)) {
+    const activePhaseSeries: AcousticChartPhaseSeries[] =
+      phaseSeries.length > 0
+        ? phaseSeries
+        : plot?.fr?.phase_deg?.length
+        ? [
+            {
+              id: "active",
+              label: "Phase",
+              color: "#38bdf8",
+              frequencies_hz: plot.fr.frequencies_hz,
+              phase_deg: plot.fr.phase_deg,
+            },
+          ]
+        : [];
+    if (activePhaseSeries.length === 0) return null;
+    const yOfDeg = (deg: number) =>
+      PAD_TOP + ((180 - Math.max(-180, Math.min(180, deg))) / 360) * (H - PAD_TOP - PAD_BOTTOM);
+    const degTicks = [180, 90, 0, -90, -180];
+
     return (
       <div className="chart-box">
         <svg viewBox={`0 0 ${W} ${H}`} style={{ width: "100%", height: "auto" }}>
-          <line x1={PAD} y1={H / 2} x2={W - PAD} y2={H / 2} stroke="#262a33" />
-          {freqGrid}
-          <polyline fill="none" stroke="#f5f7fa" strokeWidth="2.0" points={pts} />
-          <text x={PAD} y={18} fill="#e4e8ee" fontSize="11" fontFamily="Cascadia Mono, Consolas, monospace">
-            Phase Trace (-180° to +180°)
+          <defs>
+            <clipPath id={clipId}>
+              <rect x={PAD_LEFT} y={PAD_TOP} width={W - PAD_LEFT - PAD_RIGHT} height={H - PAD_TOP - PAD_BOTTOM} />
+            </clipPath>
+          </defs>
+          {degTicks.map((deg) => (
+            <g key={`deg-${deg}`}>
+              <line
+                x1={PAD_LEFT}
+                y1={yOfDeg(deg)}
+                x2={W - PAD_RIGHT}
+                y2={yOfDeg(deg)}
+                stroke={deg === 0 ? "rgba(255,255,255,0.16)" : "rgba(255,255,255,0.06)"}
+                strokeDasharray={deg === 0 ? undefined : "2 3"}
+              />
+              <text
+                x={PAD_LEFT - 6}
+                y={yOfDeg(deg) + 3}
+                fill="#8b94a3"
+                fontSize="9.5"
+                fontFamily="Cascadia Mono, Consolas, monospace"
+                textAnchor="end"
+              >
+                {deg > 0 ? `+${deg}` : deg}°
+              </text>
+            </g>
+          ))}
+          <line x1={PAD_LEFT} y1={PAD_TOP} x2={PAD_LEFT} y2={H - PAD_BOTTOM} stroke="rgba(255,255,255,0.12)" />
+          {freqGridWide}
+          <g clipPath={`url(#${clipId})`}>
+            {activePhaseSeries.map((s) => {
+              const segs = buildWrappedPhaseSegments(s.frequencies_hz, s.phase_deg, xOfWide, yOfDeg);
+              return segs.map((pts, idx) => (
+                <polyline
+                  key={`${s.id}-seg-${idx}`}
+                  fill="none"
+                  stroke={s.color}
+                  strokeWidth={activePhaseSeries.length === 1 ? "2.1" : "1.8"}
+                  strokeLinecap="round"
+                  strokeLinejoin="round"
+                  points={pts}
+                />
+              ));
+            })}
+          </g>
+          <text x={PAD_LEFT} y={16} fill="#e4e8ee" fontSize="11" fontFamily="Cascadia Mono, Consolas, monospace">
+            {activePhaseSeries.length === 1
+              ? `${activePhaseSeries[0].label} — Phase (-180° to +180°)`
+              : `Phase Alignment Overlay — ${activePhaseSeries.length} Speakers (-180° to +180° · click speaker to isolate)`}
           </text>
         </svg>
       </div>
@@ -840,7 +960,220 @@ export function AcousticChart({
     );
   }
 
-  if (mode === "impulse" && plot?.impulse) {
+  if (mode === "impulse" && (etcSeries.length > 0 || plot?.impulse)) {
+    const activeEtcSeries: AcousticChartEtcSeries[] =
+      etcSeries.length > 0
+        ? etcSeries.filter((s) => Boolean(s.plot?.impulse))
+        : plot?.impulse
+        ? [{ id: "active", label: "Active Speaker", color: "#5ce1e6", plot }]
+        : [];
+    if (activeEtcSeries.length === 0) return null;
+
+    if (activeEtcSeries.length > 1) {
+      const maxMs = 15.0;
+      const xMs = (t: number) =>
+        PAD_LEFT + (Math.max(0, Math.min(maxMs, t)) / maxMs) * (W - PAD_LEFT - PAD_RIGHT);
+      const yDb = (db: number) =>
+        H - PAD_BOTTOM - ((Math.max(-40, Math.min(0, db)) - -40) / 40) * (H - PAD_TOP - PAD_BOTTOM);
+
+      const handleMultiEtcMove = (e: React.MouseEvent<SVGSVGElement>) => {
+        const rect = e.currentTarget.getBoundingClientRect();
+        if (rect.width <= 0) return;
+        const svgX = ((e.clientX - rect.left) / rect.width) * W;
+        const clampedX = Math.max(PAD_LEFT, Math.min(W - PAD_RIGHT, svgX));
+        setMultiEtcHoverMs(((clampedX - PAD_LEFT) / (W - PAD_LEFT - PAD_RIGHT)) * maxMs);
+      };
+
+      const hoverValues =
+        multiEtcHoverMs !== null
+          ? activeEtcSeries.map((s) => {
+              const tArr = s.plot.impulse?.etc_times_ms || [];
+              const dbArr = s.plot.impulse?.etc_db || [];
+              if (!tArr.length || !dbArr.length) return { ...s, db: null as number | null };
+              let bestIdx = 0;
+              let bestDiff = Math.abs(tArr[0] - multiEtcHoverMs);
+              for (let i = 1; i < tArr.length; i++) {
+                const d = Math.abs(tArr[i] - multiEtcHoverMs);
+                if (d < bestDiff) {
+                  bestDiff = d;
+                  bestIdx = i;
+                }
+              }
+              return { ...s, db: dbArr[bestIdx] ?? null };
+            })
+          : [];
+
+      return (
+        <div className="chart-box">
+          <svg
+            viewBox={`0 0 ${W} ${H}`}
+            style={{ width: "100%", height: "auto" }}
+            onMouseMove={handleMultiEtcMove}
+            onMouseLeave={() => setMultiEtcHoverMs(null)}
+          >
+            {[0, -10, -20, -30, -40].map((db) => {
+              const isThresh = db === -10 || db === -20;
+              return (
+                <g key={`metc-y-${db}`}>
+                  <line
+                    x1={PAD_LEFT}
+                    y1={yDb(db)}
+                    x2={W - PAD_RIGHT}
+                    y2={yDb(db)}
+                    stroke={
+                      db === -10
+                        ? "rgba(229, 169, 59, 0.35)"
+                        : isThresh
+                        ? "rgba(148, 163, 184, 0.28)"
+                        : "rgba(255,255,255,0.06)"
+                    }
+                    strokeDasharray={isThresh ? "4 3" : "2 3"}
+                  />
+                  <text
+                    x={PAD_LEFT - 6}
+                    y={yDb(db) + 3}
+                    fill="#8b94a3"
+                    fontSize="9.5"
+                    fontFamily="Cascadia Mono, Consolas, monospace"
+                    textAnchor="end"
+                  >
+                    {db} dB
+                  </text>
+                </g>
+              );
+            })}
+            {[0, 2, 4, 6, 8, 10, 12, 15].map((ms) => (
+              <g key={`metc-x-${ms}`}>
+                <line x1={xMs(ms)} y1={PAD_TOP} x2={xMs(ms)} y2={H - PAD_BOTTOM} stroke="#1b1f26" strokeDasharray="2 3" />
+                <text
+                  x={xMs(ms)}
+                  y={H - 9}
+                  fill="#6c7480"
+                  fontSize="10"
+                  fontFamily="Cascadia Mono, Consolas, monospace"
+                  textAnchor="middle"
+                >
+                  {ms}ms
+                </text>
+              </g>
+            ))}
+            <line x1={PAD_LEFT} y1={PAD_TOP} x2={PAD_LEFT} y2={H - PAD_BOTTOM} stroke="rgba(255,255,255,0.12)" />
+            {activeEtcSeries.map((s) => {
+              const imp = s.plot.impulse;
+              if (!imp?.etc_times_ms?.length || !imp?.etc_db?.length) return null;
+              const pts = imp.etc_times_ms
+                .map((t, i) => `${xMs(t).toFixed(1)},${yDb(imp.etc_db![i]).toFixed(1)}`)
+                .join(" ");
+              return (
+                <polyline
+                  key={`metc-${s.id}`}
+                  fill="none"
+                  stroke={s.color}
+                  strokeWidth="1.9"
+                  strokeLinejoin="round"
+                  points={pts}
+                />
+              );
+            })}
+            {multiEtcHoverMs !== null && (
+              <g pointerEvents="none">
+                <line
+                  x1={xMs(multiEtcHoverMs)}
+                  y1={PAD_TOP}
+                  x2={xMs(multiEtcHoverMs)}
+                  y2={H - PAD_BOTTOM}
+                  stroke="rgba(229, 169, 59, 0.45)"
+                  strokeDasharray="2 2"
+                />
+                {(() => {
+                  const boxW = 216;
+                  const rowH = 13;
+                  const boxH = 20 + hoverValues.length * rowH;
+                  const hx = xMs(multiEtcHoverMs);
+                  const boxX = hx > W - boxW - 24 ? hx - boxW - 8 : hx + 8;
+                  const dCm = Math.round(multiEtcHoverMs * 34.3 * 10) / 10;
+                  const dIn = Math.round((dCm / 2.54) * 10) / 10;
+                  return (
+                    <>
+                      <rect
+                        x={boxX}
+                        y={PAD_TOP + 4}
+                        width={boxW}
+                        height={boxH}
+                        rx={4}
+                        fill="rgba(12, 15, 22, 0.94)"
+                        stroke="rgba(255, 255, 255, 0.18)"
+                      />
+                      <text
+                        x={boxX + 8}
+                        y={PAD_TOP + 17}
+                        fill="#f5f7fa"
+                        fontSize="9"
+                        fontFamily="Cascadia Mono, Consolas, monospace"
+                      >
+                        +{multiEtcHoverMs.toFixed(2)} ms (+{dCm} cm / {dIn}&quot;)
+                      </text>
+                      {hoverValues.map((hv, idx) => (
+                        <text
+                          key={`hv-${hv.id}`}
+                          x={boxX + 8}
+                          y={PAD_TOP + 30 + idx * rowH}
+                          fill={hv.color}
+                          fontSize="8.5"
+                          fontFamily="Cascadia Mono, Consolas, monospace"
+                        >
+                          {hv.label}: {hv.db != null ? `${hv.db.toFixed(1)} dB` : "—"}
+                        </text>
+                      ))}
+                    </>
+                  );
+                })()}
+              </g>
+            )}
+            <text x={PAD_LEFT} y={16} fill="#e4e8ee" fontSize="11" fontFamily="Cascadia Mono, Consolas, monospace">
+              Energy-Time Curve (ETC 0–15 ms) — {activeEtcSeries.length} Speakers Overlaid (click a speaker to isolate)
+            </text>
+          </svg>
+          <div
+            className="row"
+            style={{
+              gap: "0.45rem",
+              flexWrap: "wrap",
+              alignItems: "center",
+              fontSize: "0.73rem",
+              padding: "0.25rem 0.5rem 0.1rem",
+              borderTop: "1px solid rgba(255,255,255,0.06)",
+              marginTop: "0.2rem",
+            }}
+          >
+            {activeEtcSeries.map((s) => {
+              const pk = s.plot.impulse?.peak_time_ms;
+              return (
+                <span
+                  key={`da-${s.id}`}
+                  className="badge"
+                  style={{
+                    borderColor: `${s.color}66`,
+                    background: "rgba(255,255,255,0.04)",
+                    color: "#e4e8ee",
+                    display: "inline-flex",
+                    alignItems: "center",
+                    gap: "0.35rem",
+                  }}
+                >
+                  <span style={{ width: 8, height: 8, borderRadius: "999px", background: s.color, display: "inline-block" }} />
+                  {s.label}: {pk != null ? `${pk.toFixed(2)} ms` : "—"}
+                </span>
+              );
+            })}
+          </div>
+        </div>
+      );
+    }
+
+    const singleItem = activeEtcSeries[0];
+    const singleStroke = singleItem.id !== "active" ? singleItem.color : "#5ce1e6";
+    const singleImp = singleItem.plot.impulse!;
     const {
       times_ms,
       samples,
@@ -851,7 +1184,7 @@ export function AcousticChart({
       etc_times_ms,
       etc_db,
       early_reflections = [],
-    } = plot.impulse;
+    } = singleImp;
     const hasEtc = Boolean(etc_times_ms?.length && etc_db?.length);
 
     if (hasEtc) {
@@ -965,7 +1298,7 @@ export function AcousticChart({
               </g>
             ))}
             <line x1={PAD_LEFT} y1={PAD_TOP} x2={PAD_LEFT} y2={H - PAD_BOTTOM} stroke="rgba(255,255,255,0.12)" />
-            <polyline fill="none" stroke="#5ce1e6" strokeWidth="2.1" strokeLinejoin="round" points={etcPts} />
+            <polyline fill="none" stroke={singleStroke} strokeWidth="2.1" strokeLinejoin="round" points={etcPts} />
             <circle cx={xMs(0)} cy={yDb(0)} r={4} fill="#7ee2b8" stroke="#090a0c" strokeWidth="1.2" />
             {early_reflections.map((rf, idx) => {
               const isHovered = hoveredRefIdx === idx;
@@ -1027,6 +1360,7 @@ export function AcousticChart({
               </g>
             )}
             <text x={PAD_LEFT} y={16} fill="#e4e8ee" fontSize="11" fontFamily="Cascadia Mono, Consolas, monospace">
+              {singleItem.id !== "active" ? `${singleItem.label} · ` : ""}
               Energy-Time Curve (ETC 0–15 ms) | Peak {peak_time_ms.toFixed(2)} ms ({effDistCm} cm / {effDistIn} in) · Pol {polarity}
             </text>
           </svg>
@@ -1221,25 +1555,229 @@ export function AcousticChart({
 
   if (mode === "phase_sum" && sumSeries?.freqsHz?.length) {
     const { freqsHz, beforeDb, afterDb, crossoverHz, gainDb, label } = sumSeries;
-    const allY = [...beforeDb, ...afterDb];
-    const minDb = Math.floor(Math.min(...allY) / 5) * 5;
-    const maxDb = Math.ceil(Math.max(...allY) / 5) * 5 + 2;
-    const spanDb = Math.max(8, maxDb - minDb);
-    const yOf = (db: number) => H - PAD - ((db - minDb) / spanDb) * (H - 2 * PAD);
-    const bPts = freqsHz.map((f, i) => `${xOf(f).toFixed(1)},${yOf(beforeDb[i]).toFixed(1)}`).join(" ");
-    const aPts = freqsHz.map((f, i) => `${xOf(f).toFixed(1)},${yOf(afterDb[i]).toFixed(1)}`).join(" ");
+    const validFreqs = freqsHz.filter((f) => Number.isFinite(f) && f > 0);
+    const fMinRaw = validFreqs.length ? Math.min(...validFreqs) : Math.max(20, crossoverHz / 2.8);
+    const fMaxRaw = validFreqs.length ? Math.max(...validFreqs) : Math.min(20000, crossoverHz * 2.8);
+    const xMinHz = Math.max(20, fMinRaw);
+    const xMaxHz = Math.min(20000, Math.max(xMinHz * 1.2, fMaxRaw));
+    const logMin = Math.log10(xMinHz);
+    const logSpan = Math.max(0.08, Math.log10(xMaxHz) - logMin);
+    const xZoom = (f: number) =>
+      PAD_LEFT + ((Math.log10(Math.max(xMinHz, Math.min(xMaxHz, f))) - logMin) / logSpan) * (W - PAD_LEFT - PAD_RIGHT);
+
+    const tickCandidates = [
+      20, 30, 40, 50, 60, 80, 100, 125, 150, 200, 250, 300, 400, 500, 600, 800, 1000, 1250, 1600, 2000, 2500, 3000,
+      4000, 5000, 6000, 8000, 10000, 12000, 16000, 20000,
+    ].filter((hz) => hz >= xMinHz * 0.99 && hz <= xMaxHz * 1.01);
+    const xTicks: number[] = [];
+    for (const hz of tickCandidates) {
+      const px = xZoom(hz);
+      if (xTicks.length === 0 || px - xZoom(xTicks[xTicks.length - 1]) >= 42) {
+        xTicks.push(hz);
+      }
+    }
+
+    const allY = [...beforeDb, ...afterDb].filter((v) => Number.isFinite(v));
+    const rawMin = allY.length ? Math.min(...allY) : 50;
+    const rawMax = allY.length ? Math.max(...allY) : 75;
+    let minDb = Math.floor((rawMin - 2) / 5) * 5;
+    let maxDb = Math.ceil((rawMax + 2) / 5) * 5;
+    while (maxDb - minDb < 15) {
+      maxDb += 5;
+      if (maxDb - minDb < 15) minDb -= 5;
+    }
+    const spanDb = Math.max(15, maxDb - minDb);
+    const step = spanDb > 35 ? 10 : 5;
+    const yTicks: number[] = [];
+    for (let db = minDb; db <= maxDb; db += step) {
+      yTicks.push(db);
+    }
+    const yOfWide = (db: number) =>
+      H - PAD_BOTTOM - ((db - minDb) / spanDb) * (H - PAD_TOP - PAD_BOTTOM);
+
+    const evalLo = Math.max(xMinHz, crossoverHz * Math.pow(2, -0.25));
+    const evalHi = Math.min(xMaxHz, crossoverHz * Math.pow(2, 0.25));
+    const overlapLines = Math.abs(gainDb) < 0.15;
+    const bPts = freqsHz.map((f, i) => `${xZoom(f).toFixed(1)},${yOfWide(beforeDb[i]).toFixed(1)}`).join(" ");
+    const aPts = freqsHz.map((f, i) => `${xZoom(f).toFixed(1)},${yOfWide(afterDb[i]).toFixed(1)}`).join(" ");
+
+    const handlePhaseSumMove = (e: React.MouseEvent<SVGSVGElement>) => {
+      if (!freqsHz.length) return;
+      const rect = e.currentTarget.getBoundingClientRect();
+      if (rect.width <= 0) return;
+      const svgX = ((e.clientX - rect.left) / rect.width) * W;
+      const clampedX = Math.max(PAD_LEFT, Math.min(W - PAD_RIGHT, svgX));
+      const frac = (clampedX - PAD_LEFT) / (W - PAD_LEFT - PAD_RIGHT);
+      const targetFreq = Math.pow(10, logMin + frac * logSpan);
+      let bestIdx = 0;
+      let bestDiff = Math.abs(freqsHz[0] - targetFreq);
+      for (let i = 1; i < freqsHz.length; i++) {
+        const d = Math.abs(freqsHz[i] - targetFreq);
+        if (d < bestDiff) {
+          bestDiff = d;
+          bestIdx = i;
+        }
+      }
+      const fh = freqsHz[bestIdx];
+      const bd = beforeDb[bestIdx] ?? 0;
+      const ad = afterDb[bestIdx] ?? 0;
+      setPhaseSumHover({
+        freq_hz: fh,
+        before_db: bd,
+        after_db: ad,
+        x: xZoom(fh),
+        yBefore: yOfWide(bd),
+        yAfter: yOfWide(ad),
+      });
+    };
+
+    const gainSummaryText = overlapLines
+      ? "Already in phase — Before & After match (+0.0 dB)"
+      : gainDb > 0
+      ? `+${gainDb.toFixed(1)} dB stronger summation at crossover`
+      : `${gainDb.toFixed(1)} dB change at crossover`;
+
     return (
       <div className="chart-box">
-        <svg viewBox={`0 0 ${W} ${H}`} style={{ width: "100%", height: "auto" }}>
-          {freqGrid}
-          <line x1={xOf(crossoverHz)} y1={PAD} x2={xOf(crossoverHz)} y2={H - PAD} stroke="#e5a93b" strokeDasharray="3 3" />
-          <polyline fill="none" stroke="#ff4d6d" strokeWidth="1.7" strokeDasharray="4 3" points={bPts} />
-          <polyline fill="none" stroke="#f5f7fa" strokeWidth="2.4" points={aPts} />
-          <text x={PAD} y={18} fill="#e4e8ee" fontSize="11" fontFamily="Cascadia Mono, Consolas, monospace">
-            {label} Sum @ {crossoverHz} Hz: Before (Crimson) vs Aligned (White, {gainDb >= 0 ? "+" : ""}
-            {gainDb.toFixed(1)} dB)
+        <svg
+          viewBox={`0 0 ${W} ${H}`}
+          style={{ width: "100%", height: "auto" }}
+          onMouseMove={handlePhaseSumMove}
+          onMouseLeave={() => setPhaseSumHover(null)}
+        >
+          <defs>
+            <clipPath id={clipId}>
+              <rect x={PAD_LEFT} y={PAD_TOP} width={W - PAD_LEFT - PAD_RIGHT} height={H - PAD_TOP - PAD_BOTTOM} />
+            </clipPath>
+          </defs>
+          {renderDbAxis(yTicks, yOfWide)}
+          {xTicks.map((hz) => (
+            <g key={`psx-${hz}`}>
+              <line x1={xZoom(hz)} y1={PAD_TOP} x2={xZoom(hz)} y2={H - PAD_BOTTOM} stroke="#1b1f26" strokeDasharray="2 3" />
+              <text
+                x={xZoom(hz)}
+                y={H - 9}
+                fill="#6c7480"
+                fontSize="10"
+                fontFamily="Cascadia Mono, Consolas, monospace"
+                textAnchor="middle"
+              >
+                {hz >= 1000 ? `${hz / 1000}k` : hz}
+              </text>
+            </g>
+          ))}
+          <g clipPath={`url(#${clipId})`}>
+            {evalHi > evalLo && (
+              <rect
+                x={xZoom(evalLo)}
+                y={PAD_TOP}
+                width={Math.max(4, xZoom(evalHi) - xZoom(evalLo))}
+                height={H - PAD_TOP - PAD_BOTTOM}
+                fill="rgba(229, 169, 59, 0.08)"
+              />
+            )}
+            <line
+              x1={xZoom(crossoverHz)}
+              y1={PAD_TOP}
+              x2={xZoom(crossoverHz)}
+              y2={H - PAD_BOTTOM}
+              stroke="#e5a93b"
+              strokeWidth="1.3"
+              strokeDasharray="4 3"
+            />
+            <polyline fill="none" stroke="#ff5c77" strokeWidth="3.0" strokeLinejoin="round" opacity={0.92} points={bPts} />
+            <polyline
+              fill="none"
+              stroke="#34d399"
+              strokeWidth="2.2"
+              strokeDasharray={overlapLines ? "6 4" : undefined}
+              strokeLinejoin="round"
+              points={aPts}
+            />
+          </g>
+          {phaseSumHover && (
+            <g pointerEvents="none">
+              <line
+                x1={phaseSumHover.x}
+                y1={PAD_TOP}
+                x2={phaseSumHover.x}
+                y2={H - PAD_BOTTOM}
+                stroke="rgba(255,255,255,0.28)"
+                strokeDasharray="2 2"
+              />
+              <circle cx={phaseSumHover.x} cy={phaseSumHover.yBefore} r={4} fill="#ff5c77" stroke="#090a0c" strokeWidth="1.1" />
+              <circle cx={phaseSumHover.x} cy={phaseSumHover.yAfter} r={4} fill="#34d399" stroke="#090a0c" strokeWidth="1.1" />
+              {(() => {
+                const delta = phaseSumHover.after_db - phaseSumHover.before_db;
+                const boxW = 246;
+                const boxH = 22;
+                const boxX = phaseSumHover.x > W - boxW - 24 ? phaseSumHover.x - boxW - 8 : phaseSumHover.x + 8;
+                const boxY = PAD_TOP + 6;
+                return (
+                  <>
+                    <rect
+                      x={boxX}
+                      y={boxY}
+                      width={boxW}
+                      height={boxH}
+                      rx={4}
+                      fill="rgba(12, 15, 22, 0.94)"
+                      stroke="rgba(255, 255, 255, 0.22)"
+                    />
+                    <text
+                      x={boxX + 8}
+                      y={boxY + 14.5}
+                      fill="#f5f7fa"
+                      fontSize="9"
+                      fontFamily="Cascadia Mono, Consolas, monospace"
+                    >
+                      {Math.round(phaseSumHover.freq_hz)} Hz · Bef {phaseSumHover.before_db.toFixed(1)} · Aft {phaseSumHover.after_db.toFixed(1)} dB (Δ {delta >= 0 ? "+" : ""}
+                      {delta.toFixed(1)})
+                    </text>
+                  </>
+                );
+              })()}
+            </g>
+          )}
+          <text x={PAD_LEFT} y={16} fill="#e4e8ee" fontSize="11" fontFamily="Cascadia Mono, Consolas, monospace">
+            {label} Crossover Summation @ {crossoverHz} Hz ({minDb}..{maxDb} dB SPL)
           </text>
         </svg>
+        <div
+          className="row"
+          style={{
+            gap: "0.7rem",
+            flexWrap: "wrap",
+            alignItems: "center",
+            fontSize: "0.73rem",
+            color: "var(--text-muted)",
+            padding: "0.28rem 0.5rem 0.1rem",
+            borderTop: "1px solid rgba(255,255,255,0.06)",
+            marginTop: "0.2rem",
+          }}
+        >
+          <span className="row" style={{ gap: "0.3rem", color: "#ff8ca0" }}>
+            <span style={{ display: "inline-block", width: 14, borderTop: "2.5px solid #ff5c77" }} />
+            Before
+          </span>
+          <span className="row" style={{ gap: "0.3rem", color: "#34d399" }}>
+            <span
+              style={{
+                display: "inline-block",
+                width: 14,
+                borderTop: overlapLines ? "2.2px dashed #34d399" : "2.2px solid #34d399",
+              }}
+            />
+            Aligned{overlapLines ? " (Dashed over Before)" : ""}
+          </span>
+          <span className="row" style={{ gap: "0.3rem", color: "#e5a93b" }}>
+            <span style={{ display: "inline-block", width: 14, borderTop: "1.5px dashed #e5a93b" }} />
+            XO @ {crossoverHz} Hz (±1/4 oct shaded)
+          </span>
+          <span className={`badge ${gainDb >= 0 ? "ok" : "info"}`} style={{ marginLeft: "auto" }}>
+            {gainSummaryText}
+          </span>
+        </div>
       </div>
     );
   }

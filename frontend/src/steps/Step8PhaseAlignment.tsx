@@ -3,6 +3,8 @@ import {
   api,
   ChannelConfig,
   DspInstructionCard,
+  isRewNotRunningError,
+  RewDetectionStatus,
   SnrCheckResult,
   SolvePhaseResponse,
   SubAlignAdviceDto,
@@ -12,15 +14,32 @@ import {
   TuningSession,
 } from "../api/client";
 import { AcousticChart } from "../components/AcousticChart";
+import { AllHiddenChartPlaceholder, ChannelLegendBar } from "../components/ChannelLegendBar";
 import { ChannelMutePrompt, isFastModeEnabled, MutePromptTarget } from "../components/ChannelMutePrompt";
 import { DetailFlap, InfoTip } from "../components/Disclosure";
 import { ManualDspCard } from "../components/ManualDspCard";
+import { RewOfflineBanner } from "../components/RewOfflineBanner";
 import { StepShell } from "../components/StepShell";
 import { SweepLevelBanner } from "../components/SweepLevelBanner";
+import { soloChannelInHiddenSet, toggleChannelInHiddenSet } from "../utils/channelVisibility";
+
+const SPEAKER_COLORS = [
+  "#38bdf8",
+  "#f59e0b",
+  "#34d399",
+  "#a78bfa",
+  "#ff8ca0",
+  "#fb923c",
+  "#2dd4bf",
+  "#facc15",
+];
 
 interface Props {
   session: TuningSession;
   useMock: boolean;
+  rewStatus?: RewDetectionStatus | null;
+  onRewStatusChange?: (status: RewDetectionStatus) => void;
+  onGoToSetup?: () => void;
   onSessionUpdate: (s: TuningSession) => void;
   onNext?: () => void;
 }
@@ -150,11 +169,21 @@ function SubAlignScatterSvg({
   );
 }
 
-export function Step8PhaseAlignment({ session, useMock, onSessionUpdate, onNext }: Props) {
+export function Step8PhaseAlignment({
+  session,
+  useMock,
+  rewStatus,
+  onRewStatusChange,
+  onGoToSetup,
+  onSessionUpdate,
+  onNext,
+}: Props) {
   const [traces, setTraces] = useState<TraceRecord[]>([]);
   const [passCount, setPassCount] = useState<number>(1);
   const [measuringId, setMeasuringId] = useState<string | null>(null);
-  const [selectedPlot, setSelectedPlot] = useState<TracePlotData | null>(null);
+  const [hiddenChannels, setHiddenChannels] = useState<Set<string>>(() => new Set());
+  const [plotsByChannel, setPlotsByChannel] = useState<Record<string, TracePlotData>>({});
+  const [rewOffline, setRewOffline] = useState(false);
 
   // Strict timing reference restriction: only Tweeters (recommended) or Midrange (fallback) — never sub/midbass.
   const validTimingRefs = session.channels.filter(
@@ -170,7 +199,7 @@ export function Step8PhaseAlignment({ session, useMock, onSessionUpdate, onNext 
       : recommendedRef?.id || "";
   const [timingRefId, setTimingRefId] = useState<string>(initialRefId);
 
-  const [snrResult, setSnrResult] = useState<SnrCheckResult | null>(null);
+  const [snrByChannel, setSnrByChannel] = useState<Record<string, SnrCheckResult>>({});
   const [sweepLevelAlert, setSweepLevelAlert] = useState<{
     warning: string;
     action: "turn_up" | "turn_down" | null;
@@ -238,8 +267,53 @@ export function Step8PhaseAlignment({ session, useMock, onSessionUpdate, onNext 
 
   const loadTraces = async () => {
     const all = await api.listTraces(session.session_id);
-    setTraces(all.filter((t) => t.stage === "phase"));
+    const phaseTraces = all.filter((t) => t.stage === "phase");
+    setTraces(phaseTraces);
+
+    const latestByCh = new Map<string, TraceRecord>();
+    for (const tr of phaseTraces) {
+      latestByCh.set(tr.channel_id, tr);
+    }
+
+    const nextSnr: Record<string, SnrCheckResult> = {};
+    for (const [chId, tr] of latestByCh.entries()) {
+      if (tr.snr_passed !== undefined && tr.snr_passed !== null) {
+        nextSnr[chId] = {
+          baseline_available: (tr.snr_margin_db !== null && tr.snr_margin_db !== undefined) || tr.snr_passed === false,
+          passed: Boolean(tr.snr_passed),
+          signal_median_db: 0,
+          ambient_median_db: null,
+          snr_margin_db: tr.snr_margin_db ?? null,
+          min_required_margin_db: 15,
+          eval_band_hz: [80, 12000],
+          warning: tr.snr_passed ? null : tr.snr_warning ?? "SNR LOW — increase volume and re-measure.",
+        };
+      }
+    }
+    setSnrByChannel(nextSnr);
+
+    const entries = await Promise.all(
+      Array.from(latestByCh.entries()).map(async ([chId, tr]) => {
+        try {
+          const p = await api.getTracePlot(session.session_id, tr.trace_id);
+          return [chId, p] as const;
+        } catch {
+          return null;
+        }
+      })
+    );
+    const nextPlots: Record<string, TracePlotData> = {};
+    for (const item of entries) {
+      if (item) nextPlots[item[0]] = item[1];
+    }
+    setPlotsByChannel(nextPlots);
   };
+
+  const channelSig = session.channels.map((c) => c.id).join(",");
+
+  useEffect(() => {
+    setHiddenChannels(new Set());
+  }, [session.session_id, channelSig]);
 
   useEffect(() => {
     loadTraces();
@@ -247,6 +321,7 @@ export function Step8PhaseAlignment({ session, useMock, onSessionUpdate, onNext 
 
   const executeMeasurePhase = async (ch: ChannelConfig) => {
     setErr(null);
+    setRewOffline(false);
     setSweepLevelAlert(null);
     setSafetyWarnings([]);
     setMeasuringId(ch.id);
@@ -259,7 +334,23 @@ export function Step8PhaseAlignment({ session, useMock, onSessionUpdate, onNext 
         level_dbfs: -18,
         use_mock: useMock,
       });
-      setSnrResult(res.snr_check || null);
+      if (res.snr_check) {
+        setSnrByChannel((prev) => ({ ...prev, [ch.id]: res.snr_check! }));
+      } else if (res.sweep_level_warning) {
+        setSnrByChannel((prev) => ({
+          ...prev,
+          [ch.id]: {
+            baseline_available: false,
+            passed: false,
+            signal_median_db: 0,
+            ambient_median_db: null,
+            snr_margin_db: null,
+            min_required_margin_db: 15,
+            eval_band_hz: [80, 12000],
+            warning: res.sweep_level_warning ?? "SNR LOW — increase volume and re-measure.",
+          },
+        }));
+      }
       if (res.sweep_level_warning) {
         setSweepLevelAlert({
           warning: res.sweep_level_warning,
@@ -273,9 +364,14 @@ export function Step8PhaseAlignment({ session, useMock, onSessionUpdate, onNext 
         setSafetyWarnings(["This doesn't look like the selected speaker — check your DSP mutes."]);
       }
       await loadTraces();
-      const plot = await api.getTracePlot(session.session_id, res.trace.trace_id);
-      setSelectedPlot(plot);
+      if (res.trace) {
+        const plot = await api.getTracePlot(session.session_id, res.trace.trace_id);
+        setPlotsByChannel((prev) => ({ ...prev, [ch.id]: plot }));
+      }
     } catch (ex) {
+      if (isRewNotRunningError(ex)) {
+        setRewOffline(true);
+      }
       setErr(ex instanceof Error ? ex.message : String(ex));
     } finally {
       setMeasuringId(null);
@@ -321,6 +417,7 @@ export function Step8PhaseAlignment({ session, useMock, onSessionUpdate, onNext 
 
   const executeSubAlignMeasure = async () => {
     setSubErr(null);
+    setRewOffline(false);
     setSubMeasuring(true);
     try {
       const res = await api.measureSubAlign(session.session_id, {
@@ -340,6 +437,9 @@ export function Step8PhaseAlignment({ session, useMock, onSessionUpdate, onNext 
         setTrialInverted(res.advice.recommended_inverted);
       }
     } catch (ex) {
+      if (isRewNotRunningError(ex)) {
+        setRewOffline(true);
+      }
       setSubErr(ex instanceof Error ? ex.message : String(ex));
     } finally {
       setSubMeasuring(false);
@@ -381,6 +481,27 @@ export function Step8PhaseAlignment({ session, useMock, onSessionUpdate, onNext 
       setSubApplying(false);
     }
   };
+
+  const latestSnr = Object.values(snrByChannel).find((s) => s.warning) || Object.values(snrByChannel)[0] || null;
+  const allPhaseSeries = session.channels.flatMap((ch, idx) => {
+    if (ch.driver_type === "subwoofer") return [];
+    const fr = plotsByChannel[ch.id]?.fr;
+    if (!fr?.phase_deg?.length) return [];
+    return [
+      {
+        id: ch.id,
+        label: ch.label,
+        color: SPEAKER_COLORS[idx % SPEAKER_COLORS.length],
+        frequencies_hz: fr.frequencies_hz,
+        phase_deg: fr.phase_deg,
+      },
+    ];
+  });
+  const allPhaseIds = allPhaseSeries.map((s) => s.id);
+  const visiblePhaseSeries = allPhaseSeries.filter((s) => !hiddenChannels.has(s.id));
+  const toggleChannel = (chId: string) =>
+    setHiddenChannels((prev) => toggleChannelInHiddenSet(prev, chId, allPhaseIds));
+  const soloChannel = (chId: string) => setHiddenChannels(soloChannelInHiddenSet(chId, allPhaseIds));
 
   return (
     <>
@@ -451,8 +572,19 @@ export function Step8PhaseAlignment({ session, useMock, onSessionUpdate, onNext 
           </label>
         </div>
 
+        <RewOfflineBanner
+          visible={rewOffline || (!useMock && Boolean(rewStatus && !rewStatus.api_reachable))}
+          onLaunched={(nextStatus) => {
+            setRewOffline(false);
+            setErr(null);
+            setSubErr(null);
+            onRewStatusChange?.(nextStatus);
+          }}
+          onGoToSetup={onGoToSetup}
+        />
+
         {err && <div className="banner danger">{err}</div>}
-        {!sweepLevelAlert?.warning && snrResult?.warning && <div className="banner warn">{snrResult.warning}</div>}
+        {!sweepLevelAlert?.warning && latestSnr?.warning && <div className="banner warn">{latestSnr.warning}</div>}
         <SweepLevelBanner
           warning={sweepLevelAlert?.warning}
           action={sweepLevelAlert?.action}
@@ -471,18 +603,75 @@ export function Step8PhaseAlignment({ session, useMock, onSessionUpdate, onNext 
         ))}
 
         <div style={{ display: "flex", flexDirection: "column", gap: "0.45rem" }}>
-          {session.channels.map((ch) => {
+          {session.channels.map((ch, idx) => {
             const tr = traces.filter((t) => t.channel_id === ch.id).pop();
             const isSub = ch.driver_type === "subwoofer";
+            const snr = snrByChannel[ch.id];
+            const color = SPEAKER_COLORS[idx % SPEAKER_COLORS.length];
+            const hasPlot = Boolean(plotsByChannel[ch.id]?.fr?.phase_deg?.length);
+            const isHidden = hasPlot && !isSub && hiddenChannels.has(ch.id);
             return (
-              <div key={ch.id} className="ch-row" style={{ opacity: isSub ? 0.72 : 1 }}>
-                <div className="row" style={{ gap: "0.45rem" }}>
-                  <strong>{ch.label}</strong>
+              <div
+                key={ch.id}
+                className="ch-row"
+                style={{
+                  opacity: isSub ? 0.72 : isHidden ? 0.68 : 1,
+                }}
+              >
+                <div className="row" style={{ gap: "0.45rem", flexWrap: "wrap" }}>
+                  {hasPlot && !isSub ? (
+                    <button
+                      type="button"
+                      onClick={() => toggleChannel(ch.id)}
+                      onDoubleClick={() => soloChannel(ch.id)}
+                      title={
+                        isHidden
+                          ? "Click to show this speaker on the phase graph · Double-click to solo"
+                          : "Click to hide this speaker from the phase graph · Double-click to solo"
+                      }
+                      style={{
+                        display: "inline-flex",
+                        alignItems: "center",
+                        gap: "0.45rem",
+                        background: "transparent",
+                        border: "none",
+                        padding: 0,
+                        color: "inherit",
+                        cursor: "pointer",
+                        font: "inherit",
+                      }}
+                    >
+                      <span
+                        style={{
+                          width: 9,
+                          height: 9,
+                          borderRadius: "999px",
+                          background: color,
+                          opacity: isHidden ? 0.35 : 1,
+                          display: "inline-block",
+                          flexShrink: 0,
+                        }}
+                      />
+                      <strong>{ch.label}</strong>
+                    </button>
+                  ) : (
+                    <strong>{ch.label}</strong>
+                  )}
+                  {isHidden && <span className="badge muted">Hidden</span>}
                   <span className="badge muted">
                     {ch.dsp_state.delay_ms.toFixed(2)} ms · {ch.dsp_state.inverted ? "Inverted" : "Normal"}
                   </span>
                   {timingRefId === ch.id && <span className="badge info">Timing Ref (Keep Unmuted)</span>}
                   {!isSub && tr && <span className="badge ok">Measured</span>}
+                  {!isSub && snr && (
+                    !snr.passed ? (
+                      <span className="badge warn" title={snr.warning || "SNR LOW — turn volume up and re-measure"}>
+                        SNR LOW{snr.snr_margin_db != null ? ` (${snr.snr_margin_db >= 0 ? "+" : ""}${snr.snr_margin_db.toFixed(1)} dB)` : ""}
+                      </span>
+                    ) : snr.baseline_available && snr.snr_margin_db != null ? (
+                      <span className="badge ok">SNR +{snr.snr_margin_db.toFixed(1)} dB</span>
+                    ) : null
+                  )}
                 </div>
                 {isSub ? (
                   <span className="badge info">Aligned via Sub-to-Midbass Wizard below ↓</span>
@@ -511,7 +700,29 @@ export function Step8PhaseAlignment({ session, useMock, onSessionUpdate, onNext 
           </button>
         </div>
 
-        {selectedPlot && <AcousticChart plot={selectedPlot} mode="phase" />}
+        {allPhaseSeries.length > 0 && (
+          <div style={{ display: "flex", flexDirection: "column", gap: "0.45rem" }}>
+            {visiblePhaseSeries.length === 0 ? (
+              <AllHiddenChartPlaceholder
+                count={allPhaseSeries.length}
+                onShowAll={() => setHiddenChannels(new Set())}
+              />
+            ) : (
+              <AcousticChart
+                plot={visiblePhaseSeries.length === 1 ? plotsByChannel[visiblePhaseSeries[0].id] ?? null : null}
+                phaseSeries={visiblePhaseSeries}
+                mode="phase"
+              />
+            )}
+            <ChannelLegendBar
+              items={allPhaseSeries}
+              hiddenIds={hiddenChannels}
+              onToggle={toggleChannel}
+              onSolo={soloChannel}
+              onShowAll={() => setHiddenChannels(new Set())}
+            />
+          </div>
+        )}
 
         {phaseReport && (
           <div style={{ display: "flex", flexDirection: "column", gap: "0.75rem" }}>

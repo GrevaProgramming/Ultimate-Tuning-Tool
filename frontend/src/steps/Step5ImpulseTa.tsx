@@ -12,13 +12,26 @@ import {
   TuningSession,
 } from "../api/client";
 import { AcousticChart } from "../components/AcousticChart";
+import { AllHiddenChartPlaceholder, ChannelLegendBar } from "../components/ChannelLegendBar";
 import { ChannelMutePrompt, isFastModeEnabled, MutePromptTarget } from "../components/ChannelMutePrompt";
 import { DetailFlap, InfoTip } from "../components/Disclosure";
 import { ManualDspCard } from "../components/ManualDspCard";
 import { RewOfflineBanner } from "../components/RewOfflineBanner";
 import { StepShell } from "../components/StepShell";
 import { SweepLevelBanner } from "../components/SweepLevelBanner";
+import { soloChannelInHiddenSet, toggleChannelInHiddenSet } from "../utils/channelVisibility";
 import { formatTweeterReflectionDistances } from "../utils/hpfCurveFit";
+
+const SPEAKER_COLORS = [
+  "#38bdf8",
+  "#f59e0b",
+  "#34d399",
+  "#a78bfa",
+  "#ff8ca0",
+  "#fb923c",
+  "#2dd4bf",
+  "#facc15",
+];
 
 interface Props {
   session: TuningSession;
@@ -42,9 +55,9 @@ export function Step5ImpulseTa({
   const [passNum, setPassNum] = useState<1 | 2>(1);
   const [traces, setTraces] = useState<TraceRecord[]>([]);
   const [measuringId, setMeasuringId] = useState<string | null>(null);
-  const [selectedPlot, setSelectedPlot] = useState<TracePlotData | null>(null);
-  const [selectedChannelId, setSelectedChannelId] = useState<string | null>(null);
+  const [hiddenChannels, setHiddenChannels] = useState<Set<string>>(() => new Set());
   const [plotsByChannel, setPlotsByChannel] = useState<Record<string, TracePlotData>>({});
+  const [pass2TweeterPlots, setPass2TweeterPlots] = useState<Record<string, TracePlotData>>({});
   const [rewOfflineErr, setRewOfflineErr] = useState(false);
   const [dspCard, setDspCard] = useState<DspInstructionCard | null>(null);
   const [delayDeltas, setDelayDeltas] = useState<
@@ -66,7 +79,7 @@ export function Step5ImpulseTa({
       : recommendedRef?.id || "";
   const [timingRefId, setTimingRefId] = useState<string>(initialRefId);
 
-  const [snrResult, setSnrResult] = useState<SnrCheckResult | null>(null);
+  const [snrByChannel, setSnrByChannel] = useState<Record<string, SnrCheckResult>>({});
   const [sweepLevelAlert, setSweepLevelAlert] = useState<{
     warning: string;
     action: "turn_up" | "turn_down" | null;
@@ -80,6 +93,7 @@ export function Step5ImpulseTa({
   const [err, setErr] = useState<string | null>(null);
 
   const pass1Solved = Boolean(session.last_ta_solve_sig && session.last_ta_solve_sig["1"]);
+  const pass2Solved = Boolean(session.last_ta_solve_sig && session.last_ta_solve_sig["2"]);
   const timingRefCh = validTimingRefs.find((c) => c.id === timingRefId) || recommendedRef || null;
   const timingRefLabel = timingRefCh ? timingRefCh.label : "Timing Ref Tweeter";
 
@@ -99,32 +113,72 @@ export function Step5ImpulseTa({
     setTraces(lpTraces);
     const stageFilter = passNum === 1 ? "lp_ta_pass1" : "lp_ta_pass2";
     const passLatest = new Map<string, TraceRecord>();
+    const pass2LatestTw = new Map<string, TraceRecord>();
+    const twIds = new Set(session.channels.filter((c) => c.driver_type === "tweeter").map((c) => c.id));
     for (const tr of lpTraces) {
       if (tr.stage === stageFilter) {
         passLatest.set(tr.channel_id, tr);
       }
+      if (tr.stage === "lp_ta_pass2" && twIds.has(tr.channel_id)) {
+        pass2LatestTw.set(tr.channel_id, tr);
+      }
     }
-    const entries = await Promise.all(
-      Array.from(passLatest.entries()).map(async ([chId, tr]) => {
-        try {
-          const p = await api.getTracePlot(session.session_id, tr.trace_id);
-          return [chId, p] as const;
-        } catch {
-          return null;
-        }
-      })
-    );
+    const nextSnr: Record<string, SnrCheckResult> = {};
+    for (const [chId, tr] of passLatest.entries()) {
+      if (tr.snr_passed !== undefined && tr.snr_passed !== null) {
+        nextSnr[chId] = {
+          baseline_available: (tr.snr_margin_db !== null && tr.snr_margin_db !== undefined) || tr.snr_passed === false,
+          passed: Boolean(tr.snr_passed),
+          signal_median_db: 0,
+          ambient_median_db: null,
+          snr_margin_db: tr.snr_margin_db ?? null,
+          min_required_margin_db: 15,
+          eval_band_hz: [80, 12000],
+          warning: tr.snr_passed ? null : tr.snr_warning ?? "SNR LOW — increase volume and re-sweep.",
+        };
+      }
+    }
+    setSnrByChannel(nextSnr);
+
+    const [entries, p2TwEntries] = await Promise.all([
+      Promise.all(
+        Array.from(passLatest.entries()).map(async ([chId, tr]) => {
+          try {
+            const p = await api.getTracePlot(session.session_id, tr.trace_id);
+            return [chId, p] as const;
+          } catch {
+            return null;
+          }
+        })
+      ),
+      Promise.all(
+        Array.from(pass2LatestTw.entries()).map(async ([chId, tr]) => {
+          try {
+            const p = await api.getTracePlot(session.session_id, tr.trace_id);
+            return [chId, p] as const;
+          } catch {
+            return null;
+          }
+        })
+      ),
+    ]);
     const nextPlots: Record<string, TracePlotData> = {};
     for (const item of entries) {
       if (item) nextPlots[item[0]] = item[1];
     }
-    setPlotsByChannel(nextPlots);
-    const firstKey = Object.keys(nextPlots)[0];
-    if (!selectedPlot && firstKey) {
-      setSelectedPlot(nextPlots[firstKey]);
-      setSelectedChannelId(firstKey);
+    const nextP2Tw: Record<string, TracePlotData> = {};
+    for (const item of p2TwEntries) {
+      if (item) nextP2Tw[item[0]] = item[1];
     }
+    setPlotsByChannel(nextPlots);
+    setPass2TweeterPlots(nextP2Tw);
   };
+
+  const channelSig = session.channels.map((c) => c.id).join(",");
+
+  useEffect(() => {
+    setHiddenChannels(new Set());
+  }, [session.session_id, channelSig]);
 
   useEffect(() => {
     loadTraces();
@@ -146,7 +200,23 @@ export function Step5ImpulseTa({
         pass_number: passNum,
         use_mock: useMock,
       });
-      setSnrResult(res.snr_check || null);
+      if (res.snr_check) {
+        setSnrByChannel((prev) => ({ ...prev, [ch.id]: res.snr_check! }));
+      } else if (res.sweep_level_warning) {
+        setSnrByChannel((prev) => ({
+          ...prev,
+          [ch.id]: {
+            baseline_available: false,
+            passed: false,
+            signal_median_db: 0,
+            ambient_median_db: null,
+            snr_margin_db: null,
+            min_required_margin_db: 15,
+            eval_band_hz: [80, 12000],
+            warning: res.sweep_level_warning ?? "SNR LOW — increase volume and re-sweep.",
+          },
+        }));
+      }
       if (res.sweep_level_warning) {
         setSweepLevelAlert({
           warning: res.sweep_level_warning,
@@ -163,9 +233,10 @@ export function Step5ImpulseTa({
       await loadTraces();
       if (res.trace) {
         const plot = await api.getTracePlot(session.session_id, res.trace.trace_id);
-        setSelectedPlot(plot);
-        setSelectedChannelId(ch.id);
         setPlotsByChannel((prev) => ({ ...prev, [ch.id]: plot }));
+        if (passNum === 2 && ch.driver_type === "tweeter") {
+          setPass2TweeterPlots((prev) => ({ ...prev, [ch.id]: plot }));
+        }
       }
     } catch (ex) {
       if (isRewNotRunningError(ex)) {
@@ -242,6 +313,18 @@ export function Step5ImpulseTa({
   };
 
   const stereoPairs = [...new Set(session.channels.filter((c) => c.side === "left").map((c) => c.pair_key))];
+  const latestSnr = Object.values(snrByChannel).find((s) => s.warning) || Object.values(snrByChannel)[0] || null;
+  const allEtcSeries = session.channels.flatMap((ch, idx) => {
+    if (ch.driver_type === "subwoofer" || (ch.driver_type === "midbass" && midbassSkipped)) return [];
+    const plot = plotsByChannel[ch.id];
+    if (!plot?.impulse) return [];
+    return [{ id: ch.id, label: ch.label, color: SPEAKER_COLORS[idx % SPEAKER_COLORS.length], plot }];
+  });
+  const allEtcIds = allEtcSeries.map((s) => s.id);
+  const visibleEtcSeries = allEtcSeries.filter((s) => !hiddenChannels.has(s.id));
+  const toggleChannel = (chId: string) =>
+    setHiddenChannels((prev) => toggleChannelInHiddenSet(prev, chId, allEtcIds));
+  const soloChannel = (chId: string) => setHiddenChannels(soloChannelInHiddenSet(chId, allEtcIds));
 
   return (
     <>
@@ -350,7 +433,7 @@ export function Step5ImpulseTa({
         />
 
         {err && <div className="banner danger">{err}</div>}
-        {!sweepLevelAlert?.warning && snrResult?.warning && <div className="banner warn">{snrResult.warning}</div>}
+        {!sweepLevelAlert?.warning && latestSnr?.warning && <div className="banner warn">{latestSnr.warning}</div>}
         <SweepLevelBanner
           warning={sweepLevelAlert?.warning}
           action={sweepLevelAlert?.action}
@@ -377,7 +460,7 @@ export function Step5ImpulseTa({
         )}
 
         <div style={{ display: "flex", flexDirection: "column", gap: "0.45rem" }}>
-          {session.channels.map((ch) => {
+          {session.channels.map((ch, idx) => {
             const stageFilter = passNum === 1 ? "lp_ta_pass1" : "lp_ta_pass2";
             const tr = traces.filter((t) => t.channel_id === ch.id && t.stage === stageFilter).pop();
             const isSub = ch.driver_type === "subwoofer";
@@ -385,14 +468,58 @@ export function Step5ImpulseTa({
             const isFirstMidbass =
               isMidbass && session.channels.find((c) => c.driver_type === "midbass")?.id === ch.id;
             const dInfo = delayDeltas[ch.id];
+            const snr = snrByChannel[ch.id];
+            const color = SPEAKER_COLORS[idx % SPEAKER_COLORS.length];
+            const hasPlot = Boolean(plotsByChannel[ch.id]?.impulse);
+            const isHidden = hasPlot && !isSub && !(isMidbass && midbassSkipped) && hiddenChannels.has(ch.id);
             return (
               <div
                 key={ch.id}
                 className={`ch-row ${isMidbass && midbassBlurred && !midbassSkipped ? "warn" : ""}`}
-                style={{ opacity: isSub || (isMidbass && midbassSkipped) ? 0.65 : 1 }}
+                style={{
+                  opacity: isSub || (isMidbass && midbassSkipped) ? 0.65 : isHidden ? 0.72 : 1,
+                }}
               >
                 <div className="row" style={{ gap: "0.45rem", flexWrap: "wrap" }}>
-                  <strong>{ch.label}</strong>
+                  {hasPlot && !isSub && !(isMidbass && midbassSkipped) ? (
+                    <button
+                      type="button"
+                      onClick={() => toggleChannel(ch.id)}
+                      onDoubleClick={() => soloChannel(ch.id)}
+                      title={
+                        isHidden
+                          ? "Click to show this speaker on the ETC graph · Double-click to solo"
+                          : "Click to hide this speaker from the ETC graph · Double-click to solo"
+                      }
+                      style={{
+                        display: "inline-flex",
+                        alignItems: "center",
+                        gap: "0.45rem",
+                        background: "transparent",
+                        border: "none",
+                        padding: 0,
+                        color: "inherit",
+                        cursor: "pointer",
+                        font: "inherit",
+                      }}
+                    >
+                      <span
+                        style={{
+                          width: 9,
+                          height: 9,
+                          borderRadius: "999px",
+                          background: color,
+                          opacity: isHidden ? 0.35 : 1,
+                          display: "inline-block",
+                          flexShrink: 0,
+                        }}
+                      />
+                      <strong>{ch.label}</strong>
+                    </button>
+                  ) : (
+                    <strong>{ch.label}</strong>
+                  )}
+                  {isHidden && <span className="badge muted">Hidden</span>}
                   <span className="badge muted">
                     {dInfo
                       ? `Base ${dInfo.before_ms.toFixed(2)} ms · Δ ${dInfo.delta_ms >= 0 ? "+" : ""}${dInfo.delta_ms.toFixed(2)} ms → ${dInfo.after_ms.toFixed(2)} ms`
@@ -405,19 +532,22 @@ export function Step5ImpulseTa({
                   {tr && !isSub && !(isMidbass && midbassSkipped) && (
                     <button
                       type="button"
-                      className={`badge ${selectedChannelId === ch.id ? "info" : "ok"}`}
+                      className={`badge ${isHidden ? "muted" : "ok"}`}
                       style={{ cursor: "pointer", border: "none" }}
-                      title="View this channel's ETC and early reflections"
-                      onClick={() => {
-                        const p = plotsByChannel[ch.id];
-                        if (p) {
-                          setSelectedPlot(p);
-                          setSelectedChannelId(ch.id);
-                        }
-                      }}
+                      title={isHidden ? "Click to show this speaker on the ETC graph" : "Click to show/hide this speaker on the ETC graph"}
+                      onClick={() => toggleChannel(ch.id)}
                     >
                       Peak {tr.peak_time_ms?.toFixed(2) ?? "?"} ms
                     </button>
+                  )}
+                  {snr && !isSub && !(isMidbass && midbassSkipped) && (
+                    !snr.passed ? (
+                      <span className="badge warn" title={snr.warning || "SNR LOW — turn volume up and re-sweep"}>
+                        SNR LOW{snr.snr_margin_db != null ? ` (${snr.snr_margin_db >= 0 ? "+" : ""}${snr.snr_margin_db.toFixed(1)} dB)` : ""}
+                      </span>
+                    ) : snr.baseline_available && snr.snr_margin_db != null ? (
+                      <span className="badge ok">SNR +{snr.snr_margin_db.toFixed(1)} dB</span>
+                    ) : null
                   )}
                 </div>
                 <div className="row" style={{ gap: "0.45rem" }}>
@@ -569,19 +699,51 @@ export function Step5ImpulseTa({
           );
         })()}
 
-        {selectedPlot && <AcousticChart plot={selectedPlot} mode="impulse" />}
+        {allEtcSeries.length > 0 && (
+          <div style={{ display: "flex", flexDirection: "column", gap: "0.45rem" }}>
+            {visibleEtcSeries.length === 0 ? (
+              <AllHiddenChartPlaceholder
+                count={allEtcSeries.length}
+                onShowAll={() => setHiddenChannels(new Set())}
+              />
+            ) : (
+              <AcousticChart
+                plot={visibleEtcSeries.length === 1 ? visibleEtcSeries[0].plot : null}
+                etcSeries={visibleEtcSeries}
+                mode="impulse"
+              />
+            )}
+            <ChannelLegendBar
+              items={allEtcSeries}
+              hiddenIds={hiddenChannels}
+              onToggle={toggleChannel}
+              onSolo={soloChannel}
+              onShowAll={() => setHiddenChannels(new Set())}
+            />
+          </div>
+        )}
 
         {(() => {
-          const leftTw = session.channels.find((c) => c.driver_type === "tweeter" && c.side === "left");
-          const rightTw = session.channels.find((c) => c.driver_type === "tweeter" && c.side === "right");
+          const tweeters = session.channels.filter((c) => c.driver_type === "tweeter");
+          const hasP1 = (cid: string) => traces.some((t) => t.channel_id === cid && t.stage === "lp_ta_pass1");
+          const hasP2 = (cid: string) => traces.some((t) => t.channel_id === cid && t.stage === "lp_ta_pass2");
+          const bothPassesComplete =
+            pass1Solved &&
+            pass2Solved &&
+            tweeters.length > 0 &&
+            tweeters.every((tw) => hasP1(tw.id) && hasP2(tw.id));
+          if (!bothPassesComplete) return null;
+
+          const leftTw = tweeters.find((c) => c.side === "left");
+          const rightTw = tweeters.find((c) => c.side === "right");
           const leftDists = leftTw
-            ? formatTweeterReflectionDistances(plotsByChannel[leftTw.id]?.impulse?.early_reflections)
+            ? formatTweeterReflectionDistances(pass2TweeterPlots[leftTw.id]?.impulse?.early_reflections)
             : [];
           const rightDists = rightTw
-            ? formatTweeterReflectionDistances(plotsByChannel[rightTw.id]?.impulse?.early_reflections)
+            ? formatTweeterReflectionDistances(pass2TweeterPlots[rightTw.id]?.impulse?.early_reflections)
             : [];
-          const leftMeasured = Boolean(leftTw && plotsByChannel[leftTw.id]?.impulse);
-          const rightMeasured = Boolean(rightTw && plotsByChannel[rightTw.id]?.impulse);
+          const leftMeasured = Boolean(leftTw && pass2TweeterPlots[leftTw.id]?.impulse);
+          const rightMeasured = Boolean(rightTw && pass2TweeterPlots[rightTw.id]?.impulse);
           if (!leftTw && !rightTw) return null;
 
           return (

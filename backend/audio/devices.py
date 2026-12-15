@@ -2,14 +2,81 @@
 
 from __future__ import annotations
 
+import ctypes
+import ctypes.wintypes
 import math
+import os
 import re
+import threading
 from typing import Any, Optional
 
 import numpy as np
 from pydantic import BaseModel
 
 from backend.session.models import CalibrationFileInfo
+
+_AUDIO_REFRESH_LOCK = threading.Lock()
+_LAST_WINMM_FINGERPRINT: Optional[tuple[tuple[str, ...], tuple[str, ...]]] = None
+
+
+class _WaveInCapsW(ctypes.Structure):
+    _fields_ = [
+        ("wMid", ctypes.wintypes.WORD),
+        ("wPid", ctypes.wintypes.WORD),
+        ("vDriverVersion", ctypes.wintypes.UINT),
+        ("szPname", ctypes.c_wchar * 32),
+        ("dwFormats", ctypes.wintypes.DWORD),
+        ("wChannels", ctypes.wintypes.WORD),
+        ("wReserved1", ctypes.wintypes.WORD),
+    ]
+
+
+class _WaveOutCapsW(ctypes.Structure):
+    _fields_ = [
+        ("wMid", ctypes.wintypes.WORD),
+        ("wPid", ctypes.wintypes.WORD),
+        ("vDriverVersion", ctypes.wintypes.UINT),
+        ("szPname", ctypes.c_wchar * 32),
+        ("dwFormats", ctypes.wintypes.DWORD),
+        ("wChannels", ctypes.wintypes.WORD),
+        ("wReserved1", ctypes.wintypes.WORD),
+        ("dwSupport", ctypes.wintypes.DWORD),
+    ]
+
+
+def _get_windows_audio_fingerprint() -> Optional[tuple[tuple[str, ...], tuple[str, ...]]]:
+    """Snapshot connected audio endpoint names via lightweight WinMM without re-initing PortAudio."""
+    if os.name != "nt":
+        return None
+    try:
+        winmm = ctypes.windll.winmm
+        in_count = int(winmm.waveInGetNumDevs())
+        out_count = int(winmm.waveOutGetNumDevs())
+        ins: list[str] = []
+        outs: list[str] = []
+        for idx in range(max(0, in_count)):
+            caps = _WaveInCapsW()
+            if winmm.waveInGetDevCapsW(idx, ctypes.byref(caps), ctypes.sizeof(caps)) == 0:
+                ins.append(str(caps.szPname).strip())
+        for idx in range(max(0, out_count)):
+            caps = _WaveOutCapsW()
+            if winmm.waveOutGetDevCapsW(idx, ctypes.byref(caps), ctypes.sizeof(caps)) == 0:
+                outs.append(str(caps.szPname).strip())
+        return (tuple(ins), tuple(outs))
+    except Exception:
+        return None
+
+
+def audio_devices_changed() -> bool:
+    """Return True when the OS audio device list differs from the last enumeration."""
+    global _LAST_WINMM_FINGERPRINT
+    fp = _get_windows_audio_fingerprint()
+    if fp is None:
+        return False
+    if _LAST_WINMM_FINGERPRINT is None:
+        _LAST_WINMM_FINGERPRINT = fp
+        return False
+    return fp != _LAST_WINMM_FINGERPRINT
 
 _CALIBRATED_MIC_KEYWORDS: tuple[tuple[str, str], ...] = (
     ("umik-2", "miniDSP UMIK-2"),
@@ -196,21 +263,55 @@ def rank_audio_inputs(inputs: list[AudioDeviceInfo]) -> list[AudioDeviceInfo]:
     return ranked
 
 
-def list_audio_devices() -> dict[str, list[AudioDeviceInfo]]:
-    """Enumerate Windows audio input and output devices via sounddevice."""
+def _dedupe_devices_by_name(devices: list[AudioDeviceInfo], *, default_flag: str) -> list[AudioDeviceInfo]:
+    """Collapse duplicate Windows host-API entries sharing the exact same name, keeping highest-tier first."""
+    kept: list[AudioDeviceInfo] = []
+    idx_by_key: dict[str, int] = {}
+    for dev in devices:
+        key = dev.name.strip().lower()
+        if key not in idx_by_key:
+            idx_by_key[key] = len(kept)
+            kept.append(dev)
+        else:
+            existing_pos = idx_by_key[key]
+            if getattr(dev, default_flag, False) and not getattr(kept[existing_pos], default_flag, False):
+                kept[existing_pos] = kept[existing_pos].model_copy(update={default_flag: True})
+    return kept
+
+
+def list_audio_devices(refresh: bool = False, sd_module: Any = None) -> dict[str, list[AudioDeviceInfo]]:
+    """Enumerate Windows audio input and output devices via sounddevice, optionally forcing hot-plug refresh."""
+    global _LAST_WINMM_FINGERPRINT
     inputs: list[AudioDeviceInfo] = []
     outputs: list[AudioDeviceInfo] = []
-    try:
-        import sounddevice as sd  # type: ignore[import-untyped]
-
-        devices = sd.query_devices()
-        default_in, default_out = sd.default.device
+    with _AUDIO_REFRESH_LOCK:
         try:
-            hostapis = sd.query_hostapis()
+            if sd_module is not None:
+                sd = sd_module
+            else:
+                import sounddevice as sd  # type: ignore[import-untyped]
+
+            if refresh:
+                term_fn = getattr(sd, "_terminate", None)
+                init_fn = getattr(sd, "_initialize", None)
+                if callable(term_fn) and callable(init_fn):
+                    try:
+                        term_fn()
+                    finally:
+                        init_fn()
+
+            devices = sd.query_devices()
+            default_in, default_out = sd.default.device
+            try:
+                hostapis = sd.query_hostapis()
+            except Exception:
+                hostapis = []
         except Exception:
-            hostapis = []
-    except Exception:
-        return {"inputs": inputs, "outputs": outputs}
+            return {"inputs": inputs, "outputs": outputs}
+
+        fp = _get_windows_audio_fingerprint()
+        if fp is not None:
+            _LAST_WINMM_FINGERPRINT = fp
 
     for idx, dev in enumerate(devices):
         name = str(dev.get("name", f"Device {idx}"))
@@ -229,6 +330,7 @@ def list_audio_devices() -> dict[str, list[AudioDeviceInfo]]:
             max_output_channels=max_out,
             default_samplerate=sr,
             hostapi=host_name,
+            driver_tier=classify_driver_tier(name, host_name),
             is_default_input=(idx == default_in),
             is_default_output=(idx == default_out),
         )
@@ -237,8 +339,11 @@ def list_audio_devices() -> dict[str, list[AudioDeviceInfo]]:
         if max_out > 0:
             outputs.append(info)
 
-    inputs = rank_audio_inputs(inputs)
-    outputs.sort(key=lambda d: (classify_driver_tier(d.name, d.hostapi), not d.is_default_output, d.index))
+    inputs = _dedupe_devices_by_name(rank_audio_inputs(inputs), default_flag="is_default_input")
+    if inputs and inputs[0].is_top_recommendation is False and (inputs[0].is_recommended_mic or inputs[0].driver_tier == 0):
+        inputs[0] = inputs[0].model_copy(update={"is_top_recommendation": True})
+    outputs.sort(key=lambda d: (d.driver_tier, not d.is_default_output, d.index))
+    outputs = _dedupe_devices_by_name(outputs, default_flag="is_default_output")
     return {"inputs": inputs, "outputs": outputs}
 
 

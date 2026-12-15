@@ -695,6 +695,18 @@ async def measure_mmm(
         list(safety_rep.warnings) if safety_rep else [],
         sweep_result=None if payload.use_mock else result,
     )
+    if snr_check is not None or sweep_warn:
+        trace = (
+            store.update_trace_metadata(
+                trace.trace_id,
+                snr_passed=(
+                    snr_check.passed if snr_check is not None else (False if sweep_warn else trace.snr_passed)
+                ),
+                snr_margin_db=snr_check.snr_margin_db if snr_check is not None else trace.snr_margin_db,
+                snr_warning=sweep_warn or (snr_check.warning if snr_check is not None else trace.snr_warning),
+            )
+            or trace
+        )
     return MeasureResponse(
         trace=trace,
         measurement_title=label,
@@ -1970,6 +1982,18 @@ async def measure_phase(
         list(safety_rep.warnings) if safety_rep else [],
         sweep_result=None if payload.use_mock else result,
     )
+    if snr_check is not None or sweep_warn:
+        trace = (
+            store.update_trace_metadata(
+                trace.trace_id,
+                snr_passed=(
+                    snr_check.passed if snr_check is not None else (False if sweep_warn else trace.snr_passed)
+                ),
+                snr_margin_db=snr_check.snr_margin_db if snr_check is not None else trace.snr_margin_db,
+                snr_warning=sweep_warn or (snr_check.warning if snr_check is not None else trace.snr_warning),
+            )
+            or trace
+        )
     return MeasureResponse(
         trace=trace,
         measurement_title=label,

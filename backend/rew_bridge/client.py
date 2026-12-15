@@ -946,7 +946,7 @@ class RewApiClient:
 
         # Prefer REW v5.40 /audio/driver first, falling back to /audio if 404/405/empty
         try:
-            drv_resp = await self._get_with_retry("/audio/driver")
+            drv_resp = await self._get_with_retry("/audio/driver", retries=0)
             if drv_resp.status_code == 200 and drv_resp.content:
                 reachable = True
                 try:
@@ -955,11 +955,12 @@ class RewApiClient:
                     txt = (drv_resp.text or "").strip()
                     if txt:
                         driver = txt
-        except Exception:
-            pass
+        except Exception as exc:
+            if is_rew_offline_error(exc):
+                return RewAudioDevicesStatus(reachable=False)
 
         try:
-            resp = await self._get_with_retry("/audio")
+            resp = await self._get_with_retry("/audio", retries=0)
             if resp.status_code == 200 and resp.content:
                 reachable = True
                 data = resp.json()
@@ -972,8 +973,9 @@ class RewApiClient:
                     sr = data.get("sampleRate") or data.get("sampleRateHz")
                     if isinstance(sr, (int, float)) and sr > 0:
                         sample_rate = float(sr)
-        except Exception:
-            pass
+        except Exception as exc:
+            if is_rew_offline_error(exc):
+                return RewAudioDevicesStatus(reachable=False)
 
         if sample_rate is None:
             for sr_path in ("/audio/samplerate", "/audio/sample-rate"):
@@ -996,15 +998,16 @@ class RewApiClient:
         is_asio = bool(driver and "asio" in driver.lower())
         if is_asio:
             try:
-                asio_resp = await self._get_with_retry("/audio/asio/device")
+                asio_resp = await self._get_with_retry("/audio/asio/device", retries=0)
                 if asio_resp.status_code == 200 and asio_resp.content:
                     reachable = True
                     asio_dev = self._extract_device_name(asio_resp.json())
                     if asio_dev:
                         in_dev = in_dev or asio_dev
                         out_dev = out_dev or asio_dev
-            except Exception:
-                pass
+            except Exception as exc:
+                if is_rew_offline_error(exc):
+                    return RewAudioDevicesStatus(reachable=False)
             in_paths: tuple[str, ...] = ("/audio/asio/input-device",)
             out_paths: tuple[str, ...] = ("/audio/asio/output-device",)
         else:
@@ -1015,23 +1018,25 @@ class RewApiClient:
             if in_dev:
                 break
             try:
-                resp = await self._get_with_retry(path)
+                resp = await self._get_with_retry(path, retries=0)
                 if resp.status_code == 200 and resp.content:
                     reachable = True
                     in_dev = self._extract_device_name(resp.json())
-            except Exception:
-                pass
+            except Exception as exc:
+                if is_rew_offline_error(exc):
+                    return RewAudioDevicesStatus(reachable=False)
 
         for path in out_paths:
             if out_dev:
                 break
             try:
-                resp = await self._get_with_retry(path)
+                resp = await self._get_with_retry(path, retries=0)
                 if resp.status_code == 200 and resp.content:
                     reachable = True
                     out_dev = self._extract_device_name(resp.json())
-            except Exception:
-                pass
+            except Exception as exc:
+                if is_rew_offline_error(exc):
+                    return RewAudioDevicesStatus(reachable=False)
 
         if sample_rate is not None:
             self._last_sample_rate_hz = float(sample_rate)
@@ -1218,6 +1223,12 @@ class RewApiClient:
         from backend.audio.devices import audio_device_names_match
 
         cur = await self.get_active_audio_devices()
+        if not cur.reachable:
+            return RewAudioDevicesStatus(
+                reachable=False,
+                sync_warnings=["REW is not running."],
+                detail="REW API is offline",
+            )
         use_asio = bool(cur.driver and "asio" in cur.driver.lower())
         avail_in, avail_out = await self.get_available_audio_devices(is_asio=use_asio)
         matched_in = match_rew_audio_device(input_device, avail_in) or input_device
@@ -1249,6 +1260,13 @@ class RewApiClient:
 
         if not use_asio:
             await self._ensure_java_io_channels_selected()
+
+        if pushed and self._transport is None:
+            try:
+                await self.client.post("/input-levels/command", json={"command": "Stop"})
+            except Exception:
+                pass
+            await asyncio.sleep(0.15)
 
         live_rms, live_peak = await self.probe_live_input_levels()
         level_source: Optional[str] = "rew_api" if (live_rms is not None or live_peak is not None) else None

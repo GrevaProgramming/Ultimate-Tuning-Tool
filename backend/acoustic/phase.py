@@ -378,6 +378,46 @@ def solve_inter_pair_phase(
         sum_after = sum_before
         sum_gain_db = 0.0
 
+    # Display summation curves across ±1.5 octaves around crossover_hz clamped strictly
+    # to the valid measured frequency overlap within [20 Hz, 20 kHz] (never extrapolate).
+    lf_mask = np.isfinite(lf) & (lf > 0.0)
+    if lower_mag_db and len(lower_mag_db) == len(lower_freqs_hz):
+        lf_mask &= np.isfinite(np.asarray(lower_mag_db, dtype=np.float64))
+    uf_mask = np.isfinite(uf) & (uf > 0.0)
+    if upper_mag_db and len(upper_mag_db) == len(upper_freqs_hz):
+        uf_mask &= np.isfinite(np.asarray(upper_mag_db, dtype=np.float64))
+    lf_valid = lf[lf_mask]
+    uf_valid = uf[uf_mask]
+
+    if lf_valid.size > 0 and uf_valid.size > 0:
+        plot_lo = max(20.0, crossover_hz / (2.0 ** 1.5), float(np.min(lf_valid)), float(np.min(uf_valid)))
+        plot_hi = min(20000.0, crossover_hz * (2.0 ** 1.5), float(np.max(lf_valid)), float(np.max(uf_valid)))
+    else:
+        plot_lo, plot_hi = lo, hi
+
+    if plot_hi > plot_lo * 1.15:
+        plot_grid = np.geomspace(plot_lo, plot_hi, 64)
+        plot_p_lo = np.rad2deg(np.interp(plot_grid, lf, lp))
+        plot_p_hi = np.rad2deg(np.interp(plot_grid, uf, up))
+        if lower_mag_db and len(lower_mag_db) == len(lower_freqs_hz):
+            plot_m_lo = 10.0 ** (np.interp(plot_grid, lf, np.asarray(lower_mag_db, dtype=np.float64)) / 20.0)
+        else:
+            plot_m_lo = np.ones_like(plot_grid)
+        if upper_mag_db and len(upper_mag_db) == len(upper_freqs_hz):
+            plot_m_hi = 10.0 ** (np.interp(plot_grid, uf, np.asarray(upper_mag_db, dtype=np.float64)) / 20.0)
+        else:
+            plot_m_hi = np.ones_like(plot_grid)
+        plot_z_lo_before = plot_m_lo * np.exp(1j * np.deg2rad(plot_p_lo))
+        plot_z_hi = plot_m_hi * np.exp(1j * np.deg2rad(plot_p_hi))
+        plot_sum_before = 20.0 * np.log10(np.maximum(np.abs(plot_z_lo_before + plot_z_hi), 1e-6))
+        plot_p_lo_after = plot_p_lo + (180.0 if invert else 0.0) - (360.0 * plot_grid * (delay_ms / 1000.0))
+        plot_z_lo_after = plot_m_lo * np.exp(1j * np.deg2rad(plot_p_lo_after))
+        plot_sum_after = 20.0 * np.log10(np.maximum(np.abs(plot_z_lo_after + plot_z_hi), 1e-6))
+    else:
+        plot_grid = grid
+        plot_sum_before = sum_before
+        plot_sum_after = sum_after
+
     actions: list[str] = []
     if invert:
         actions.append(f"Invert polarity on {lower_label}")
@@ -404,9 +444,9 @@ def solve_inter_pair_phase(
         recommended_delay_tweak_ms=delay_ms,
         target_channel_ids=lower_channel_ids,
         guidance=guidance,
-        sum_freqs_hz=np.round(grid, 2).tolist(),
-        sum_before_db=np.round(sum_before, 2).tolist(),
-        sum_after_db=np.round(sum_after, 2).tolist(),
+        sum_freqs_hz=np.round(plot_grid, 2).tolist(),
+        sum_before_db=np.round(plot_sum_before, 2).tolist(),
+        sum_after_db=np.round(plot_sum_after, 2).tolist(),
         sum_gain_at_xo_db=sum_gain_db,
         geometric_null_detected=geo_null_detected,
         geometric_null_freq_hz=geo_null_freq,

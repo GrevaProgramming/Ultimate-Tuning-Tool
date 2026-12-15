@@ -42,6 +42,7 @@ from backend.acoustic.time_align import (
 )
 from backend.audio.devices import (
     apply_calibration_correction,
+    audio_devices_changed,
     is_wasapi_exclusive_device,
     list_audio_devices,
     parse_calibration_file,
@@ -69,6 +70,7 @@ from backend.dsp_targets.manual_dsp import ManualDspAdapter
 from backend.paths import get_user_data_dir
 from backend.rew_bridge.automation import (
     MmmCoordinator,
+    RewBusyError,
     SweepCoordinator,
     SweepTriggerBackend,
 )
@@ -412,6 +414,8 @@ def raise_rew_http_error(exc: BaseException, fallback_prefix: str) -> NoReturn:
     """Convert REW offline errors into structured 503 responses and other errors into 502."""
     if is_rew_offline_error(exc):
         raise RewOfflineError() from exc
+    if isinstance(exc, RewBusyError):
+        raise HTTPException(status_code=409, detail=str(exc)) from exc
     raise HTTPException(status_code=502, detail=f"{fallback_prefix}: {exc}") from exc
 
 
@@ -1305,8 +1309,14 @@ async def update_gain_staging(
 # ---- Step 1: Hardware, Mic Cal & Topology ----
 
 @router.get("/audio/devices")
-async def get_audio_devices() -> dict[str, Any]:
-    return list_audio_devices()
+async def get_audio_devices(request: Request, refresh: bool = False) -> dict[str, Any]:
+    needs_refresh = bool(refresh or audio_devices_changed())
+    if _has_sim_rew(request) or _get_player(request).is_playing:
+        needs_refresh = False
+    if needs_refresh:
+        with _suspend_mic_meter(request):
+            return await asyncio.to_thread(list_audio_devices, True)
+    return await asyncio.to_thread(list_audio_devices, False)
 
 
 @router.get("/audio/mic-meter")

@@ -5,6 +5,15 @@ All notable changes to **Ultimate Tuning Tool (UTT)** are documented in this fil
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [1.5.1] - 2026-12-15
+
+### Multi-Select Graph Toggles, Persistent SNR Badges & Crossover Summation Overhaul
+- **Multi-Select Speaker Graph Toggles (`channelVisibility.ts`, `ChannelLegendBar.tsx`, `Step2RawSweeps.tsx`, `Step5ImpulseTa.tsx`, `Step7UnsmoothedEq.tsx`, `Step8PhaseAlignment.tsx`, `EqOnlyWorkflow.tsx`):** Replaced single-speaker isolation with multi-select visibility pills across all graph steps (all measured speakers shown by default, single-click toggle ON/OFF, double-click solo, **`Show All`** restore button, **`All speakers hidden — click Show All`** empty state, session/channel reset hygiene, and Y-axis auto-scaling to the currently visible subset).
+- **Persistent Impulse & Phase `SNR LOW` Badges (`routes_phase3.py`, `Step5ImpulseTa.tsx`, `Step8PhaseAlignment.tsx`):** Persisted `snr_passed`, `snr_margin_db`, and `snr_warning` onto Phase (`phase`), MMM (`mmm_eq`), and Impulse (`lp_ta_pass1` / `lp_ta_pass2`) SQLite trace rows and hydrated per-speaker **`SNR LOW`** / **`SNR +X.X dB`** badges across tab navigation.
+- **Pass 1 + Pass 2 Gated `Tweeter Reflections (ADVANCED)` (`Step5ImpulseTa.tsx`):** Gated tweeter boundary reflection guidance on both Pass 1 and Pass 2 completions with strict `lp_ta_pass2` trace sourcing, plus multi-speaker ETC and wrapped phase overlays (`AcousticChart.tsx`).
+- **Zoomed Crossover Phase Summation Displays (`phase.py`, `AcousticChart.tsx`):** Widened crossover summation plots to `±1.5 octaves` clamped strictly to valid measured frequency overlap in `[20 Hz, 20 kHz]`, added zoomed frequency ticks, `>= 15 dB` rounded `dB` Y-axis, distinct Before (`#ff5c77`) and Aligned (`#34d399`, dashed when overlapping) curves, hover crosshair, and plain-English gain readout.
+- **REW Stability, Hot-Plug Audio Refresh & Serialized Sweeps (`devices.py`, `routes_phase2.py`, `client.py`, `automation.py`, `Step1HardwareSetup.tsx`, `Step8PhaseAlignment.tsx`, `App.tsx`):** Deduplicated Windows audio devices preferring WASAPI, added WinMM change-fingerprinted hot-plug refresh + manual Refresh button, faster REW offline detection (`4s` poll + focus re-check + fail-fast HTTP), expanded REW popup/error dismissal, serialized captures rejecting concurrent triggers (`409`), bounded UIA timeouts, and restored Swing hotkey fallback with `RewOfflineBanner` on Step 8.
+
 ## [1.5.0] - 2026-12-09
 
 ### EQ Only Mode, Zero-Foreground REW Automation & Solve EQ Chart Overhaul

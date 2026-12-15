@@ -856,8 +856,10 @@ export const api = {
       body: JSON.stringify(state),
     }),
 
-  getAudioDevices: () =>
-    apiFetch<{ inputs: AudioDeviceInfo[]; outputs: AudioDeviceInfo[] }>("/api/audio/devices"),
+  getAudioDevices: (refresh = false) =>
+    apiFetch<{ inputs: AudioDeviceInfo[]; outputs: AudioDeviceInfo[] }>(
+      refresh ? "/api/audio/devices?refresh=true" : "/api/audio/devices"
+    ),
   getMicMeter: (device?: string | null) =>
     apiFetch<MicMeterReading>(
       device ? `/api/audio/mic-meter?device=${encodeURIComponent(device)}` : "/api/audio/mic-meter"

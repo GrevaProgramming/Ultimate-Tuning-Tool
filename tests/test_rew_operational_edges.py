@@ -2367,3 +2367,209 @@ def test_corrupted_normal_session_auto_heals_car_topology_and_hides_stray_eq_onl
         listed_chs = {t["channel_id"] for t in listed_traces}
         assert "FL_Main" not in listed_chs
         assert {"FL_Midrange", "FL_Tweeter", "Subwoofer"}.issubset(listed_chs)
+
+
+def test_list_audio_devices_deduplicates_prefers_wasapi_and_refreshes_portaudio(monkeypatch):
+    from backend.audio import devices as dev_mod
+
+    calls: list[str] = []
+
+    class _FakeDefault:
+        device = (0, 2)  # MME entries marked as default
+
+    class _FakeSd:
+        default = _FakeDefault()
+
+        @staticmethod
+        def _terminate():
+            calls.append("terminate")
+
+        @staticmethod
+        def _initialize():
+            calls.append("initialize")
+
+        @staticmethod
+        def query_hostapis():
+            return [{"name": "MME"}, {"name": "Windows WASAPI"}]
+
+        @staticmethod
+        def query_devices():
+            return [
+                {"name": "Microphone (UMIK-1)", "max_input_channels": 1, "max_output_channels": 0, "default_samplerate": 48000, "hostapi": 0},
+                {"name": "Microphone (UMIK-1)", "max_input_channels": 1, "max_output_channels": 0, "default_samplerate": 48000, "hostapi": 1},
+                {"name": "Speaker (Realtek(R) Audio)", "max_input_channels": 0, "max_output_channels": 2, "default_samplerate": 48000, "hostapi": 0},
+                {"name": "Speaker (Realtek(R) Audio)", "max_input_channels": 0, "max_output_channels": 2, "default_samplerate": 48000, "hostapi": 1},
+            ]
+
+    res = dev_mod.list_audio_devices(refresh=True, sd_module=_FakeSd)
+    assert calls == ["terminate", "initialize"]
+    assert len(res["inputs"]) == 1
+    assert res["inputs"][0].hostapi == "Windows WASAPI"
+    assert res["inputs"][0].driver_tier == 0
+    assert res["inputs"][0].is_default_input is True
+    assert len(res["outputs"]) == 1
+    assert res["outputs"][0].hostapi == "Windows WASAPI"
+    assert res["outputs"][0].driver_tier == 0
+    assert res["outputs"][0].is_default_output is True
+
+    monkeypatch.setattr(dev_mod, "_LAST_WINMM_FINGERPRINT", (("Mic A",), ("Spk A",)))
+    monkeypatch.setattr(dev_mod, "_get_windows_audio_fingerprint", lambda: (("Mic A", "UMIK-1"), ("Spk A",)))
+    assert dev_mod.audio_devices_changed() is True
+
+
+def test_rew_client_audio_status_and_sync_fail_fast_when_offline():
+    import asyncio
+    from backend.rew_bridge.client import RewApiClient
+
+    hit_paths: list[str] = []
+
+    def _offline_handler(request: httpx.Request) -> httpx.Response:
+        hit_paths.append(request.url.path)
+        raise httpx.ConnectError("connection refused", request=request)
+
+    async def _run():
+        transport = httpx.MockTransport(_offline_handler)
+        async with RewApiClient(base_url="http://127.0.0.1:4735", timeout=1.0, transport=transport) as client:
+            status = await client.get_active_audio_devices()
+            assert status.reachable is False
+            assert hit_paths == ["/audio/driver"]
+
+            hit_paths.clear()
+            synced = await client.sync_audio_devices(input_device="Mic", output_device="Spk")
+            assert synced.reachable is False
+            assert hit_paths == ["/audio/driver"]
+
+    asyncio.run(_run())
+
+
+def test_dismiss_blocking_dialogs_handles_device_change_errors_and_unknown_modals(monkeypatch):
+    from backend.rew_bridge import automation
+
+    monkeypatch.setattr(automation.os, "name", "nt")
+    monkeypatch.setattr(
+        automation,
+        "_discover_rew_windows",
+        lambda enum_fn=None: (
+            100,
+            {55},
+            [
+                (100, 55, "REW V5.40 Beta 152"),
+                (101, 55, "Make a measurement"),
+                (102, 55, "Measuring..."),
+                (103, 55, "RTA 1/48"),
+                (201, 55, "Audio device list has changed"),
+                (202, 55, "No timing reference detected"),
+                (203, 55, "Audio Error: Line Unavailable"),
+                (204, 55, "Unexpected Modal Prompt"),
+            ],
+        ),
+    )
+
+    class _User32:
+        @staticmethod
+        def PostMessageW(*_args):
+            raise AssertionError("WM_CLOSE should not be called directly before Enter/UIA succeeds")
+
+    class _Win:
+        user32 = _User32()
+
+    monkeypatch.setattr(automation.ctypes, "windll", _Win(), raising=False)
+
+    clicked: list[tuple[str, tuple[str, ...]]] = []
+    trig = automation.WindowsUiaSweepTrigger()
+    closed = trig.dismiss_blocking_dialogs(
+        click_fn=lambda _pid, title, btns: (clicked.append((title, btns)) or True),
+        class_name_fn=lambda hwnd: "SunAwtDialog" if hwnd == 204 else "",
+    )
+    assert closed == 4
+    assert [t for t, _ in clicked] == [
+        "Audio device list has changed",
+        "No timing reference detected",
+        "Audio Error: Line Unavailable",
+        "Unexpected Modal Prompt",
+    ]
+    assert clicked[0][1] == ("Yes", "OK", "Reload", "Continue")
+    assert "No timing reference detected" in trig.last_dismissed_warnings
+    assert "Audio Error: Line Unavailable" in trig.last_dismissed_warnings
+    assert "Unexpected Modal Prompt" in trig.last_dismissed_warnings
+
+
+def test_trigger_rew_measure_falls_back_to_hotkeys_when_uia_fails_and_minimizes(monkeypatch):
+    from backend.rew_bridge import automation
+
+    trig = automation.WindowsUiaSweepTrigger(post_open_delay_s=0.05)
+    monkeypatch.setattr(automation.os, "name", "nt")
+    monkeypatch.setattr(trig, "_try_pywinauto_invoke", lambda *_a, **_kw: False)
+    monkeypatch.setattr(trig, "dismiss_blocking_dialogs", lambda: 0)
+    monkeypatch.setattr(trig, "_get_foreground_hwnd", lambda: 9001)
+    monkeypatch.setattr(automation, "_check_uipi_elevation_mismatch", lambda _pid: None)
+    monkeypatch.setattr(automation, "_discover_rew_windows", lambda: (2001, {555}, [(2001, 555, "REW V5.40 Beta 152")]))
+    monkeypatch.setattr(automation, "_enum_visible_windows", lambda: [(2001, 555, "REW V5.40 Beta 152")])
+    monkeypatch.setattr(automation.ctypes.windll.user32, "IsIconic", lambda _h: False, raising=False)
+    monkeypatch.setattr(automation.time, "sleep", lambda _s: None)
+
+    measure_open = {"open": False}
+    fg_focused: list[int] = []
+    combos: list[tuple[int, int]] = []
+    minimized: list[int] = []
+    restored: list[int | None] = []
+
+    monkeypatch.setattr(automation, "_ensure_foreground", lambda hwnd: (fg_focused.append(hwnd) or True))
+
+    def _fake_combo(mod_vk: int, vk: int) -> None:
+        combos.append((mod_vk, vk))
+        if (mod_vk, vk) == (automation._VK_CONTROL, automation._VK_M):
+            measure_open["open"] = True
+        elif (mod_vk, vk) == (automation._VK_MENU, automation._VK_S):
+            measure_open["open"] = False
+
+    monkeypatch.setattr(automation, "_press_combo", _fake_combo)
+    monkeypatch.setattr(automation, "_press_key", lambda _vk: None)
+    monkeypatch.setattr(
+        automation,
+        "_find_measure_window",
+        lambda *_a, **_kw: 2002 if measure_open["open"] else None,
+    )
+    monkeypatch.setattr(automation, "_safe_minimize_rew", lambda hwnd: (minimized.append(hwnd) or True))
+    monkeypatch.setattr(trig, "_restore_foreground_hwnd", lambda hwnd: (restored.append(hwnd) or True))
+
+    trig.trigger_rew_measure()
+    assert fg_focused == [2001, 2002]
+    assert combos == [
+        (automation._VK_CONTROL, automation._VK_M),
+        (automation._VK_MENU, automation._VK_S),
+    ]
+    assert minimized == [2001]
+    assert restored == [9001]
+
+
+def test_concurrent_rew_captures_are_rejected_and_hung_uia_is_bounded():
+    import asyncio
+    import time as _time
+
+    import pytest
+    from fastapi import HTTPException
+
+    from backend.rew_bridge import automation
+    from backend.routes_phase2 import raise_rew_http_error
+
+    async def _run():
+        async with automation._capture_guard():
+            with pytest.raises(automation.RewBusyError):
+                async with automation._capture_guard():
+                    pass
+        # Lock is released afterwards so the next sweep starts normally.
+        async with automation._capture_guard():
+            pass
+
+    asyncio.run(_run())
+
+    with pytest.raises(HTTPException) as exc_info:
+        raise_rew_http_error(automation.RewBusyError("busy"), "REW phase capture failed")
+    assert exc_info.value.status_code == 409
+
+    t0 = _time.monotonic()
+    out = automation._run_bounded(lambda: _time.sleep(5) or True, timeout_s=0.2, default=False)
+    assert out is False
+    assert _time.monotonic() - t0 < 2.0
+    assert automation._run_bounded(lambda: True, timeout_s=1.0, default=False) is True

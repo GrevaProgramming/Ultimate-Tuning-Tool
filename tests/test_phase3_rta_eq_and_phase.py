@@ -330,3 +330,185 @@ def test_low_end_boost_restraint_and_weakest_speaker_leveling() -> None:
     assert plan is not None
     assert plan.limiting_channel_id == "weak"
     assert plan.downward_shift_db > 0.0
+
+
+def test_phase_measure_persists_snr_metadata_into_sqlite(tmp_path) -> None:
+    from fastapi.testclient import TestClient
+    from backend.app import create_app
+    from backend.config import AppConfig
+    from backend.rew_bridge.models import FrequencyResponseData, MeasurementBundle, MeasurementSummary
+    from backend.session.models import TraceStage
+    from backend.session.store import SessionStore
+
+    store = SessionStore(db_path=tmp_path / "sessions.db", projects_dir=tmp_path / "projects")
+    app = create_app(AppConfig())
+    app.state.store = store
+    sess = store.create_session("PhaseSnr", "Car", topology_preset="2way_front_sub")
+
+    freqs = np.geomspace(20.0, 20000.0, 120).tolist()
+    amb_trace = store.save_trace(
+        session_id=sess.session_id,
+        channel_id="__ambient__",
+        stage=TraceStage.AMBIENT_BASELINE,
+        bundle=MeasurementBundle(
+            summary=MeasurementSummary(id="amb_phase_snr", title="Ambient"),
+            frequency_response=FrequencyResponseData(
+                frequencies_hz=freqs,
+                magnitude_db=[78.0] * len(freqs),
+                phase_deg=[0.0] * len(freqs),
+                start_freq_hz=20.0,
+            ),
+        ),
+    )
+    sess.ambient_baseline_trace_id = amb_trace.trace_id
+    sess.ambient_noise_floor_db = 78.0
+    store.save_session(sess)
+
+    with TestClient(app) as client:
+        ph = client.post(
+            f"/api/sessions/{sess.session_id}/measure/phase",
+            json={"channel_id": "FL_Tweeter", "start_freq_hz": 2500.0, "end_freq_hz": 20000.0, "use_mock": True},
+        )
+        assert ph.status_code == 200
+        body = ph.json()
+        assert body["snr_check"]["passed"] is False
+        assert body["trace"]["snr_passed"] is False
+        assert body["trace"]["snr_margin_db"] is not None
+        assert body["trace"]["snr_warning"]
+
+        listed = client.get(f"/api/sessions/{sess.session_id}/traces").json()
+        phase_tr = [t for t in listed if t["stage"] == "phase" and t["channel_id"] == "FL_Tweeter"][-1]
+        assert phase_tr["snr_passed"] is False
+        assert phase_tr["snr_margin_db"] == body["trace"]["snr_margin_db"]
+        assert phase_tr["snr_warning"] == body["trace"]["snr_warning"]
+
+
+def test_solve_inter_pair_phase_returns_wider_display_grid() -> None:
+    from backend.acoustic.phase import solve_inter_pair_phase
+
+    freqs = np.geomspace(20.0, 20000.0, 128).tolist()
+    lo_phase = (-360.0 * np.asarray(freqs) * 0.0012).tolist()
+    hi_phase = (-360.0 * np.asarray(freqs) * 0.0004).tolist()
+    lo_mag = [75.0] * len(freqs)
+    hi_mag = [75.0] * len(freqs)
+
+    res = solve_inter_pair_phase(
+        lower_label="midrange",
+        upper_label="tweeter",
+        crossover_hz=800.0,
+        lower_freqs_hz=freqs,
+        lower_phase_deg=lo_phase,
+        upper_freqs_hz=freqs,
+        upper_phase_deg=hi_phase,
+        lower_channel_ids=["FL_Midrange", "FR_Midrange"],
+        lower_mag_db=lo_mag,
+        upper_mag_db=hi_mag,
+    )
+    assert res is not None
+    assert len(res.sum_freqs_hz) == 64
+    assert len(res.sum_before_db) == 64
+    assert len(res.sum_after_db) == 64
+    assert res.sum_freqs_hz[0] < 800.0 / (2.0 ** 0.5)
+    assert res.sum_freqs_hz[-1] > 800.0 * (2.0 ** 0.5)
+
+
+def test_step5_impulse_measure_persists_snr_metadata_for_p1_and_p2(tmp_path) -> None:
+    from fastapi.testclient import TestClient
+    from backend.app import create_app
+    from backend.config import AppConfig
+    from backend.rew_bridge.models import FrequencyResponseData, MeasurementBundle, MeasurementSummary
+    from backend.session.models import TraceStage
+    from backend.session.store import SessionStore
+
+    store = SessionStore(db_path=tmp_path / "sessions.db", projects_dir=tmp_path / "projects")
+    app = create_app(AppConfig())
+    app.state.store = store
+    sess = store.create_session("ImpulseSnr", "Car", topology_preset="2way_front_sub")
+
+    freqs = np.geomspace(20.0, 20000.0, 120).tolist()
+    amb_trace = store.save_trace(
+        session_id=sess.session_id,
+        channel_id="__ambient__",
+        stage=TraceStage.AMBIENT_BASELINE,
+        bundle=MeasurementBundle(
+            summary=MeasurementSummary(id="amb_lp_snr", title="Ambient"),
+            frequency_response=FrequencyResponseData(
+                frequencies_hz=freqs,
+                magnitude_db=[78.0] * len(freqs),
+                phase_deg=[0.0] * len(freqs),
+                start_freq_hz=20.0,
+            ),
+        ),
+    )
+    sess.ambient_baseline_trace_id = amb_trace.trace_id
+    sess.ambient_noise_floor_db = 78.0
+    store.save_session(sess)
+
+    with TestClient(app) as client:
+        for pnum, stage_name in ((1, "lp_ta_pass1"), (2, "lp_ta_pass2")):
+            resp = client.post(
+                f"/api/sessions/{sess.session_id}/measure/listening-position",
+                json={
+                    "channel_id": "FL_Tweeter",
+                    "start_freq_hz": 2500.0,
+                    "end_freq_hz": 20000.0,
+                    "pass_number": pnum,
+                    "use_mock": True,
+                },
+            )
+            assert resp.status_code == 200
+            body = resp.json()
+            assert body["snr_check"]["passed"] is False
+            assert body["trace"]["snr_passed"] is False
+            assert body["trace"]["snr_margin_db"] is not None
+            assert body["trace"]["snr_warning"]
+
+            listed = client.get(f"/api/sessions/{sess.session_id}/traces").json()
+            tr = [t for t in listed if t["stage"] == stage_name and t["channel_id"] == "FL_Tweeter"][-1]
+            assert tr["snr_passed"] is False
+            assert tr["snr_margin_db"] == body["trace"]["snr_margin_db"]
+            assert tr["snr_warning"] == body["trace"]["snr_warning"]
+
+
+def test_solve_inter_pair_phase_clamps_display_grid_to_valid_measured_overlap() -> None:
+    from backend.acoustic.phase import solve_inter_pair_phase
+
+    # Low sub/midbass crossover at 55 Hz: lf on [25, 300] Hz, uf on [40, 2000] Hz -> overlap [40, 300] Hz
+    sub_f = np.geomspace(25.0, 300.0, 48).tolist()
+    mb_f = np.geomspace(40.0, 2000.0, 64).tolist()
+    sub_res = solve_inter_pair_phase(
+        lower_label="subwoofer",
+        upper_label="midbass",
+        crossover_hz=55.0,
+        lower_freqs_hz=sub_f,
+        lower_phase_deg=(-360.0 * np.asarray(sub_f) * 0.002).tolist(),
+        upper_freqs_hz=mb_f,
+        upper_phase_deg=(-360.0 * np.asarray(mb_f) * 0.001).tolist(),
+        lower_channel_ids=["Subwoofer"],
+        lower_mag_db=[78.0] * len(sub_f),
+        upper_mag_db=[76.0] * len(mb_f),
+    )
+    assert sub_res is not None
+    assert sub_res.sum_freqs_hz[0] >= 40.0
+    assert sub_res.sum_freqs_hz[0] >= 20.0
+    assert sub_res.sum_freqs_hz[-1] <= 300.0
+
+    # High midrange/tweeter crossover at 8000 Hz: lf on [200, 12000] Hz, uf on [2500, 22000] Hz -> overlap [2500, 12000] Hz
+    mid_f = np.geomspace(200.0, 12000.0, 64).tolist()
+    tw_f = np.geomspace(2500.0, 22000.0, 64).tolist()
+    hi_res = solve_inter_pair_phase(
+        lower_label="midrange",
+        upper_label="tweeter",
+        crossover_hz=8000.0,
+        lower_freqs_hz=mid_f,
+        lower_phase_deg=(-360.0 * np.asarray(mid_f) * 0.0005).tolist(),
+        upper_freqs_hz=tw_f,
+        upper_phase_deg=(-360.0 * np.asarray(tw_f) * 0.0002).tolist(),
+        lower_channel_ids=["FL_Midrange", "FR_Midrange"],
+        lower_mag_db=[75.0] * len(mid_f),
+        upper_mag_db=[75.0] * len(tw_f),
+    )
+    assert hi_res is not None
+    assert hi_res.sum_freqs_hz[0] >= 2500.0
+    assert hi_res.sum_freqs_hz[-1] <= 12000.0
+    assert hi_res.sum_freqs_hz[-1] <= 20000.0

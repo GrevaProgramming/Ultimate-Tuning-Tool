@@ -6,6 +6,7 @@ React frontend from frontend/dist using frozen-executable-safe resource paths.
 
 from __future__ import annotations
 
+import asyncio
 import os
 from contextlib import asynccontextmanager
 from pathlib import Path
@@ -32,7 +33,7 @@ from backend.diagnostics import (
     record_event,
 )
 from backend.paths import get_frontend_dist_dir, get_user_data_dir, is_frozen
-from backend.rew_bridge.automation import SweepCoordinator
+from backend.rew_bridge.automation import RewBusyError, SweepCoordinator, WindowsUiaSweepTrigger
 from backend.rew_bridge.client import REW_OFFLINE_DETAIL, RewApiClient, RewOfflineError, is_rew_offline_error
 from backend.rew_bridge.installer import RewAutoInstaller, RewInstallProgress
 from backend.rew_bridge.launcher import (
@@ -291,6 +292,8 @@ def create_app(config: Optional[AppConfig] = None) -> FastAPI:
             transport = getattr(app.state, "rew_transport", None)
             base_url = "http://rew.sim" if transport is not None else app.state.config.rew_base_url
             try:
+                if transport is None and os.name == "nt":
+                    await asyncio.to_thread(WindowsUiaSweepTrigger().dismiss_blocking_dialogs)
                 async with RewApiClient(base_url=base_url, timeout=3.0, transport=transport) as client:
                     return await client.sync_audio_devices(
                         input_device=payload.input_device,
@@ -332,6 +335,8 @@ def create_app(config: Optional[AppConfig] = None) -> FastAPI:
             except Exception as exc:
                 if is_rew_offline_error(exc):
                     raise RewOfflineError() from exc
+                if isinstance(exc, RewBusyError):
+                    raise HTTPException(status_code=409, detail=str(exc)) from exc
                 raise HTTPException(status_code=502, detail=f"REW sweep failed: {exc}") from exc
 
     app.include_router(phase2_router)

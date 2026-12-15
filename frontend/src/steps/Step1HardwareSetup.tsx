@@ -43,11 +43,16 @@ export function Step1HardwareSetup({
   const [rewAudio, setRewAudio] = useState<RewAudioDevicesStatus | null>(null);
   const [micMeter, setMicMeter] = useState<MicMeterReading | null>(null);
   const [testingMic, setTestingMic] = useState(false);
+  const [devicesRefreshing, setDevicesRefreshing] = useState(false);
   const [micTestResult, setMicTestResult] = useState<MicSelfTestResult | null>(null);
   const [preset, setPreset] = useState(session.topology_preset);
   const [dspMode, setDspMode] = useState<DspMode>(session.dsp_mode);
   const [inputDev, setInputDev] = useState(session.input_device || "");
   const [outputDev, setOutputDev] = useState(session.output_device || "");
+  const inputDevRef = useRef(inputDev);
+  const outputDevRef = useRef(outputDev);
+  inputDevRef.current = inputDev;
+  outputDevRef.current = outputDev;
   const [baselineEdits, setBaselineEdits] = useState<
     Record<
       string,
@@ -70,33 +75,88 @@ export function Step1HardwareSetup({
   const calInputRef = useRef<HTMLInputElement | null>(null);
   const peqInputRef = useRef<HTMLInputElement | null>(null);
   const syncingRewRef = useRef(false);
+  const syncSeqRef = useRef(0);
   const testingMicRef = useRef(false);
 
+  const fetchAudioDevices = async (forceRefresh = false) => {
+    if (forceRefresh) setDevicesRefreshing(true);
+    try {
+      const res = await api.getAudioDevices(forceRefresh);
+      setInputs(res.inputs);
+      setOutputs(res.outputs);
+      const curIn = inputDevRef.current;
+      if (res.inputs.length > 0 && (!curIn || !res.inputs.some((d) => d.name === curIn))) {
+        setMicMeter(null);
+        setInputDev(res.inputs[0].name);
+      }
+      const curOut = outputDevRef.current;
+      if (res.outputs.length > 0 && (!curOut || !res.outputs.some((d) => d.name === curOut))) {
+        setOutputDev(res.outputs[0].name);
+      }
+    } catch {
+      // ignore transient device refresh failures
+    } finally {
+      if (forceRefresh) setDevicesRefreshing(false);
+    }
+  };
+
   useEffect(() => {
+    void fetchAudioDevices(false);
     api
-      .getAudioDevices()
-      .then((res) => {
-        setInputs(res.inputs);
-        setOutputs(res.outputs);
-        if (!inputDev && res.inputs.length > 0) setInputDev(res.inputs[0].name);
-        if (!outputDev && res.outputs.length > 0) setOutputDev(res.outputs[0].name);
-      })
+      .getRewStatus()
+      .then(onRewStatusChange)
       .catch(() => {});
+
+    const onDeviceChange = () => {
+      if (!testingMicRef.current && !syncingRewRef.current) {
+        void fetchAudioDevices(true);
+      }
+    };
+    const mediaDevs = typeof navigator !== "undefined" ? navigator.mediaDevices : undefined;
+    mediaDevs?.addEventListener?.("devicechange", onDeviceChange);
+
+    const timer = window.setInterval(() => {
+      if (
+        (typeof document !== "undefined" && document.hidden) ||
+        testingMicRef.current ||
+        syncingRewRef.current
+      ) {
+        return;
+      }
+      void fetchAudioDevices(false);
+    }, 3000);
+
+    return () => {
+      window.clearInterval(timer);
+      mediaDevs?.removeEventListener?.("devicechange", onDeviceChange);
+    };
   }, []);
 
   const handleSyncDevicesToRew = async (inName?: string, outName?: string) => {
     const targetIn = (inName ?? inputDev) || null;
     const targetOut = (outName ?? outputDev) || null;
     if (!rewStatus?.api_reachable || (!targetIn && !targetOut)) return;
+    const seq = ++syncSeqRef.current;
     syncingRewRef.current = true;
     try {
       await api.stopMicMeter().catch(() => {});
       const synced = await api.syncRewAudioDevices(targetIn, targetOut);
-      setRewAudio(synced);
+      if (seq !== syncSeqRef.current) return;
+      if (synced.reachable === false) {
+        setRewAudio(null);
+        api
+          .getRewStatus()
+          .then(onRewStatusChange)
+          .catch(() => {});
+      } else {
+        setRewAudio(synced);
+      }
     } catch {
       // ignore background sync failures; status banner reflects mismatch if any
     } finally {
-      syncingRewRef.current = false;
+      if (seq === syncSeqRef.current) {
+        syncingRewRef.current = false;
+      }
     }
   };
 
@@ -177,6 +237,9 @@ export function Step1HardwareSetup({
     setDspMode(session.dsp_mode);
     if (session.input_device) setInputDev(session.input_device);
     if (session.output_device) setOutputDev(session.output_device);
+  }, [session.session_id]);
+
+  useEffect(() => {
     const init: Record<
       string,
       {
@@ -440,17 +503,38 @@ export function Step1HardwareSetup({
         <div className="field" style={{ minWidth: 0 }}>
           <div className="row" style={{ justifyContent: "space-between", gap: "0.35rem" }}>
             <span>Microphone / Input Device</span>
-            {selectedInputObj?.is_top_recommendation && <span className="badge ok">Recommended</span>}
-            {!selectedInputObj?.is_top_recommendation && topRecInput?.is_top_recommendation && (
-              <button type="button" className="btn sm" onClick={() => setInputDev(topRecInput.name)}>
-                Use Recommended ({topRecInput.recognized_device_type || "WASAPI"})
+            <div className="row" style={{ gap: "0.35rem" }}>
+              <button
+                type="button"
+                className="btn sm"
+                disabled={devicesRefreshing}
+                onClick={() => fetchAudioDevices(true)}
+                title="Re-scan plugged-in USB mics and audio interfaces"
+              >
+                {devicesRefreshing ? "Refreshing..." : "Refresh"}
               </button>
-            )}
+              {selectedInputObj?.is_top_recommendation && <span className="badge ok">Recommended</span>}
+              {!selectedInputObj?.is_top_recommendation && topRecInput?.is_top_recommendation && (
+                <button
+                  type="button"
+                  className="btn sm"
+                  onClick={() => {
+                    setMicMeter(null);
+                    setInputDev(topRecInput.name);
+                  }}
+                >
+                  Use Recommended ({topRecInput.recognized_device_type || "WASAPI"})
+                </button>
+              )}
+            </div>
           </div>
           <div className="row" style={{ gap: "0.55rem", alignItems: "flex-start" }}>
             <select
               value={inputDev}
-              onChange={(e) => setInputDev(e.target.value)}
+              onChange={(e) => {
+                setMicMeter(null);
+                setInputDev(e.target.value);
+              }}
               style={{ flex: "1 1 0%", minWidth: 0, textOverflow: "ellipsis" }}
             >
               {inputs.length === 0 && <option value="">Default System Input</option>}

@@ -11,12 +11,14 @@ import {
   TuningSession,
 } from "../api/client";
 import { AcousticChart, AcousticChartSeries } from "../components/AcousticChart";
+import { AllHiddenChartPlaceholder, ChannelLegendBar } from "../components/ChannelLegendBar";
 import { ChannelMutePrompt, isFastModeEnabled, MutePromptTarget } from "../components/ChannelMutePrompt";
 import { InfoTip } from "../components/Disclosure";
 import { RewOfflineBanner } from "../components/RewOfflineBanner";
 import { StepShell } from "../components/StepShell";
 import { SweepLevelBanner } from "../components/SweepLevelBanner";
 import { VisualGuide } from "../components/VisualGuide";
+import { soloChannelInHiddenSet, toggleChannelInHiddenSet } from "../utils/channelVisibility";
 
 interface Props {
   session: TuningSession;
@@ -71,7 +73,7 @@ export function Step2RawSweeps({
   const [measuringId, setMeasuringId] = useState<string | null>(null);
   const [selectedPlot, setSelectedPlot] = useState<TracePlotData | null>(null);
   const [plotsByChannel, setPlotsByChannel] = useState<Record<string, TracePlotData>>({});
-  const [isolatedChannelId, setIsolatedChannelId] = useState<string | null>(null);
+  const [hiddenChannels, setHiddenChannels] = useState<Set<string>>(() => new Set());
   const [chartTab, setChartTab] = useState<"snr" | "fr">("snr");
   const [snrByChannel, setSnrByChannel] = useState<Record<string, SnrCheckResult>>({});
   const [safetyWarnings, setSafetyWarnings] = useState<string[]>([]);
@@ -147,6 +149,7 @@ export function Step2RawSweeps({
       init[ch.id] = DEFAULT_PINK_HPF_HZ[ch.driver_type] ?? ch.min_safe_hz;
     }
     setHpfByChannel(init);
+    setHiddenChannels(new Set());
     loadTraces();
   }, [session.session_id, session.channels]);
 
@@ -222,9 +225,12 @@ export function Step2RawSweeps({
       const plot = await api.getTracePlot(session.session_id, res.trace.trace_id);
       setSelectedPlot(plot);
       setPlotsByChannel((prev) => ({ ...prev, [ch.id]: plot }));
-      if (isolatedChannelId && isolatedChannelId !== ch.id) {
-        setIsolatedChannelId(null);
-      }
+      setHiddenChannels((prev) => {
+        if (!prev.has(ch.id)) return prev;
+        const next = new Set(prev);
+        next.delete(ch.id);
+        return next;
+      });
       if (onSessionUpdate) {
         const refreshed = await api.listSessions();
         const current = refreshed.find((s) => s.session_id === session.session_id);
@@ -268,12 +274,12 @@ export function Step2RawSweeps({
       },
     ];
   });
-  const activeIsoId =
-    isolatedChannelId && allMeasuredSeries.some((s) => s.id === isolatedChannelId) ? isolatedChannelId : null;
-  const visibleSeries = activeIsoId ? allMeasuredSeries.filter((s) => s.id === activeIsoId) : allMeasuredSeries;
-  const hasChartData = Boolean(visibleSeries.length > 0 || selectedPlot || ambientPlot);
-  const toggleIsolate = (channelId: string) =>
-    setIsolatedChannelId((prev) => (prev === channelId ? null : channelId));
+  const allMeasuredIds = allMeasuredSeries.map((s) => s.id);
+  const visibleSeries = allMeasuredSeries.filter((s) => !hiddenChannels.has(s.id));
+  const hasChartData = Boolean(allMeasuredSeries.length > 0 || selectedPlot || ambientPlot);
+  const toggleChannel = (channelId: string) =>
+    setHiddenChannels((prev) => toggleChannelInHiddenSet(prev, channelId, allMeasuredIds));
+  const soloChannel = (channelId: string) => setHiddenChannels(soloChannelInHiddenSet(channelId, allMeasuredIds));
 
   return (
     <>
@@ -386,26 +392,24 @@ export function Step2RawSweeps({
             const snr = snrByChannel[ch.id];
             const color = SPEAKER_COLORS[idx % SPEAKER_COLORS.length];
             const hasPlot = Boolean(plotsByChannel[ch.id]?.fr);
-            const isIsolated = activeIsoId === ch.id;
+            const isHidden = hasPlot && hiddenChannels.has(ch.id);
             return (
               <div
                 key={ch.id}
                 className="ch-row"
-                style={
-                  isIsolated
-                    ? {
-                        borderColor: color,
-                        boxShadow: `0 0 0 1px ${color}40`,
-                      }
-                    : undefined
-                }
+                style={{ opacity: isHidden ? 0.68 : 1 }}
               >
                 <div className="row" style={{ gap: "0.45rem" }}>
                   {hasPlot ? (
                     <button
                       type="button"
-                      onClick={() => toggleIsolate(ch.id)}
-                      title={isIsolated ? "Click to show all measured speakers" : "Click to isolate this speaker on the graph"}
+                      onClick={() => toggleChannel(ch.id)}
+                      onDoubleClick={() => soloChannel(ch.id)}
+                      title={
+                        isHidden
+                          ? "Click to show this speaker on the graph · Double-click to solo"
+                          : "Click to hide this speaker from the graph · Double-click to solo"
+                      }
                       style={{
                         display: "inline-flex",
                         alignItems: "center",
@@ -424,6 +428,7 @@ export function Step2RawSweeps({
                           height: 9,
                           borderRadius: "999px",
                           background: color,
+                          opacity: isHidden ? 0.35 : 1,
                           display: "inline-block",
                           flexShrink: 0,
                         }}
@@ -433,7 +438,7 @@ export function Step2RawSweeps({
                   ) : (
                     <strong>{ch.label}</strong>
                   )}
-                  {isIsolated && <span className="badge info">Isolated</span>}
+                  {isHidden && <span className="badge muted">Hidden</span>}
                   {chTraces.length > 0 && <span className="badge ok">Measured</span>}
                   {snr && snr.baseline_available && (
                     <span className={`badge ${snr.passed ? "ok" : "warn"}`}>
@@ -491,80 +496,34 @@ export function Step2RawSweeps({
                 Raw Frequency Response
               </button>
             </div>
-            <AcousticChart
-              plot={selectedPlot}
-              ambientPlot={ambientPlot}
-              series={visibleSeries}
-              mode={chartTab === "snr" ? "snr" : "fr"}
-            />
-            {(allMeasuredSeries.length > 0 || (chartTab === "snr" && ambientPlot?.fr)) && (
-              <div
-                className="row"
-                style={{
-                  gap: "0.4rem",
-                  flexWrap: "wrap",
-                  alignItems: "center",
-                  fontSize: "0.75rem",
-                  padding: "0.15rem 0.25rem",
-                }}
-              >
-                {activeIsoId && (
-                  <button
-                    type="button"
-                    className="btn sm"
-                    onClick={() => setIsolatedChannelId(null)}
-                    style={{ fontSize: "0.72rem", padding: "0.15rem 0.45rem" }}
-                  >
-                    Show All ({allMeasuredSeries.length})
-                  </button>
-                )}
-                {allMeasuredSeries.map((s) => {
-                  const isIso = activeIsoId === s.id;
-                  const dimmed = Boolean(activeIsoId && !isIso);
-                  return (
-                    <button
-                      key={`leg-${s.id}`}
-                      type="button"
-                      onClick={() => toggleIsolate(s.id)}
-                      title={isIso ? "Click to show all measured speakers" : `Isolate ${s.label}`}
-                      style={{
-                        display: "inline-flex",
-                        alignItems: "center",
-                        gap: "0.35rem",
-                        padding: "0.16rem 0.48rem",
-                        borderRadius: "999px",
-                        border: `1px solid ${isIso ? s.color : "rgba(255,255,255,0.14)"}`,
-                        background: isIso ? "rgba(255,255,255,0.08)" : "transparent",
-                        color: "var(--text)",
-                        opacity: dimmed ? 0.45 : 1,
-                        fontSize: "0.73rem",
-                        cursor: "pointer",
-                      }}
-                    >
-                      <span
-                        style={{
-                          width: 8,
-                          height: 8,
-                          borderRadius: "999px",
-                          background: s.color,
-                          display: "inline-block",
-                        }}
-                      />
-                      {s.label}
-                    </button>
-                  );
-                })}
-                {chartTab === "snr" && ambientPlot?.fr && (
-                  <span
-                    className="row"
-                    style={{ gap: "0.35rem", color: "var(--text-muted)", marginLeft: "0.25rem" }}
-                  >
+            {allMeasuredSeries.length > 0 && visibleSeries.length === 0 ? (
+              <AllHiddenChartPlaceholder
+                count={allMeasuredSeries.length}
+                onShowAll={() => setHiddenChannels(new Set())}
+              />
+            ) : (
+              <AcousticChart
+                plot={selectedPlot}
+                ambientPlot={ambientPlot}
+                series={visibleSeries}
+                mode={chartTab === "snr" ? "snr" : "fr"}
+              />
+            )}
+            <ChannelLegendBar
+              items={allMeasuredSeries}
+              hiddenIds={hiddenChannels}
+              onToggle={toggleChannel}
+              onSolo={soloChannel}
+              onShowAll={() => setHiddenChannels(new Set())}
+              trailingContent={
+                chartTab === "snr" && ambientPlot?.fr ? (
+                  <span className="row" style={{ gap: "0.35rem", color: "var(--text-muted)", marginLeft: "0.25rem" }}>
                     <span style={{ display: "inline-block", width: 14, borderTop: "1.5px dashed #6c7480" }} />
                     Cabin Noise Floor
                   </span>
-                )}
-              </div>
-            )}
+                ) : undefined
+              }
+            />
           </div>
         )}
 
