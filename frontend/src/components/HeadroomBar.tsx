@@ -19,9 +19,11 @@ function buildTrimCardFromHeadroom(headroom: SystemHeadroomPlan): DspInstruction
   let subtitle: string;
 
   if (needsTrim) {
+    const includesIsp = Math.abs(headroom.recommended_uniform_trim_db) > headroom.max_net_peak_db + 0.5;
     title = "Manual DSP: Recommended Total Channel Gains (0 dBFS Protection)";
-    subtitle =
-      "Set each channel's total output gain in your DSP to these exact values (includes level-matching & uniform headroom trim — do not subtract again).";
+    subtitle = includesIsp
+      ? "Set each channel's total output gain in your DSP to these exact values (includes level-matching, uniform trim & -1.0 dB True-Peak/ISP margin — do not subtract again)."
+      : "Set each channel's total output gain in your DSP to these exact values (includes level-matching & uniform headroom trim — do not subtract again).";
     rows = headroom.channels.map((ch) => {
       const targetGain = Math.max(-24, Math.round((ch.channel_gain_db + headroom.recommended_uniform_trim_db) * 10) / 10);
       const notes =
@@ -136,7 +138,11 @@ export function HeadroomBar({ sessionId, headroom, onHeadroomUpdate, onSessionUp
             </span>
             <InfoTip
               label="Fix clipping risk"
-              text="Click Apply Uniform Trim on the right to pull all channel gains down equally, keeping L/R imaging unchanged."
+              text={
+                Math.abs(headroom.recommended_uniform_trim_db) > headroom.max_net_peak_db + 0.5
+                  ? "Click Apply Uniform Trim on the right to pull all channel gains down equally (includes a -1.0 dB True-Peak/ISP margin while keeping L/R imaging unchanged)."
+                  : "Click Apply Uniform Trim on the right to pull all channel gains down equally, keeping L/R imaging unchanged."
+              }
             />
           </div>
           <button type="button" className="btn sm primary" onClick={handleApplyTrim} disabled={busy}>

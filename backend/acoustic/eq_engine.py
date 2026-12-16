@@ -9,7 +9,7 @@ from typing import Any, Optional, TYPE_CHECKING
 
 import numpy as np
 
-from backend.acoustic.targets import evaluate_target_curve
+from backend.acoustic.targets import evaluate_target_curve, k_weighting_db
 
 if TYPE_CHECKING:
     from backend.session.models import ChannelConfig
@@ -193,7 +193,7 @@ def average_fr_traces(
             phase_sum += np.rad2deg(np.interp(grid, rf, np.unwrap(np.deg2rad(rp))))
             phase_count += 1
 
-    avg_mag_db = 10.0 * np.log10(np.maximum(power_sum / float(len(traces)), 1e-12))
+    avg_mag_db = 10.0 * np.log10(np.maximum(power_sum / float(len(cleaned)), 1e-12))
     avg_phase_deg = (phase_sum / float(phase_count)) if phase_count > 0 else np.zeros_like(grid)
     return (
         np.round(grid, 2).tolist(),
@@ -236,17 +236,20 @@ def compute_weakest_speaker_target_shift(
             hi = min(hi, 12000.0)
         grid = np.geomspace(lo, hi, 96)
         raw_interp = np.interp(grid, rf, rm)
-        smooth = fractional_octave_smooth(grid, raw_interp, 1.0 / 3.0)
+        env_1_3 = fractional_octave_smooth(grid, raw_interp, 1.0 / 3.0)
+        smooth = psychoacoustic_variable_smooth(grid, raw_interp)
         rel_target = np.asarray(
             evaluate_target_curve(target_curve_id, grid.tolist(), custom_curve=custom_target_curve),
             dtype=np.float64,
         )
         # Exclude narrow cancellation notches so single-driver nulls don't drag the target anchor down
-        valid_mask = (raw_interp - smooth) > -4.5
+        valid_mask = (raw_interp - env_1_3) > -4.5
         if int(np.sum(valid_mask)) < 16:
             valid_mask = np.ones_like(grid, dtype=bool)
         diff = (smooth - rel_target)[valid_mask]
-        med_offset = float(np.median(diff))
+        is_sub_band = (lpf_hz is not None and float(lpf_hz) <= 160.0) or float(hi) <= 200.0
+        kw_weights = np.ones_like(diff) if is_sub_band else (10.0 ** (k_weighting_db(grid[valid_mask]) / 20.0))
+        med_offset = _weighted_median(diff, kw_weights)
         p30_offset = float(np.percentile(diff, 30)) + min(float(max_boost_db), 3.0) * 0.35
         per_channel_median[ch_id] = round(med_offset, 2)
         per_channel_ceiling[ch_id] = round(med_offset if center_anchor else min(med_offset, p30_offset), 2)
@@ -288,6 +291,47 @@ def fractional_octave_smooth(
     weights = np.exp(-0.5 * (diff / sigma) ** 2)
     weights /= np.sum(weights, axis=1, keepdims=True)
     return weights @ mags
+
+
+def psychoacoustic_variable_smooth(freqs: np.ndarray, mags: np.ndarray) -> np.ndarray:
+    """Variable smoothing: 1/24 oct <=400 Hz (modal) -> 1/6 oct mids -> 1/3 oct treble."""
+    f = np.maximum(np.asarray(freqs, dtype=np.float64), 1.0)
+    m = np.asarray(mags, dtype=np.float64)
+    if len(f) < 3:
+        return m.copy()
+    log2_f = np.log2(f)
+    frac = np.empty_like(f)
+    for idx, freq_val in enumerate(f):
+        if freq_val <= 400.0:
+            frac[idx] = 1.0 / 24.0
+        elif freq_val <= 1500.0:
+            t = math.log2(freq_val / 400.0) / math.log2(1500.0 / 400.0)
+            frac[idx] = (1.0 / 24.0) + t * ((1.0 / 6.0) - (1.0 / 24.0))
+        elif freq_val <= 6000.0:
+            t = math.log2(freq_val / 1500.0) / math.log2(6000.0 / 1500.0)
+            frac[idx] = (1.0 / 6.0) + t * ((1.0 / 3.0) - (1.0 / 6.0))
+        else:
+            frac[idx] = 1.0 / 3.0
+    sigma = np.maximum(0.012, frac * 0.5)[:, None]
+    diff = log2_f[:, None] - log2_f[None, :]
+    weights = np.exp(-0.5 * (diff / sigma) ** 2)
+    weights /= np.sum(weights, axis=1, keepdims=True)
+    return weights @ m
+
+
+def _weighted_median(values: np.ndarray, weights: np.ndarray) -> float:
+    """Compute weighted median of finite values."""
+    v = np.asarray(values, dtype=np.float64)
+    w = np.maximum(np.asarray(weights, dtype=np.float64), 0.0)
+    if len(v) == 0:
+        return 0.0
+    if float(np.sum(w)) <= 1e-12:
+        return float(np.median(v))
+    order = np.argsort(v)
+    v_s = v[order]
+    w_s = w[order]
+    cdf = np.cumsum(w_s) / float(np.sum(w_s))
+    return float(v_s[int(np.searchsorted(cdf, 0.5, side="left"))])
 
 
 def rbj_peaking_eq_mag_db(
@@ -358,8 +402,28 @@ def _detect_nulls_and_spikes(
             f = float(grid[i])
             if any(abs(np.log2(f / n.center_hz)) < 0.22 for n in nulls):
                 continue
-            low = round(f * (2.0 ** (-1.0 / 8.0)), 1)
-            high = round(f * (2.0 ** (1.0 / 8.0)), 1)
+            shoulder_mask = (grid >= f * 0.45) & (grid <= f * 2.2) & (np.abs(np.log2(grid / f)) >= 0.12)
+            if np.any(shoulder_mask):
+                shoulder_db = float(np.percentile(raw_db[shoulder_mask], 80))
+                half_level = float(raw_db[i]) + 0.55 * max(0.0, shoulder_db - float(raw_db[i]))
+                left_idx = i
+                while left_idx > 0 and raw_db[left_idx - 1] < half_level:
+                    left_idx -= 1
+                right_idx = i
+                while right_idx < len(grid) - 1 and raw_db[right_idx + 1] < half_level:
+                    right_idx += 1
+            else:
+                half_depth = float(delta[i]) * 0.45
+                left_idx = i
+                while left_idx > 0 and delta[left_idx - 1] < half_depth:
+                    left_idx -= 1
+                right_idx = i
+                while right_idx < len(grid) - 1 and delta[right_idx + 1] < half_depth:
+                    right_idx += 1
+            lo_oct = float(np.clip(math.log2(max(f, 1.0) / max(float(grid[left_idx]), 1.0)), 0.06, 0.35))
+            hi_oct = float(np.clip(math.log2(max(float(grid[right_idx]), 1.0) / max(f, 1.0)), 0.06, 0.35))
+            low = round(f * (2.0 ** (-lo_oct)), 1)
+            high = round(f * (2.0 ** hi_oct), 1)
             phase_note = " + sharp phase jump" if phase_jump[i] > 22.0 else ""
             nulls.append(
                 NullMaskZone(
@@ -490,10 +554,28 @@ def _passband_weights(
     nulls: list[NullMaskZone],
     low_snr_mask: Optional[np.ndarray] = None,
 ) -> np.ndarray:
-    """Compute psychoacoustic passband weights (zero outside passband, masked nulls, and low-SNR bins)."""
+    """Compute continuous ERB/ISO-226 ear-sensitivity weights (0 outside passband, nulls, and low-SNR)."""
     w = np.where((grid >= lo_band) & (grid <= hi_band), 1.0, 0.0)
-    ear_sensitive = (grid >= max(lo_band, 120.0)) & (grid <= min(hi_band, 6000.0))
-    w = np.where(ear_sensitive, 1.25, w)
+    # Peak 1.45x across 500 Hz - 4 kHz where timbre/vocal sensitivity peaks, tapering to 1.15x at shoulders
+    log_f = np.log2(np.maximum(grid, 1.0))
+    ear_curve = np.ones_like(grid)
+    m_lo = (grid >= 150.0) & (grid < 500.0)
+    ear_curve = np.where(
+        m_lo,
+        1.15 + 0.30 * (log_f - math.log2(150.0)) / math.log2(500.0 / 150.0),
+        ear_curve,
+    )
+    m_peak = (grid >= 500.0) & (grid <= 4000.0)
+    ear_curve = np.where(m_peak, 1.45, ear_curve)
+    m_hi = (grid > 4000.0) & (grid <= 8000.0)
+    ear_curve = np.where(
+        m_hi,
+        1.45 - 0.30 * (log_f - math.log2(4000.0)) / math.log2(8000.0 / 4000.0),
+        ear_curve,
+    )
+    m_shoulder = ((grid >= 100.0) & (grid < 150.0)) | ((grid > 8000.0) & (grid <= 12000.0))
+    ear_curve = np.where(m_shoulder, 1.08, ear_curve)
+    w = w * ear_curve
     for n in nulls:
         w = np.where((grid >= n.low_hz) & (grid <= n.high_hz), 0.0, w)
     if low_snr_mask is not None and len(low_snr_mask) == len(grid):
@@ -929,7 +1011,7 @@ def _greedy_fill_peq_slots(
     while len(working) < max_bands:
         cur_eq = apply_peq_cascade(grid, np.zeros_like(grid), working)
         cur_curve = raw_db + cur_eq
-        cur_smooth = fractional_octave_smooth(grid, cur_curve, 1.0 / 6.0)
+        cur_smooth = psychoacoustic_variable_smooth(grid, cur_curve)
         cur_rms = _weighted_rms(target_db - cur_curve, weights)
         residual = target_db - cur_smooth
 
@@ -1152,7 +1234,7 @@ def run_unsmoothed_eq_engine(
     refine_in_place: bool = False,
     ambient_freqs_hz: Optional[list[float]] = None,
     ambient_mag_db: Optional[list[float]] = None,
-    min_snr_db: float = 6.0,
+    min_snr_db: float = 8.0,
     target_level_offset_db: Optional[float] = None,
 ) -> EqEngineResult:
     """Analyze raw unsmoothed FR, mask cancellations, cut reflection spikes, and shape/refine under max_bands."""
@@ -1203,7 +1285,8 @@ def run_unsmoothed_eq_engine(
             raw_p = np.unwrap(np.deg2rad(raw_p_all))
             phase_grid = np.rad2deg(np.interp(grid, raw_f, raw_p))
 
-    smooth_db = fractional_octave_smooth(grid, raw_db, fraction_oct=1.0 / 3.0)
+    envelope_1_3_db = fractional_octave_smooth(grid, raw_db, fraction_oct=1.0 / 3.0)
+    smooth_db = psychoacoustic_variable_smooth(grid, raw_db)
 
     lo_band = max(lo_grid, float(hpf_hz or 35.0))
     hi_band = min(hi_grid, float(lpf_hz or 16000.0))
@@ -1231,7 +1314,7 @@ def run_unsmoothed_eq_engine(
                 active_low_snr_mask = candidate_low_snr
 
     nulls, spikes = _detect_nulls_and_spikes(
-        grid, raw_db, smooth_db, phase_grid, lo_band, hi_band, low_snr_mask=active_low_snr_mask
+        grid, raw_db, envelope_1_3_db, phase_grid, lo_band, hi_band, low_snr_mask=active_low_snr_mask
     )
 
     # Level-align target curve to the driver's median passband SPL (ignoring nulls & low-SNR bins)
@@ -1252,10 +1335,17 @@ def run_unsmoothed_eq_engine(
     if not np.any(anchor_mask):
         anchor_mask = pass_mask
 
+    anchor_diff = smooth_db[anchor_mask] - rel_target[anchor_mask]
+    is_sub_band = (lpf_hz is not None and float(lpf_hz) <= 160.0) or float(hi_band) <= 200.0
+    anchor_kw = (
+        np.ones_like(anchor_diff)
+        if is_sub_band
+        else (10.0 ** (k_weighting_db(grid[anchor_mask]) / 20.0))
+    )
     base_level_offset = (
         float(forced_target_offset_db)
         if forced_target_offset_db is not None
-        else float(np.median(smooth_db[anchor_mask] - rel_target[anchor_mask]))
+        else _weighted_median(anchor_diff, anchor_kw)
     )
     level_offset = base_level_offset + (float(target_level_offset_db) if target_level_offset_db is not None else 0.0)
     target_db = rel_target + level_offset
@@ -1827,9 +1917,27 @@ def evaluate_channel_electrical_peak(
     return (round(peq_peak, 2), round(net_peak, 2), round(peak_freq, 1))
 
 
+def recommended_isp_margin_db(
+    peq_bands_by_channel: dict[str, list[dict[str, Any]]],
+    *,
+    cut_only: bool = False,
+) -> float:
+    """Return 1.0 dB ISP margin only when trimming active boost+cut EQ (never on Cut-Only Mode)."""
+    if cut_only:
+        return 0.0
+    has_positive_boost = any(
+        float(b.get("gain_db", 0.0)) > 0.05
+        for bs in peq_bands_by_channel.values()
+        for b in bs
+        if b.get("change_status") != "removed"
+    )
+    return 1.0 if has_positive_boost else 0.0
+
+
 def compute_system_headroom_plan(
     channels: list["ChannelConfig"],
     peq_bands_by_channel: dict[str, list[dict[str, Any]]],
+    isp_margin_db: float = 0.0,
 ) -> SystemHeadroomPlan:
     """Audit all channels for >0 dBFS electrical boosts and compute uniform master trim."""
     audits: list[ChannelHeadroomAudit] = []
@@ -1862,8 +1970,9 @@ def compute_system_headroom_plan(
         )
 
     worst = max(audits, key=lambda a: a.net_peak_db)
+    eff_isp = max(0.0, float(isp_margin_db))
     if worst.net_peak_db > 0.05:
-        trim_db = -math.ceil(worst.net_peak_db * 10.0) / 10.0
+        trim_db = -math.ceil((worst.net_peak_db + eff_isp) * 10.0) / 10.0
         safe = False
     else:
         trim_db = 0.0

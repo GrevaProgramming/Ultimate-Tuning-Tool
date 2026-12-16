@@ -136,22 +136,122 @@ def build_crossover_plot(
     )
 
 
+def _filter_above_ambient(
+    frequencies_hz: list[float],
+    magnitude_db: list[float],
+    ambient_freqs_hz: Optional[list[float]] = None,
+    ambient_mag_db: Optional[list[float]] = None,
+    min_snr_db: float = 8.0,
+) -> tuple[np.ndarray, np.ndarray]:
+    """Filter finite FR arrays and exclude bins within min_snr_db of the ambient noise floor."""
+    if not frequencies_hz or not magnitude_db or len(frequencies_hz) != len(magnitude_db):
+        return np.array([], dtype=np.float64), np.array([], dtype=np.float64)
+    rf = np.asarray(frequencies_hz, dtype=np.float64)
+    rm = np.asarray(magnitude_db, dtype=np.float64)
+    fin = np.isfinite(rf) & np.isfinite(rm) & (rf > 0.0)
+    if not np.any(fin):
+        return np.array([], dtype=np.float64), np.array([], dtype=np.float64)
+    rf, rm = rf[fin], rm[fin]
+    order = np.argsort(rf)
+    rf, rm = rf[order], rm[order]
+
+    if ambient_freqs_hz and ambient_mag_db and len(ambient_freqs_hz) == len(ambient_mag_db) and len(ambient_freqs_hz) >= 4:
+        af = np.asarray(ambient_freqs_hz, dtype=np.float64)
+        am = np.asarray(ambient_mag_db, dtype=np.float64)
+        a_fin = np.isfinite(af) & np.isfinite(am) & (af > 0.0)
+        if int(np.sum(a_fin)) >= 4:
+            af_s, am_s = af[a_fin], am[a_fin]
+            ao = np.argsort(af_s)
+            af_s, am_s = af_s[ao], am_s[ao]
+            amb_i = np.interp(rf, af_s, am_s)
+            cov = (rf >= float(af_s[0]) * 0.9) & (rf <= float(af_s[-1]) * 1.1)
+            snr_ok = (~cov) | ((rm - amb_i) >= float(min_snr_db))
+            if int(np.sum(snr_ok)) >= 6:
+                rf, rm = rf[snr_ok], rm[snr_ok]
+    return rf, rm
+
+
+def _optimize_acoustic_lr24_corner(
+    rf: np.ndarray,
+    rm: np.ndarray,
+    target_hz: float,
+    slope_db: int,
+    filter_type: str,
+    kind: str,
+    *,
+    min_corner_hz: float = 15.0,
+) -> Optional[float]:
+    """Numerically align the electrical corner frequency so raw+filter hits -6 dB at target_hz (LR24)."""
+    if len(rf) < 6:
+        return None
+    fc_t = max(min_corner_hz, float(target_hz))
+    lo = max(15.0, float(rf[0]), fc_t * 0.30)
+    hi = min(20000.0, float(rf[-1]), fc_t * 3.30)
+    if hi <= lo * 1.4:
+        return None
+
+    grid = np.geomspace(lo, hi, 64)
+    raw_i = np.interp(grid, rf, rm)
+    pb_mask = (grid >= fc_t * 1.35) if kind == "hpf" else (grid <= fc_t * 0.72)
+    if int(np.sum(pb_mask)) < 4:
+        pb_mask = (grid >= fc_t) if kind == "hpf" else (grid <= fc_t)
+    if not np.any(pb_mask):
+        return None
+    pb_ref = float(np.median(raw_i[pb_mask]))
+
+    target_lr = pb_ref + _filter_response_db(grid, fc_t, 24, "Linkwitz-Riley", kind)
+    active = (target_lr - pb_ref) >= -28.0
+    weights = np.where((grid >= fc_t * 0.70) & (grid <= fc_t * 1.40), 3.0, 1.0)
+    weights = np.where(active, weights, 0.0)
+    w_sum = max(float(np.sum(weights)), 1e-9)
+
+    lo_mult = 0.97 if kind == "lpf" else 0.85
+    cands_fc = np.unique(
+        np.clip(
+            np.append(np.geomspace(fc_t * lo_mult, fc_t * 1.25, 21), fc_t),
+            min_corner_hz if kind == "hpf" else 20.0,
+            20000.0,
+        )
+    )
+
+    best_loss = float("inf")
+    best_fc: Optional[float] = None
+    for cand_fc in cands_fc:
+        cand_fc_f = float(cand_fc)
+        comb = raw_i + _filter_response_db(grid, cand_fc_f, slope_db, filter_type, kind)
+        err = comb - target_lr
+        w_rms = float(np.sqrt(np.sum(weights * (err ** 2)) / w_sum))
+        detent = 0.04 * (np.log2(max(cand_fc_f, 1.0) / fc_t) ** 2)
+        loss = w_rms + detent
+        if loss < best_loss:
+            best_loss = loss
+            best_fc = float(round(cand_fc_f))
+    return best_fc
+
+
 def estimate_natural_rolloff_db_per_oct(
     frequencies_hz: list[float],
     magnitude_db: list[float],
     target_hz: float,
+    ambient_freqs_hz: Optional[list[float]] = None,
+    ambient_mag_db: Optional[list[float]] = None,
+    min_snr_db: float = 8.0,
 ) -> float:
     """Estimate the driver's natural low-frequency roll-off (positive dB/oct) below target_hz."""
-    if not frequencies_hz or not magnitude_db or len(frequencies_hz) != len(magnitude_db):
+    freqs, mags = _filter_above_ambient(
+        frequencies_hz, magnitude_db, ambient_freqs_hz, ambient_mag_db, min_snr_db=min_snr_db
+    )
+    if len(freqs) < 4:
         return 0.0
 
-    freqs = np.asarray(frequencies_hz, dtype=np.float64)
-    mags = np.asarray(magnitude_db, dtype=np.float64)
-
-    # Fit linear slope vs log2(f) across [target_hz * 0.45, target_hz * 1.15]
-    lo = max(12.0, target_hz * 0.45)
-    hi = max(lo * 1.3, target_hz * 1.15)
-    mask = (freqs >= lo) & (freqs <= hi) & np.isfinite(mags)
+    # Fit asymptotic stopband slope strictly below target_hz first so flat passband doesn't flatten it
+    lo = max(12.0, target_hz * 0.40)
+    hi = max(lo * 1.25, target_hz * 0.92)
+    mask = (freqs >= lo) & (freqs <= hi)
+    if np.sum(mask) < 4:
+        lo = max(12.0, target_hz * 0.45)
+        hi = max(lo * 1.3, target_hz * 1.15)
+        mask = (freqs >= lo) & (freqs <= hi)
     if np.sum(mask) < 4:
         return 0.0
 
@@ -167,18 +267,23 @@ def solve_lower_crossover(
     raw_frequencies_hz: list[float],
     raw_magnitude_db: list[float],
     target_hpf_hz: float,
+    ambient_freqs_hz: Optional[list[float]] = None,
+    ambient_mag_db: Optional[list[float]] = None,
+    min_snr_db: float = 8.0,
 ) -> LowerCrossoverRecommendation:
-    """Compute electrical HPF slope/type so Natural Roll-off + Electrical Filter ≈ 24 dB/oct LR."""
-    natural = estimate_natural_rolloff_db_per_oct(raw_frequencies_hz, raw_magnitude_db, target_hpf_hz)
+    """Compute electrical HPF settings so Natural Roll-off + Electrical Filter ≈ 24 dB/oct LR."""
+    rf, rm = _filter_above_ambient(
+        raw_frequencies_hz, raw_magnitude_db, ambient_freqs_hz, ambient_mag_db, min_snr_db=min_snr_db
+    )
+    safe_freq = max(channel.min_safe_hz, float(round(target_hpf_hz)))
+    natural = estimate_natural_rolloff_db_per_oct(rf.tolist(), rm.tolist(), safe_freq)
     target_acoustic = 24
-    needed = max(6.0, target_acoustic - natural)
 
-    # Pick closest standard DSP filter slope (6, 12, 18, 24 dB/oct)
     if natural >= 15.0:
         elec_slope = 6
         elec_type = "Butterworth"
         note = (
-            f"Driver exhibits ~{natural:.1f} dB/oct natural roll-off near {target_hpf_hz:.0f} Hz. "
+            f"Driver exhibits ~{natural:.1f} dB/oct natural roll-off near {safe_freq:.0f} Hz. "
             "Adding 6 dB/oct electrical reaches ~24 dB/oct acoustic; verify phase/sum in Step 8."
         )
     elif natural >= 9.0:
@@ -199,11 +304,10 @@ def solve_lower_crossover(
         elec_slope = 24
         elec_type = "Linkwitz-Riley"
         note = (
-            f"Driver is nearly flat through {target_hpf_hz:.0f} Hz (natural roll-off {natural:.1f} dB/oct). "
+            f"Driver is nearly flat through {safe_freq:.0f} Hz (natural roll-off {natural:.1f} dB/oct). "
             "Use a full 24 dB/oct Linkwitz-Riley electrical high-pass."
         )
 
-    safe_freq = max(channel.min_safe_hz, float(round(target_hpf_hz)))
     return LowerCrossoverRecommendation(
         channel_id=channel.id,
         target_acoustic_slope_db=target_acoustic,
@@ -219,17 +323,24 @@ def estimate_natural_hf_rolloff_db_per_oct(
     frequencies_hz: list[float],
     magnitude_db: list[float],
     target_hz: float,
+    ambient_freqs_hz: Optional[list[float]] = None,
+    ambient_mag_db: Optional[list[float]] = None,
+    min_snr_db: float = 8.0,
 ) -> float:
     """Estimate the driver's natural high-frequency roll-off (positive dB/oct drop above target_hz)."""
-    if not frequencies_hz or not magnitude_db or len(frequencies_hz) != len(magnitude_db):
+    freqs, mags = _filter_above_ambient(
+        frequencies_hz, magnitude_db, ambient_freqs_hz, ambient_mag_db, min_snr_db=min_snr_db
+    )
+    if len(freqs) < 4:
         return 0.0
 
-    freqs = np.asarray(frequencies_hz, dtype=np.float64)
-    mags = np.asarray(magnitude_db, dtype=np.float64)
-
-    lo = max(40.0, target_hz * 0.85)
-    hi = min(20000.0, target_hz * 2.2)
-    mask = (freqs >= lo) & (freqs <= hi) & np.isfinite(mags)
+    lo = max(40.0, target_hz * 1.05)
+    hi = min(20000.0, max(lo * 1.3, target_hz * 2.2))
+    mask = (freqs >= lo) & (freqs <= hi)
+    if np.sum(mask) < 4:
+        lo = max(40.0, target_hz * 0.85)
+        hi = min(20000.0, target_hz * 2.2)
+        mask = (freqs >= lo) & (freqs <= hi)
     if np.sum(mask) < 4:
         return 0.0
 
@@ -245,8 +356,11 @@ def solve_upper_crossover(
     next_up_channel: Optional[ChannelConfig],
     raw_frequencies_hz: list[float],
     raw_magnitude_db: list[float],
+    ambient_freqs_hz: Optional[list[float]] = None,
+    ambient_mag_db: Optional[list[float]] = None,
+    min_snr_db: float = 8.0,
 ) -> UpperCrossoverRecommendation:
-    """Solve electrical LPF so Natural HF Roll-off + Electrical LPF ≈ 24 dB/oct LR aligned to next HPF."""
+    """Solve electrical LPF so Natural HF Roll-off + Electrical LPF ≈ 24 dB/oct LR (-6 dB aligned to next HPF)."""
     if next_up_channel is None:
         return UpperCrossoverRecommendation(
             channel_id=channel.id,
@@ -261,40 +375,61 @@ def solve_upper_crossover(
 
     next_hpf = next_up_channel.dsp_state.hpf_hz or next_up_channel.min_safe_hz
     target_lpf_hz = float(round(next_hpf))
-    natural_hf = estimate_natural_hf_rolloff_db_per_oct(raw_frequencies_hz, raw_magnitude_db, target_lpf_hz)
+    rf, rm = _filter_above_ambient(
+        raw_frequencies_hz, raw_magnitude_db, ambient_freqs_hz, ambient_mag_db, min_snr_db=min_snr_db
+    )
+    natural_hf = estimate_natural_hf_rolloff_db_per_oct(rf.tolist(), rm.tolist(), target_lpf_hz)
 
     if natural_hf >= 15.0:
         elec_slope = 6
         elec_type = "Butterworth"
-        # Slightly higher electrical corner to align acoustic -6 dB point with next HPF
-        aligned_lpf = float(round(target_lpf_hz * 1.12))
-        note = (
-            f"Driver rolls off naturally at ~{natural_hf:.1f} dB/oct above {target_lpf_hz:.0f} Hz; "
-            f"6 dB/oct Butterworth LPF at {aligned_lpf:.0f} Hz aligns to {next_up_channel.label}'s {next_hpf:.0f} Hz HPF."
-        )
+        fallback_lpf = float(round(target_lpf_hz * 1.12))
     elif natural_hf >= 9.0:
         elec_slope = 12
         elec_type = "Butterworth"
-        aligned_lpf = float(round(target_lpf_hz * 1.05))
-        note = (
-            f"Natural HF roll-off is ~{natural_hf:.1f} dB/oct; 12 dB/oct Butterworth LPF sums to ~24 dB/oct LR acoustic "
-            f"with {next_up_channel.label}'s {next_hpf:.0f} Hz HPF."
-        )
+        fallback_lpf = float(round(target_lpf_hz * 1.05))
     elif natural_hf >= 4.0:
         elec_slope = 18
         elec_type = "Butterworth"
-        aligned_lpf = target_lpf_hz
-        note = (
-            f"Mild HF roll-off (~{natural_hf:.1f} dB/oct); 18 dB/oct Butterworth LPF aligns to 24 dB/oct LR acoustic."
-        )
+        fallback_lpf = target_lpf_hz
     else:
         elec_slope = 24
         elec_type = "Linkwitz-Riley"
-        aligned_lpf = target_lpf_hz
+        fallback_lpf = target_lpf_hz
+
+    opt_fc = (
+        _optimize_acoustic_lr24_corner(rf, rm, target_lpf_hz, elec_slope, elec_type, "lpf")
+        if elec_slope < 24
+        else None
+    )
+    if opt_fc is not None:
+        aligned_lpf = opt_fc
         note = (
-            f"Flat HF extension through {target_lpf_hz:.0f} Hz ({natural_hf:.1f} dB/oct natural); "
-            f"use 24 dB/oct Linkwitz-Riley LPF matched to {next_up_channel.label}'s {next_hpf:.0f} Hz HPF."
+            f"Natural HF roll-off is ~{natural_hf:.1f} dB/oct above {target_lpf_hz:.0f} Hz; "
+            f"numerically fit {elec_slope} dB/oct {elec_type} LPF @ {aligned_lpf:.0f} Hz aligns the acoustic -6 dB "
+            f"point with {next_up_channel.label}'s {next_hpf:.0f} Hz HPF."
         )
+    else:
+        aligned_lpf = fallback_lpf
+        if elec_slope == 6:
+            note = (
+                f"Driver rolls off naturally at ~{natural_hf:.1f} dB/oct above {target_lpf_hz:.0f} Hz; "
+                f"6 dB/oct Butterworth LPF at {aligned_lpf:.0f} Hz aligns to {next_up_channel.label}'s {next_hpf:.0f} Hz HPF."
+            )
+        elif elec_slope == 12:
+            note = (
+                f"Natural HF roll-off is ~{natural_hf:.1f} dB/oct; 12 dB/oct Butterworth LPF sums to ~24 dB/oct LR acoustic "
+                f"with {next_up_channel.label}'s {next_hpf:.0f} Hz HPF."
+            )
+        elif elec_slope == 18:
+            note = (
+                f"Mild HF roll-off (~{natural_hf:.1f} dB/oct); 18 dB/oct Butterworth LPF aligns to 24 dB/oct LR acoustic."
+            )
+        else:
+            note = (
+                f"Flat HF extension through {target_lpf_hz:.0f} Hz ({natural_hf:.1f} dB/oct natural); "
+                f"use 24 dB/oct Linkwitz-Riley LPF matched to {next_up_channel.label}'s {next_hpf:.0f} Hz HPF."
+            )
 
     return UpperCrossoverRecommendation(
         channel_id=channel.id,

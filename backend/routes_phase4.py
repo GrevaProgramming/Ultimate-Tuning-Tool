@@ -15,7 +15,7 @@ import httpx
 import numpy as np
 from pydantic import BaseModel, Field
 
-from backend.acoustic.eq_engine import compute_system_headroom_plan, fractional_octave_smooth
+from backend.acoustic.eq_engine import compute_system_headroom_plan, fractional_octave_smooth, recommended_isp_margin_db
 from backend.acoustic.phase import AdjacentDriverMeasurement, ApfRecommendation, optimize_lr_apf
 from backend.acoustic.snr import SnrCheckResult
 from backend.acoustic.targets import evaluate_target_curve
@@ -919,7 +919,14 @@ class ApplyHeadroomTrimResponse(BaseModel):
 
 
 def _to_headroom_dto(session: TuningSession) -> SystemHeadroomDto:
-    plan = compute_system_headroom_plan(session.channels, session.peq_bands_by_channel)
+    plan = compute_system_headroom_plan(
+        session.channels,
+        session.peq_bands_by_channel,
+        isp_margin_db=recommended_isp_margin_db(
+            session.peq_bands_by_channel,
+            cut_only=bool(getattr(session, "cut_only", False)),
+        ),
+    )
     return SystemHeadroomDto(
         safe=plan.safe,
         max_net_peak_db=plan.max_net_peak_db,
@@ -943,7 +950,14 @@ async def apply_system_headroom_trim(request: Request, session_id: str) -> Apply
     """Uniformly reduce all channel gains so max PEQ+gain digital peak stays <= 0.0 dBFS."""
     store = _get_store(request)
     session = _require_session(store, session_id)
-    plan = compute_system_headroom_plan(session.channels, session.peq_bands_by_channel)
+    plan = compute_system_headroom_plan(
+        session.channels,
+        session.peq_bands_by_channel,
+        isp_margin_db=recommended_isp_margin_db(
+            session.peq_bands_by_channel,
+            cut_only=bool(getattr(session, "cut_only", False)),
+        ),
+    )
     trim = plan.recommended_uniform_trim_db
 
     if trim < 0.0:

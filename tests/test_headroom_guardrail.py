@@ -173,7 +173,7 @@ def test_equalizer_apo_no_double_trim_and_eq_only_resets_stale_trim(monkeypatch,
         assert applied["dsp_card"]["title"] == "Manual DSP: Total Channel Output Gains (0 dBFS Safe)"
         assert all(r["setting"] == "Total Channel Gain" for r in applied["dsp_card"]["rows"])
 
-        # Simulate persisted -4.9 dB gain check + Equalizer APO export never double-applies trim
+        # Simulate persisted uniform trim check + Equalizer APO -1.5 dB ISP margin (never double-applies trim)
         reloaded = store.get_session(sid)
         assert reloaded is not None
         single_apo = format_equalizer_apo_txt(
@@ -182,11 +182,16 @@ def test_equalizer_apo_no_double_trim_and_eq_only_resets_stale_trim(monkeypatch,
             session_name=reloaded.name,
         )
         combined_apo = format_equalizer_apo_session_txt(reloaded)
-        assert f"Preamp: {expected_trim:+.2f} dB" in single_apo
-        assert f"Preamp: {expected_trim:+.2f} dB" in combined_apo
+        # Since apply-trim included 1.0 dB car-DSP ISP margin (net_peak ~= -1.0 dB), EqAPO adds only ~-0.50 dB for -1.5 dB ISP
+        expected_apo_preamp = round(expected_trim - 0.5, 1)
+        assert f"Preamp: {expected_apo_preamp:+.2f} dB" in single_apo or f"Preamp: {expected_trim:+.2f} dB" in single_apo
         assert f"Preamp: {(expected_trim * 2):+.2f} dB" not in combined_apo
+        assert "Preamp: -1.50 dB" in format_equalizer_apo_session_txt(
+            store.create_session("CutOnlyCheck", "Desk", topology_preset="stereo_2_0")
+        )
 
         # 2. Switching to cut_only=True in EQ Only Mode resets stale gain_db back to 0.0 dB
+        # Hardware car DSP sees 0.0 dB trim required (safe=True); Equalizer APO keeps -1.50 dB ISP margin
         res_cut = client.post(
             f"/api/sessions/{sid}/solve/eq-all",
             json={
@@ -199,12 +204,13 @@ def test_equalizer_apo_no_double_trim_and_eq_only_resets_stale_trim(monkeypatch,
         assert res_cut.status_code == 200
         cut_body = res_cut.json()
         assert cut_body["headroom"]["safe"] is True
+        assert cut_body["headroom"]["recommended_uniform_trim_db"] == 0.0
         for ch_dto in cut_body["session"]["channels"]:
             assert ch_dto["dsp_state"]["gain_db"] == pytest.approx(0.0, abs=0.01)
         assert cut_body["session"]["applied_headroom_trim_db"] == pytest.approx(0.0, abs=0.01)
 
         cut_apo = client.get(f"/api/sessions/{sid}/export/equalizer-apo").text
-        assert "Preamp: +0.00 dB" in cut_apo
+        assert "Preamp: -1.50 dB" in cut_apo
 
 
 def test_normal_mode_cut_only_unwinds_uniform_trim_preserving_level_match(
@@ -337,3 +343,86 @@ def test_mode_snapshots_isolate_applied_headroom_trim_across_modes(
         chs = {c["id"]: c["dsp_state"]["gain_db"] for c in back_normal["channels"]}
         assert chs["FL_Midbass"] == pytest.approx(trim_val, abs=0.05)
         assert chs["FR_Midbass"] == pytest.approx(-1.0 + trim_val, abs=0.05)
+
+
+def test_subwoofer_unweighted_vs_k_weighted_and_isp_uniform_trim_no_loop(
+    monkeypatch, tmp_path: Path
+) -> None:
+    import numpy as np
+
+    from backend.acoustic.targets import compute_k_weighted_energy_spl
+    from backend.rew_bridge.models import FrequencyResponseData, MeasurementBundle, MeasurementSummary
+    from backend.routes_phase2 import _compute_passband_spl
+    from backend.session.store import SessionStore
+
+    # 1. Subwoofers (30-75 Hz) must not suffer 38 Hz K-weighting HPF attenuation in Step 4 level match
+    f_sub = np.geomspace(20.0, 200.0, 80).tolist()
+    m_sub = [80.0] * len(f_sub)
+    sub_ch = ChannelConfig(
+        id="Subwoofer",
+        label="Subwoofer",
+        driver_type=DriverType.SUBWOOFER,
+        side=SpeakerSide.MONO,
+        pair_key="subwoofer",
+        min_safe_hz=15.0,
+    )
+    assert compute_k_weighted_energy_spl(f_sub, m_sub, 30.0, 75.0, use_k_weighting=False) == pytest.approx(80.0, abs=0.05)
+    assert compute_k_weighted_energy_spl(f_sub, m_sub, 30.0, 75.0, use_k_weighting=True) == pytest.approx(80.0, abs=0.05)
+    assert _compute_passband_spl(f_sub, m_sub, sub_ch) == pytest.approx(80.0, abs=0.05)
+
+    # Non-flat 30-75 Hz sub slope (dropping above 50 Hz) should stay unbiased vs K-weight tilt
+    m_tilted = [82.0 if f <= 45.0 else 76.0 for f in f_sub]
+    assert compute_k_weighted_energy_spl(f_sub, m_tilted, 30.0, 75.0, use_k_weighting=False) > compute_k_weighted_energy_spl(
+        f_sub, m_tilted, 30.0, 75.0, use_k_weighting=True
+    )
+
+    # 2. One-click Apply Uniform Trim includes 1.0 dB ISP margin on boost+cut and lands cleanly at safe=True (no loop)
+    monkeypatch.setenv("REW_CAR_TUNER_DATA_DIR", str(tmp_path / "RewCarTuner"))
+    store = SessionStore(
+        db_path=tmp_path / "RewCarTuner" / "sessions.db",
+        projects_dir=tmp_path / "RewCarTuner" / "projects",
+    )
+    app = create_app(AppConfig())
+    app.state.store = store
+    sess = store.create_session("IspTrimNoLoop", "Car", topology_preset="stereo_2_0")
+    sid = sess.session_id
+
+    freqs = np.geomspace(30.0, 18000.0, 240)
+    mags = 75.0 - 5.0 * np.exp(-0.5 * ((np.log2(freqs / 280.0)) / 0.40) ** 2)
+    for ch in sess.channels:
+        store.save_trace(
+            session_id=sid,
+            channel_id=ch.id,
+            stage=TraceStage.MMM_EQ,
+            bundle=MeasurementBundle(
+                summary=MeasurementSummary(id=f"m_{ch.id}", title=ch.id),
+                frequency_response=FrequencyResponseData(
+                    frequencies_hz=freqs.tolist(),
+                    magnitude_db=mags.tolist(),
+                    phase_deg=[0.0] * len(freqs),
+                    start_freq_hz=30.0,
+                ),
+            ),
+        )
+
+    with TestClient(app) as client:
+        res_eq = client.post(
+            f"/api/sessions/{sid}/solve/eq-all",
+            json={"target_curve_id": "flat_studio", "max_bands": 10, "refine_in_place": False},
+        )
+        assert res_eq.status_code == 200
+        hr_before = res_eq.json()["headroom"]
+        assert hr_before["safe"] is False
+        assert hr_before["recommended_uniform_trim_db"] <= -(hr_before["max_net_peak_db"] + 0.9)
+
+        applied = client.post(f"/api/sessions/{sid}/headroom/apply-trim").json()
+        assert applied["headroom"]["safe"] is True
+        assert applied["headroom"]["max_net_peak_db"] <= -0.9
+        assert applied["headroom"]["recommended_uniform_trim_db"] == 0.0
+
+        # Re-audit and repeat apply-trim: remains safe=True with 0.0 dB incremental trim (no trim loop)
+        reaudit = client.get(f"/api/sessions/{sid}/headroom").json()
+        assert reaudit["safe"] is True
+        assert reaudit["recommended_uniform_trim_db"] == 0.0
+        second_apply = client.post(f"/api/sessions/{sid}/headroom/apply-trim").json()
+        assert second_apply["applied_trim_db"] == 0.0

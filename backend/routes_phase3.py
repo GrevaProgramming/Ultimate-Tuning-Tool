@@ -32,6 +32,7 @@ from backend.acoustic.eq_engine import (
     fractional_octave_smooth,
     parse_rew_peq_txt,
     recompute_predicted_eq_curve,
+    recommended_isp_margin_db,
     run_unsmoothed_eq_engine,
 )
 from backend.acoustic.phase import (
@@ -74,6 +75,7 @@ from backend.routes_phase2 import (
     _get_store,
     _get_uia_trigger,
     _has_sim_rew,
+    _load_ambient_arrays,
     _make_rew_client,
     _maybe_apply_software_cal,
     _require_channel,
@@ -857,7 +859,14 @@ def _reset_stale_headroom_trim(session: TuningSession, eff_cut_only: bool) -> No
 
 
 def _build_headroom_dto(session: TuningSession) -> SystemHeadroomDto:
-    hr_plan = compute_system_headroom_plan(session.channels, session.peq_bands_by_channel)
+    hr_plan = compute_system_headroom_plan(
+        session.channels,
+        session.peq_bands_by_channel,
+        isp_margin_db=recommended_isp_margin_db(
+            session.peq_bands_by_channel,
+            cut_only=bool(getattr(session, "cut_only", False)),
+        ),
+    )
     return SystemHeadroomDto(
         safe=hr_plan.safe,
         max_net_peak_db=hr_plan.max_net_peak_db,
@@ -1230,7 +1239,14 @@ async def solve_unsmoothed_eq(
     store.save_session(session)
 
     _peq_pk, ch_net_pk, ch_pk_freq = evaluate_channel_electrical_peak(band_dicts, channel.dsp_state.gain_db)
-    hr_plan = compute_system_headroom_plan(session.channels, session.peq_bands_by_channel)
+    hr_plan = compute_system_headroom_plan(
+        session.channels,
+        session.peq_bands_by_channel,
+        isp_margin_db=recommended_isp_margin_db(
+            session.peq_bands_by_channel,
+            cut_only=bool(getattr(session, "cut_only", False)),
+        ),
+    )
     hr_dto = SystemHeadroomDto(
         safe=hr_plan.safe,
         max_net_peak_db=hr_plan.max_net_peak_db,
@@ -1744,7 +1760,14 @@ async def solve_all_eq(
     session.current_step = max(session.current_step, 7)
     store.save_session(session)
 
-    hr_plan = compute_system_headroom_plan(session.channels, session.peq_bands_by_channel)
+    hr_plan = compute_system_headroom_plan(
+        session.channels,
+        session.peq_bands_by_channel,
+        isp_margin_db=recommended_isp_margin_db(
+            session.peq_bands_by_channel,
+            cut_only=bool(getattr(session, "cut_only", False)),
+        ),
+    )
     hr_dto = SystemHeadroomDto(
         safe=hr_plan.safe,
         max_net_peak_db=hr_plan.max_net_peak_db,
@@ -1995,6 +2018,7 @@ async def solve_upper_crossovers(request: Request, session_id: str) -> SolveUppe
     store = _get_store(request)
     session = _require_session(store, session_id)
     traces = store.list_traces(session_id)
+    amb_freqs, amb_mag = _load_ambient_arrays(store, session)
 
     present_ranks = sorted({_BAND_ORDER.get(ch.driver_type, 1) for ch in session.channels})
     analyses: list[UpperCrossoverDto] = []
@@ -2029,7 +2053,14 @@ async def solve_upper_crossovers(request: Request, session_id: str) -> SolveUppe
             freqs = arrs.get("fr_freqs", np.array([])).tolist()
             mags = arrs.get("fr_mag", np.array([])).tolist()
 
-        rec = solve_upper_crossover(ch, next_up, freqs, mags)
+        rec = solve_upper_crossover(
+            ch,
+            next_up,
+            freqs,
+            mags,
+            ambient_freqs_hz=amb_freqs,
+            ambient_mag_db=amb_mag,
+        )
         slopes_ok = False
         status_msg: Optional[str] = None
         existing_lpf = ch.dsp_state.lpf_hz
@@ -2245,6 +2276,7 @@ async def solve_phase_alignment(request: Request, session_id: str) -> SolvePhase
     store = _get_store(request)
     session = _require_session(store, session_id)
     traces = store.list_traces(session_id)
+    amb_freqs, amb_mag = _load_ambient_arrays(store, session)
 
     phase_traces: dict[str, TraceRecord] = {}
     for ch in session.channels:

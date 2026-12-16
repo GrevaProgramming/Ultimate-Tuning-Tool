@@ -224,3 +224,96 @@ def compute_pair_target_curve(
         base = base + 20.0 * np.log10(np.maximum(mag_lp, 1e-9))
     base = np.maximum(-40.0, base)
     return np.round(base, 2).tolist()
+
+
+def k_weighting_db(freqs_hz: np.ndarray, sample_rate_hz: float = 48000.0) -> np.ndarray:
+    """Evaluate exact ITU-R BS.1770-4 2-stage K-weighting magnitude curve in dB."""
+    f = np.clip(np.asarray(freqs_hz, dtype=np.float64), 1.0, sample_rate_hz * 0.49)
+    w = 2.0 * np.pi * f / float(sample_rate_hz)
+    z1 = np.exp(-1j * w)
+    z2 = np.exp(-2j * w)
+
+    # Stage 1: pre-filter high-shelf (+4.0 dB above ~1.68 kHz, head-related contour)
+    f0_1 = 1681.974450955533
+    q_1 = 0.7071752369554196
+    vh = 10.0 ** (3.999843853973347 / 20.0)
+    vb = vh ** 0.4996667741545416
+    k1 = np.tan(np.pi * f0_1 / float(sample_rate_hz))
+    d1 = 1.0 + k1 / q_1 + k1 * k1
+    h1_num = ((vh + vb * k1 / q_1 + k1 * k1) / d1) + (2.0 * (k1 * k1 - vh) / d1) * z1 + ((vh - vb * k1 / q_1 + k1 * k1) / d1) * z2
+    h1_den = 1.0 + (2.0 * (k1 * k1 - 1.0) / d1) * z1 + ((1.0 - k1 / q_1 + k1 * k1) / d1) * z2
+
+    # Stage 2: RLB high-pass (~38.1 Hz, Q=0.500)
+    f0_2 = 38.13547087602444
+    q_2 = 0.5003270373238773
+    k2 = np.tan(np.pi * f0_2 / float(sample_rate_hz))
+    d2 = 1.0 + k2 / q_2 + k2 * k2
+    h2_num = (1.0 / d2) + (-2.0 / d2) * z1 + (1.0 / d2) * z2
+    h2_den = 1.0 + (2.0 * (k2 * k2 - 1.0) / d2) * z1 + ((1.0 - k2 / q_2 + k2 * k2) / d2) * z2
+
+    mag = (np.abs(h1_num) / np.maximum(np.abs(h1_den), 1e-12)) * (
+        np.abs(h2_num) / np.maximum(np.abs(h2_den), 1e-12)
+    )
+    return 20.0 * np.log10(np.maximum(mag, 1e-12))
+
+
+def compute_k_weighted_energy_spl(
+    freqs_hz: list[float],
+    mag_db: list[float],
+    lo_hz: float,
+    hi_hz: float,
+    *,
+    use_k_weighting: bool = True,
+    ambient_freqs_hz: Optional[list[float]] = None,
+    ambient_mag_db: Optional[list[float]] = None,
+    min_snr_db: float = 8.0,
+) -> float:
+    """Compute normalized K-weighted linear-power energy average SPL (dB) over [lo_hz, hi_hz]."""
+    rf = np.asarray(freqs_hz, dtype=np.float64)
+    rm = np.asarray(mag_db, dtype=np.float64)
+    finite = np.isfinite(rf) & np.isfinite(rm) & (rf > 0.0)
+    if not np.any(finite):
+        return 0.0
+    rf = rf[finite]
+    rm = rm[finite]
+    order = np.argsort(rf)
+    rf, rm = rf[order], rm[order]
+
+    lo = max(float(rf[0]), float(lo_hz))
+    hi = min(float(rf[-1]), max(lo * 1.15, float(hi_hz)))
+    if hi <= lo:
+        lo, hi = float(rf[0]), float(rf[-1])
+    if hi <= lo:
+        return round(float(rm[0]), 2)
+
+    grid = np.geomspace(lo, hi, 96)
+    sig_grid = np.interp(grid, rf, rm)
+
+    valid_mask = np.ones_like(grid, dtype=bool)
+    if ambient_freqs_hz and ambient_mag_db and len(ambient_freqs_hz) == len(ambient_mag_db):
+        af = np.asarray(ambient_freqs_hz, dtype=np.float64)
+        am = np.asarray(ambient_mag_db, dtype=np.float64)
+        a_fin = np.isfinite(af) & np.isfinite(am) & (af > 0.0)
+        if int(np.sum(a_fin)) >= 4:
+            af_s, am_s = af[a_fin], am[a_fin]
+            ao = np.argsort(af_s)
+            af_s, am_s = af_s[ao], am_s[ao]
+            amb_grid = np.interp(grid, af_s, am_s)
+            cov = (grid >= float(af_s[0]) * 0.9) & (grid <= float(af_s[-1]) * 1.1)
+            snr_ok = (~cov) | ((sig_grid - amb_grid) >= float(min_snr_db))
+            if int(np.sum(snr_ok)) >= 6:
+                valid_mask = snr_ok
+
+    g_use = grid[valid_mask]
+    m_use = sig_grid[valid_mask]
+    if use_k_weighting:
+        kw_db = k_weighting_db(g_use)
+        w = 10.0 ** (kw_db / 10.0)
+    else:
+        w = np.ones_like(g_use)
+    w_sum = max(float(np.sum(w)), 1e-12)
+    # Clip extreme outlier spikes relative to median by +18 dB max so a tiny rogue bin never blows up energy average
+    med_m = float(np.median(m_use))
+    m_clipped = np.minimum(m_use, med_m + 18.0)
+    lin_power = np.sum((w / w_sum) * (10.0 ** (m_clipped / 10.0)))
+    return round(float(10.0 * np.log10(max(lin_power, 1e-12))), 2)

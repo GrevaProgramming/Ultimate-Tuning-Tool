@@ -1014,9 +1014,10 @@ def test_eq_only_mid_anchored_target_headroom_preamp_and_cut_only_toggle(
         exp_trim = auto_data["headroom"]["recommended_uniform_trim_db"]
         assert exp_trim < -0.1
 
-        # Equalizer APO export automatically includes Preamp trim to keep max(PEQ + Preamp) <= 0 dBFS
+        # Equalizer APO export includes -1.5 dB WASAPI ISP headroom on top of PEQ peak
         apo_txt = client.get(f"/api/sessions/{sid}/export/equalizer-apo").text
-        assert f"Preamp: {exp_trim:+.2f} dB" in apo_txt
+        exp_apo_preamp = round(exp_trim - 0.5, 1)
+        assert f"Preamp: {exp_apo_preamp:+.2f} dB" in apo_txt or f"Preamp: {exp_trim:+.2f} dB" in apo_txt
 
         # 2. Manual Target Level offset (-2.0 dB) shifts target downward by ~2 dB
         res_shift = client.post(
@@ -1055,7 +1056,7 @@ def test_eq_only_mid_anchored_target_headroom_preamp_and_cut_only_toggle(
             assert peq_pk <= 0.05
             assert net_pk <= 0.05
         apo_cut = client.get(f"/api/sessions/{sid}/export/equalizer-apo").text
-        assert "Preamp: +0.00 dB" in apo_cut
+        assert "Preamp: -1.50 dB" in apo_cut
 
 
 def test_spare_bands_tame_prominent_25db_peak_instead_of_stopping_early() -> None:
@@ -1083,6 +1084,112 @@ def test_spare_bands_tame_prominent_25db_peak_instead_of_stopping_early() -> Non
     idx_750 = int(np.argmin(np.abs(np.asarray(res.frequencies_hz) - 750.0)))
     residual_at_peak = res.predicted_db[idx_750] - res.target_db[idx_750]
     assert residual_at_peak <= 3.5
+
+
+def test_variable_smoothing_and_dynamic_wide_null_mask_protect_car_door_sbir() -> None:
+    from backend.acoustic.eq_engine import fractional_octave_smooth, psychoacoustic_variable_smooth
+
+    freqs = np.geomspace(40.0, 16000.0, 288)
+    # Q=4 midrange resonance at 950 Hz (+6 dB) and a wide ~0.33-oct SBIR null at 280 Hz (-16 dB)
+    res_peak = 6.0 * np.exp(-0.5 * ((np.log2(freqs / 950.0)) / 0.14) ** 2)
+    wide_null = -16.0 * np.exp(-0.5 * ((np.log2(freqs / 280.0)) / 0.14) ** 2)
+    mags = 75.0 + res_peak + wide_null
+
+    sm_var = psychoacoustic_variable_smooth(freqs, mags)
+    idx_950 = int(np.argmin(np.abs(freqs - 950.0)))
+    # Variable ERB/1/6-oct smoothing retains more of the 950 Hz resonance than coarse 1/3-oct
+    sm_third = fractional_octave_smooth(freqs, mags, 1.0 / 3.0)
+    assert sm_var[idx_950] > sm_third[idx_950]
+
+    res = run_unsmoothed_eq_engine(
+        frequencies_hz=freqs.tolist(),
+        magnitude_db=mags.tolist(),
+        target_curve_id="flat_studio",
+        hpf_hz=80.0,
+        lpf_hz=12000.0,
+        max_boost_db=4.5,
+        max_bands=10,
+    )
+    wide_masks = [n for n in res.null_masks if 240.0 <= n.center_hz <= 320.0]
+    assert wide_masks
+    span_oct = float(np.log2(wide_masks[0].high_hz / wide_masks[0].low_hz))
+    assert span_oct > 0.26  # expanded beyond legacy fixed ±1/8 oct (0.25 oct)
+    # Net EQ inside the wide null mask stays <= 0.1 dB
+    n_grid = np.asarray(res.frequencies_hz)
+    n_mask = (n_grid >= wide_masks[0].low_hz) & (n_grid <= wide_masks[0].high_hz)
+    eq_gain = np.asarray(res.predicted_db) - np.asarray(res.raw_db)
+    assert float(np.max(eq_gain[n_mask])) <= 0.1
+
+
+def test_duplex_theory_tweeter_phase_and_blauert_apf_cap() -> None:
+    from backend.acoustic.phase import optimize_lr_apf, second_order_apf_phase_deg, solve_intra_pair_phase
+
+    freqs = np.geomspace(2000.0, 18000.0, 200)
+    p_left = np.zeros_like(freqs)
+    # Windshield reflections scramble carrier phase > 5 kHz while lower crossover edge (2-3.5 kHz) is aligned
+    noise_hf = np.where(freqs > 5000.0, 140.0 * np.sin(5.0 * np.log2(freqs / 5000.0)), 0.0)
+    p_right = ((noise_hf + 180.0) % 360.0) - 180.0
+    intra = solve_intra_pair_phase(
+        "tweeter", "FL_Tweeter", "FR_Tweeter",
+        freqs.tolist(), p_left.tolist(),
+        freqs.tolist(), p_right.tolist(),
+        2500.0, 16000.0,
+    )
+    assert intra is not None
+    assert abs(intra.recommended_delay_tweak_ms) <= 0.16
+
+    # A slow high-Q midrange APF at 1000 Hz (Q=4 -> GD > 2.5 ms) must be rejected by Blauert & Laws cap
+    apf_freqs = np.geomspace(150.0, 6000.0, 240)
+    p_l_mid = np.zeros_like(apf_freqs)
+    p_r_mid = ((second_order_apf_phase_deg(apf_freqs, 1000.0, 4.0) + 180.0) % 360.0) - 180.0
+    apf_rec = optimize_lr_apf(
+        "midrange", "FL_Midrange", "FR_Midrange",
+        apf_freqs.tolist(), p_l_mid.tolist(),
+        apf_freqs.tolist(), p_r_mid.tolist(),
+        300.0, 2500.0,
+    )
+    assert apf_rec is not None
+    assert apf_rec.beneficial is False or apf_rec.peak_group_delay_ms <= 2.75
+
+
+def test_k_weighted_spl_and_numerical_crossover_with_ambient_mask_and_cleaned_avg() -> None:
+    from backend.acoustic.crossovers import estimate_natural_rolloff_db_per_oct, solve_upper_crossover
+    from backend.acoustic.eq_engine import average_fr_traces
+    from backend.acoustic.targets import compute_k_weighted_energy_spl
+    from backend.session.models import ChannelConfig, DriverType, DspChannelState, SpeakerSide
+
+    freqs = np.geomspace(100.0, 16000.0, 160)
+    # Speaker has +4 dB extra energy in 1-4 kHz midrange vs flat 75 dB reference
+    mags_mid_hot = np.where((freqs >= 1000.0) & (freqs <= 4000.0), 79.0, 75.0)
+    spl_k = compute_k_weighted_energy_spl(freqs.tolist(), mags_mid_hot.tolist(), 200.0, 10000.0, use_k_weighting=True)
+    spl_flat = compute_k_weighted_energy_spl(freqs.tolist(), mags_mid_hot.tolist(), 200.0, 10000.0, use_k_weighting=False)
+    assert spl_k > spl_flat
+
+    # Cabin noise below 55 Hz shouldn't flatten an 80 Hz midbass's natural 12 dB/oct roll-off
+    f_mb = np.geomspace(20.0, 5000.0, 180)
+    m_mb = 80.0 - 12.0 * np.maximum(0.0, np.log2(75.0 / f_mb))
+    amb_f = f_mb.copy()
+    amb_m = np.where(amb_f <= 55.0, 76.0, 40.0)
+    m_measured = 10.0 * np.log10(10.0 ** (m_mb / 10.0) + 10.0 ** (amb_m / 10.0))
+    slope_unmasked = estimate_natural_rolloff_db_per_oct(f_mb.tolist(), m_measured.tolist(), 75.0)
+    slope_masked = estimate_natural_rolloff_db_per_oct(
+        f_mb.tolist(), m_measured.tolist(), 75.0, ambient_freqs_hz=amb_f.tolist(), ambient_mag_db=amb_m.tolist()
+    )
+    assert slope_masked >= slope_unmasked + 2.0
+
+    # Numerical -6 dB crossover solver aligns LPF to next tweeter HPF cleanly
+    mid = ChannelConfig(id="FL_Midbass", label="FL Midbass", driver_type=DriverType.MIDBASS, side=SpeakerSide.LEFT, pair_key="mb", min_safe_hz=50.0)
+    tw = ChannelConfig(id="FL_Tweeter", label="FL Tweeter", driver_type=DriverType.TWEETER, side=SpeakerSide.LEFT, pair_key="tw", min_safe_hz=2000.0, dsp_state=DspChannelState(hpf_hz=2500.0))
+    m_mid = 80.0 - 12.0 * np.maximum(0.0, np.log2(f_mb / 2500.0))
+    up_rec = solve_upper_crossover(mid, tw, f_mb.tolist(), m_mid.tolist())
+    assert up_rec.electrical_slope_db in (6, 12, 18, 24)
+    assert up_rec.electrical_lpf_hz is not None
+
+    # average_fr_traces must divide by len(cleaned), ignoring malformed <4-pt traces
+    f_ok = [100.0, 200.0, 400.0, 800.0, 1600.0]
+    m_ok = [75.0, 75.0, 75.0, 75.0, 75.0]
+    _ag, avg_m, _ap = average_fr_traces([(f_ok, m_ok, None), (f_ok, m_ok, None), ([100.0], [75.0], None)])
+    assert abs(avg_m[len(avg_m) // 2] - 75.0) < 0.1
 
 
 

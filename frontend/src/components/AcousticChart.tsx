@@ -1920,8 +1920,15 @@ export function AcousticChart({
                 <label className="row" style={{ gap: "0.3rem" }}>
                   <span className="muted">Visual Smoothing:</span>
                   <select
-                    value={smoothingDenom}
-                    onChange={(e) => setSmoothingDenom(Number(e.target.value) as DisplaySmoothingDenom)}
+                    value={String(smoothingDenom)}
+                    onChange={(e) => {
+                      const raw = e.target.value;
+                      setSmoothingDenom(
+                        raw === "variable" || raw === "psychoacoustic"
+                          ? raw
+                          : (Number(raw) as DisplaySmoothingDenom)
+                      );
+                    }}
                     style={{ padding: "0.15rem 0.35rem", fontSize: "0.74rem" }}
                   >
                     {DISPLAY_SMOOTHING_OPTIONS.map((opt) => (

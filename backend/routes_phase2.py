@@ -34,6 +34,7 @@ from backend.acoustic.safety import (
     validate_sweep_range,
 )
 from backend.acoustic.snr import SnrCheckResult, evaluate_snr
+from backend.acoustic.targets import compute_k_weighted_energy_spl
 from backend.acoustic.time_align import (
     assess_impulse_clarity,
     compute_impulse_ta_pass,
@@ -599,6 +600,19 @@ def _maybe_mark_step2_complete(store: SessionStore, session: TuningSession) -> N
             session.dirty_steps = [s for s in session.dirty_steps if s != 2]
 
 
+def _load_ambient_arrays(store: Any, session: TuningSession) -> tuple[Optional[list[float]], Optional[list[float]]]:
+    """Load saved cabin ambient baseline frequency & SPL arrays if present."""
+    if not session.ambient_baseline_trace_id:
+        return None, None
+    try:
+        amb = store.load_trace_arrays(session.ambient_baseline_trace_id)
+    except Exception:
+        return None, None
+    if "fr_freqs" not in amb or "fr_mag" not in amb:
+        return None, None
+    return amb["fr_freqs"].tolist(), amb["fr_mag"].tolist()
+
+
 def _check_trace_snr(
     store: SessionStore,
     session: TuningSession,
@@ -976,11 +990,14 @@ async def _capture_channel_measurement(
                 raw_m = raw_arrs.get("fr_mag", np.array([])).tolist()
             except Exception:
                 pass
+        amb_freqs, amb_mag = _load_ambient_arrays(store, session)
         slope_rec = solve_lower_crossover(
             channel=channel,
             raw_frequencies_hz=raw_f,
             raw_magnitude_db=raw_m,
             target_hpf_hz=dist_res.recommended_hpf_hz,
+            ambient_freqs_hz=amb_freqs,
+            ambient_mag_db=amb_mag,
         )
         nf_guidance = {
             "current_hpf_hz": dist_res.current_hpf_hz,
@@ -1870,6 +1887,7 @@ async def solve_lower_crossovers(
     store = _get_store(request)
     session = _require_session(store, session_id)
 
+    amb_freqs, amb_mag = _load_ambient_arrays(store, session)
     traces = store.list_traces(session_id)
     raw_by_ch = {t.channel_id: t for t in traces if t.stage == TraceStage.RAW}
     nf_by_ch = {t.channel_id: t for t in traces if t.stage == TraceStage.NEARFIELD_DISTORTION}
@@ -1946,6 +1964,8 @@ async def solve_lower_crossovers(
             raw_frequencies_hz=raw_freqs,
             raw_magnitude_db=raw_mag,
             target_hpf_hz=floor_res.recommended_hpf_hz,
+            ambient_freqs_hz=amb_freqs,
+            ambient_mag_db=amb_mag,
         )
         slopes_ok = False
         status_msg: Optional[str] = None
@@ -2078,11 +2098,14 @@ async def recalculate_hpf_slope(
             raw_mag = raw_arrs.get("fr_mag", np.array([])).tolist()
         except Exception:
             pass
+    amb_freqs, amb_mag = _load_ambient_arrays(store, session)
     rec = solve_lower_crossover(
         channel=channel,
         raw_frequencies_hz=raw_freqs,
         raw_magnitude_db=raw_mag,
         target_hpf_hz=float(payload.hpf_hz),
+        ambient_freqs_hz=amb_freqs,
+        ambient_mag_db=amb_mag,
     )
     return RecalculateHpfSlopeResponse(
         channel_id=channel.id,
@@ -2247,10 +2270,14 @@ async def start_channel_id_pink_noise(
         raise HTTPException(status_code=503, detail=str(exc)) from exc
 
 
-def _compute_passband_spl(freqs_hz: list[float], mag_db: list[float], channel: ChannelConfig) -> float:
-    """Compute energy-average passband SPL (dB) for a driver within its usable acoustic band."""
-    f = np.asarray(freqs_hz, dtype=np.float64)
-    m = np.asarray(mag_db, dtype=np.float64)
+def _compute_passband_spl(
+    freqs_hz: list[float],
+    mag_db: list[float],
+    channel: ChannelConfig,
+    ambient_freqs_hz: Optional[list[float]] = None,
+    ambient_mag_db: Optional[list[float]] = None,
+) -> float:
+    """Compute K-weighted energy-average passband SPL (dB) within the driver's usable band."""
     if channel.driver_type == DriverType.SUBWOOFER:
         lo = float(channel.dsp_state.hpf_hz or 30.0)
         hi = float(channel.dsp_state.lpf_hz or 95.0)
@@ -2263,11 +2290,16 @@ def _compute_passband_spl(freqs_hz: list[float], mag_db: list[float], channel: C
     else:
         lo = max(80.0, float(channel.dsp_state.hpf_hz or channel.min_safe_hz) * 1.15)
         hi = min(3500.0, float(channel.dsp_state.lpf_hz or 2500.0) * 0.85)
-    mask = (f >= lo) & (f <= max(lo * 1.25, hi)) & np.isfinite(m)
-    if not np.any(mask):
-        mask = np.isfinite(m)
-    vals = m[mask]
-    return round(float(np.median(vals)), 2)
+    return compute_k_weighted_energy_spl(
+        freqs_hz,
+        mag_db,
+        lo,
+        max(lo * 1.25, hi),
+        use_k_weighting=(channel.driver_type != DriverType.SUBWOOFER),
+        ambient_freqs_hz=ambient_freqs_hz,
+        ambient_mag_db=ambient_mag_db,
+        min_snr_db=8.0,
+    )
 
 
 @router.post("/sessions/{session_id}/measure/level", response_model=MeasureLevelResponse)
@@ -2354,11 +2386,14 @@ async def measure_channel_level(
     if not payload.use_mock:
         await _cleanup_rew_measurement(request, trace.rew_measurement_id)
     snr_check = _check_trace_snr(store, session, bundle, channel)
+    amb_freqs, amb_mag = _load_ambient_arrays(store, session)
     spl_db = (
         _compute_passband_spl(
             bundle.frequency_response.frequencies_hz,
             bundle.frequency_response.magnitude_db,
             channel,
+            ambient_freqs_hz=amb_freqs,
+            ambient_mag_db=amb_mag,
         )
         if bundle.frequency_response is not None
         else 0.0
@@ -2375,6 +2410,7 @@ async def solve_mic_levels(
     store = _get_store(request)
     session = _require_session(store, session_id)
     all_traces = store.list_traces(session_id)
+    amb_freqs, amb_mag = _load_ambient_arrays(store, session)
 
     channel_spl_db: dict[str, float] = {}
     warnings: list[str] = []
@@ -2391,6 +2427,8 @@ async def solve_mic_levels(
                 arrs["fr_freqs"].tolist(),
                 arrs["fr_mag"].tolist(),
                 ch,
+                ambient_freqs_hz=amb_freqs,
+                ambient_mag_db=amb_mag,
             )
 
     if len(channel_spl_db) < 2:
@@ -2750,6 +2788,7 @@ async def submit_ear_check(
 async def list_session_traces(request: Request, session_id: str) -> list[TraceRecord]:
     store = _get_store(request)
     session = _require_session(store, session_id)
+    amb_freqs, amb_mag = _load_ambient_arrays(store, session)
     traces = store.list_traces(session_id)
     if session.tuning_mode != TuningMode.EQ_ONLY:
         active_ids = {c.id for c in session.channels}

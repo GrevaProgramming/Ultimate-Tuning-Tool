@@ -5,6 +5,15 @@ All notable changes to **Ultimate Tuning Tool (UTT)** are documented in this fil
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [1.7.0] - 2026-12-16
+
+### Psychoacoustic Variable Smoothing, Duplex Phase Weighting, K-Weighted Level Matching & ISP Headroom
+- **Variable EQ Smoothing, Unsmoothed Null/Spike Detection & Dynamic Null Widths (`eq_engine.py`, `smoothing.ts`, `AcousticChart.tsx`):** Switched internal EQ tonal shaping (`smooth_db` / `cur_smooth`) to variable resolution (`1/24 oct` below `400 Hz` blending to `1/6 oct` in the midrange and `1/3 oct` in treble) with continuous ear-sensitivity weights (`1.45x` across `500 Hz–4 kHz`), while keeping null & reflection-spike detection strictly on the unsmoothed `raw_db` trace and dynamically sizing null masks (`0.06–0.35 oct` per side) from `raw_db` vs surrounding shoulders. Added **`Variable (1/24–1/3)`** and **`Psychoacoustic`** display-only options to the Graph Inspector's `Visual Smoothing` selector.
+- **Duplex Theory Phase Weighting & Blauert/Laws APF Guard (`phase.py`):** Weighted `solve_intra_pair_phase()` toward `200–1200 Hz` carrier ITD localization (with `±0.15 ms` edge-anchored polarity detection on `>= 2 kHz` tweeters) and enforced the frequency-dependent Blauert & Laws peak group-delay ceiling (`12.0 ms <= 100 Hz`, `4.0 ms @ 500 Hz`, `2.0 ms @ 1.5 kHz`, `1.5 ms >= 2.5 kHz`) in `optimize_lr_apf()`.
+- **K-Weighted Level Matching & Target Anchoring (`targets.py`, `eq_engine.py`, `routes_phase2.py`):** Implemented ITU-R BS.1770-4 `k_weighting_db()` and `compute_k_weighted_energy_spl()` for Step 4 passband level matching and target-curve anchoring with `< 8.0 dB` ambient noise-floor masking, while keeping `20–80 Hz` subwoofers unweighted so the 38 Hz K-weighting HPF never penalizes bass SPL.
+- **Numerical Acoustic `-6 dB` Crossover Fit & Ambient Slope Mask (`crossovers.py`, `eq_engine.py`, `routes_phase2.py`, `routes_phase3.py`):** Added `_optimize_acoustic_lr24_corner()` to numerically align upper LPF acoustic `-6 dB` handoffs, tightened HPF natural roll-off fit windows (`[0.40 * fc, 0.92 * fc]`), masked `< 8.0 dB` ambient noise before crossover/EQ fitting, and fixed `average_fr_traces()` to divide by `len(cleaned)`.
+- **True-Peak / ISP Headroom Margin (`exporter.py`, `eq_engine.py`, `routes_phase3.py`, `routes_phase4.py`, `HeadroomBar.tsx`):** Added automatic `-1.5 dB` Equalizer APO `isp_headroom_db` margin to clear Windows WASAPI `CAudioLimiter` without double-trimming persisted gains, and `recommended_isp_margin_db()` (`1.0 dB` ISP margin when trimming boost+cut EQ; strictly `0.0 dB` / `safe=True` on Cut-Only Mode for hardware car DSPs).
+
 ## [1.6.1] - 2026-12-15
 
 ### Mid-Anchored EQ Only Target, Total Channel Gain Trims & Spare-Band Peak Taming

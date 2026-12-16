@@ -126,6 +126,44 @@ def _wrap_deg(angle_deg: np.ndarray) -> np.ndarray:
     return (angle_deg + 180.0) % 360.0 - 180.0
 
 
+def _duplex_itd_weights(freqs: np.ndarray) -> np.ndarray:
+    """Duplex Theory weighting: strong 200-1200 Hz ITD dominance, smooth roll-off > 1.2 kHz."""
+    f = np.maximum(np.asarray(freqs, dtype=np.float64), 1.0)
+    w = np.ones_like(f)
+    w = np.where(f < 200.0, 0.85, w)
+    mid_roll = (f > 1200.0) & (f <= 2000.0)
+    w = np.where(
+        mid_roll,
+        1.0 - 0.75 * (np.log2(np.maximum(f, 1200.0) / 1200.0) / math.log2(2000.0 / 1200.0)),
+        w,
+    )
+    hi_band = (f > 2000.0) & (f <= 6000.0)
+    w = np.where(
+        hi_band,
+        0.15 - 0.10 * (np.log2(np.maximum(f, 2000.0) / 2000.0) / math.log2(6000.0 / 2000.0)),
+        w,
+    )
+    w = np.where(f > 6000.0, 0.05, w)
+    return w
+
+
+def _max_audible_group_delay_ms(fc_hz: float) -> float:
+    """Blauert & Laws (1978) frequency-dependent peak group-delay audibility ceiling (ms)."""
+    fc = max(20.0, float(fc_hz))
+    if fc <= 100.0:
+        return 12.0
+    if fc <= 500.0:
+        t = math.log2(fc / 100.0) / math.log2(500.0 / 100.0)
+        return 12.0 - t * (12.0 - 4.0)
+    if fc <= 1500.0:
+        t = math.log2(fc / 500.0) / math.log2(1500.0 / 500.0)
+        return 4.0 - t * (4.0 - 2.0)
+    if fc <= 2500.0:
+        t = math.log2(fc / 1500.0) / math.log2(2500.0 / 1500.0)
+        return 2.0 - t * (2.0 - 1.5)
+    return 1.5
+
+
 def _evaluate_candidate_delay_and_polarity(
     freqs: np.ndarray,
     phase_a_deg: np.ndarray,
@@ -191,8 +229,17 @@ def solve_intra_pair_phase(
     p_l = np.rad2deg(np.interp(grid, lf, lp))
     p_r = np.rad2deg(np.interp(grid, rf, rp))
 
+    duplex_w = _duplex_itd_weights(grid)
+    delay_limit_ms = 0.5
+    if lo >= 2000.0:
+        # Pure tweeter passband (> 2 kHz): focus strictly on lower edge & tight ±0.15 ms window
+        # so 180° polarity inversions still resolve without chasing 6-16 kHz reflection phase.
+        edge_hi = min(hi, lo * 2.0)
+        duplex_w = np.where(grid <= edge_hi, 1.0, 0.05)
+        delay_limit_ms = 0.15
+
     invert, delay_ms, err_before, err_after = _evaluate_candidate_delay_and_polarity(
-        grid, p_l, p_r, delay_range_ms=0.5, steps=41
+        grid, p_l, p_r, delay_range_ms=delay_limit_ms, steps=41, weights=duplex_w
     )
 
     actions: list[str] = []
@@ -592,7 +639,7 @@ def optimize_lr_apf(
             if order == 1
             else (1000.0 * (2.0 * float(q_val or 0.71))) / (math.pi * max(fc, 1.0))
         )
-        if peak_gd_ms > 12.0:
+        if peak_gd_ms > _max_audible_group_delay_ms(fc):
             return
         cand_after = _wrap_deg(adjusted - (c0 + slope * grid))
         cand_before = _wrap_deg(raw_diff - (c0 + slope * grid))

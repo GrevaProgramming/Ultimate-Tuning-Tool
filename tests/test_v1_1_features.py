@@ -167,8 +167,8 @@ def test_minidsp_biquad_helix_pack_and_eqapo_exporters() -> None:
     assert "a0=" not in mini_xo_apf
 
     eqapo = format_equalizer_apo_txt(ch, bands, apf_recommendations=apfs, session_name="Civic Type R")
-    assert "Auto headroom preamp trim (-1.00 dB)" in eqapo
-    assert "Preamp: -2.00 dB" in eqapo
+    assert "Auto headroom preamp trim (-2.50 dB" in eqapo
+    assert "Preamp: -3.50 dB" in eqapo
     assert "Filter: ON HPQ Fc 80.0 Hz Q 0.7071" in eqapo
     assert "Filter: ON LPQ Fc 3200.0 Hz Q 0.7071" in eqapo
     assert "Filter: ON PK Fc 240.0 Hz Gain -3.50 dB Q 3.00" in eqapo
