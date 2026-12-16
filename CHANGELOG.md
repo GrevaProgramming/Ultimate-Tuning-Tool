@@ -5,6 +5,17 @@ All notable changes to **Ultimate Tuning Tool (UTT)** are documented in this fil
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [1.7.1] - 2026-12-16
+
+### EQ Only `05 Export` Workflow (PC Software EQ & Hardware DSP Presets)
+- **Dedicated `05 Export` Step (`App.tsx`, `EqOnlyWorkflow.tsx`, `EqOnlyExportPanel.tsx`):** Added Step 05 Export to EQ Only Mode (locked cleanly until solved PEQ bands exist, with a `Go to Export →` CTA on Step 04 and mode-switching clamping guards).
+- **PC & Software EQ Exports (`exporter.py`, `routes_phase4.py`):**
+  - **Equalizer APO (`.txt`):** Consolidated session export preserving the `-1.5 dB` Windows `CAudioLimiter`/ISP margin without double-trimming persisted channel gains.
+  - **Peace Equalizer (`.peace`):** Valid INI preset format (`[General]` `PreAmp=`, `[Speakers]`, and per-channel 1-based `[Frequencies]` / `[Gains]` / `[Qualities]` / `[FilterTypes]` sections) with `-1.5 dB` ISP protection.
+  - **Fletcher EQ (`.txt`):** Clean per-channel standard REW Filter Settings `.txt` files (`FL_Main_Fletcher_REW_PEQ.txt`, `FR_Main_Fletcher_REW_PEQ.txt`, etc.) for separate Left/Right import (Fletcher v0.7.0+).
+- **Car & Hardware DSP Exports (`exporter.py`, `routes_phase4.py`):** Added Goldhorn tab-separated Freq/Gain/Q manual entry sheets, combined REW session `.txt`, and `generic_peq.csv` exports alongside existing Helix DSP PC-Tool and MiniDSP (`48 kHz` / `96 kHz`) biquad exports, all excluding `"removed"` in-place PEQ bands and bundled in `.zip`.
+- **Save-Text Security & Test Isolation (`routes_phase4.py`, `tests/test_eq_only_exports.py`):** Added strict Windows-safe filename sanitization (blocking `..`, path separators, illegal characters, and reserved device names) and directory containment validation on `POST /export/save-text`.
+
 ## [1.7.0] - 2026-12-16
 
 ### Psychoacoustic Variable Smoothing, Duplex Phase Weighting, K-Weighted Level Matching & ISP Headroom

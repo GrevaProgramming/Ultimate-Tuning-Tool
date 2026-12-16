@@ -14,6 +14,7 @@ import {
 import { AcousticChart, AcousticChartPeqOverlay, AcousticChartSeries } from "../components/AcousticChart";
 import { AllHiddenChartPlaceholder, ChannelLegendBar } from "../components/ChannelLegendBar";
 import { DetailFlap } from "../components/Disclosure";
+import { EqOnlyExportPanel } from "../components/EqOnlyExportPanel";
 import { HeadroomBar } from "../components/HeadroomBar";
 import { ManualDspCard, ManualDspChannelTab } from "../components/ManualDspCard";
 import { MaxBandsControl } from "../components/MaxBandsControl";
@@ -27,13 +28,13 @@ import { Step1HardwareSetup } from "./Step1HardwareSetup";
 const COMPARE_COLORS = ["#34d399", "#f59e0b", "#38bdf8", "#a78bfa", "#ff8ca0"];
 
 interface Props {
-  step: 0 | 1 | 2 | 3 | 4;
+  step: 0 | 1 | 2 | 3 | 4 | 5;
   session: TuningSession;
   useMock: boolean;
   rewStatus?: RewDetectionStatus | null;
   onRewStatusChange?: (s: RewDetectionStatus) => void;
   onSessionUpdate: (s: TuningSession) => void;
-  onStepChange: (nextStep: 0 | 1 | 2 | 3 | 4) => void;
+  onStepChange: (nextStep: 0 | 1 | 2 | 3 | 4 | 5) => void;
 }
 
 export function EqOnlyWorkflow({
@@ -800,6 +801,39 @@ export function EqOnlyWorkflow({
     );
   }
 
+  if (step === 5) {
+    return (
+      <StepShell
+        step={5}
+        title="EQ Only · Step 5: Export EQ & DSP Presets"
+        subtitle="Export your solved EQ Only tune cleanly to PC Equalizer software (Equalizer APO, Peace, Fletcher EQ) or hardware DSPs (Helix, MiniDSP, Goldhorn, Generic REW/CSV)."
+        stepTitle="Export"
+        tags={[
+          {
+            label: `EQ Only · ${submodeLabel}`,
+            tone: "info",
+            tooltip: "Export solved PEQ filters with ISP headroom & total channel output gains.",
+          },
+        ]}
+        guideContent={
+          <p style={{ margin: 0, fontSize: "0.84rem" }}>
+            Choose your PC Equalizer software or hardware DSP below, preview the generated config or biquads, copy to
+            clipboard or download the ready-to-import file, and check the headroom / channel gain reminder before
+            enabling.
+          </p>
+        }
+      >
+        <EqOnlyExportPanel session={session} onBackToEq={() => onStepChange(4)} />
+        <div className="step-footer" style={{ marginTop: "0.9rem" }}>
+          <button type="button" className="btn" onClick={() => onStepChange(4)}>
+            ← Back to Step 4 (Measure &amp; PEQ Loop)
+          </button>
+          <span />
+        </div>
+      </StepShell>
+    );
+  }
+
   return (
     <StepShell
       step={4}
@@ -1337,7 +1371,18 @@ export function EqOnlyWorkflow({
         <button type="button" className="btn" onClick={() => onStepChange(3)}>
           ← Back to Step 3
         </button>
-        <span />
+        <button
+          type="button"
+          className="btn primary"
+          disabled={
+            !Object.values(session.peq_bands_by_channel || {}).some((b) =>
+              Array.isArray(b) ? b.some((band) => band.change_status !== "removed") : false
+            )
+          }
+          onClick={() => onStepChange(5)}
+        >
+          Go to Export →
+        </button>
       </div>
     </StepShell>
   );

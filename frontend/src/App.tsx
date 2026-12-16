@@ -38,7 +38,25 @@ const EQ_ONLY_STEPS = [
   { id: 2, title: "Target & Topology" },
   { id: 3, title: "Current Crossovers" },
   { id: 4, title: "Measure & PEQ Loop" },
+  { id: 5, title: "Export" },
 ];
+
+const hasSolvedEqBands = (sess: TuningSession | null | undefined): boolean =>
+  Boolean(
+    sess &&
+      Object.values(sess.peq_bands_by_channel || {}).some((b) =>
+        Array.isArray(b) ? b.some((band) => band.change_status !== "removed") : false
+      )
+  );
+
+const clampStepForSession = (sess: TuningSession, desiredStep?: number): number => {
+  const raw = desiredStep ?? sess.current_step ?? 0;
+  if (sess.tuning_mode === "eq_only") {
+    const maxStep = hasSolvedEqBands(sess) ? 5 : 4;
+    return Math.max(0, Math.min(maxStep, raw));
+  }
+  return Math.max(0, Math.min(10, raw));
+};
 
 export function App() {
   const [rewStatus, setRewStatus] = useState<RewDetectionStatus | null>(null);
@@ -62,11 +80,7 @@ export function App() {
 
   const openSession = (sess: TuningSession, forceLaunchPrompt = false) => {
     setActiveSession(sess);
-    setActiveStep(
-      sess.tuning_mode === "eq_only"
-        ? Math.max(0, Math.min(4, sess.current_step || 0))
-        : Math.min(10, sess.current_step)
-    );
+    setActiveStep(clampStepForSession(sess));
     if (forceLaunchPrompt || !hasSeenLaunchModeModal(sess.session_id)) {
       setShowLaunchModal(true);
     }
@@ -143,11 +157,13 @@ export function App() {
     setActiveSession(updated);
     setSessions((prev) => prev.map((s) => (s.session_id === updated.session_id ? updated : s)));
     if (updated.tuning_mode === "eq_only") {
-      if (modeChanged || activeStep < 0 || activeStep > 4) {
-        setActiveStep(Math.max(0, Math.min(4, updated.current_step || 0)));
+      if (modeChanged || activeStep < 0 || activeStep > 5) {
+        setActiveStep(clampStepForSession(updated));
+      } else if (activeStep === 5 && !hasSolvedEqBands(updated)) {
+        setActiveStep(4);
       }
     } else if (modeChanged) {
-      setActiveStep(Math.min(10, updated.current_step || 0));
+      setActiveStep(clampStepForSession(updated));
     }
   };
 
@@ -254,11 +270,7 @@ export function App() {
             setSessions((prev) => prev.map((s) => (s.session_id === target.session_id ? target : s)));
           }
           setActiveSession(target);
-          setActiveStep(
-            target.tuning_mode === "eq_only"
-              ? Math.max(0, Math.min(4, target.current_step || 0))
-              : Math.min(10, target.current_step || 0)
-          );
+          setActiveStep(clampStepForSession(target));
         }}
         onClose={() => setShowLaunchModal(false)}
       />
@@ -467,10 +479,16 @@ export function App() {
             {(activeSession?.tuning_mode === "eq_only" ? EQ_ONLY_STEPS : STEPS).map((st) => {
               const done = activeSession?.completed_steps.includes(st.id);
               const dirty = activeSession?.dirty_steps.includes(st.id);
+              const isEqOnlyExportLocked =
+                activeSession?.tuning_mode === "eq_only" &&
+                st.id === 5 &&
+                !hasSolvedEqBands(activeSession);
               return (
                 <button
                   key={st.id}
                   type="button"
+                  disabled={isEqOnlyExportLocked}
+                  title={isEqOnlyExportLocked ? "Solve at least one speaker's PEQ in Step 04 first" : undefined}
                   className={`step-btn ${activeStep === st.id ? "active" : ""}`}
                   onClick={() => requestStepNavigation(st.id, "enter")}
                 >
@@ -540,7 +558,7 @@ export function App() {
 
           {activeSession && activeSession.tuning_mode === "eq_only" && (
             <EqOnlyWorkflow
-              step={Math.max(0, Math.min(4, activeStep)) as 0 | 1 | 2 | 3 | 4}
+              step={Math.max(0, Math.min(5, activeStep)) as 0 | 1 | 2 | 3 | 4 | 5}
               session={activeSession}
               useMock={useMock}
               rewStatus={rewStatus}

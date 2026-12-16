@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import csv
 import io
 import math
 from typing import Any, Optional
@@ -9,6 +10,29 @@ import zipfile
 
 from backend.acoustic.eq_engine import compute_system_headroom_plan, evaluate_channel_electrical_peak
 from backend.session.models import ChannelConfig, TuningSession
+
+
+def _active_peq_bands(bands: list[dict[str, Any]], min_abs_gain_db: float = 0.05) -> list[dict[str, Any]]:
+    """Return active PEQ bands, strictly excluding 'removed' in-place slots and near-zero tweaks."""
+    return [
+        b
+        for b in bands
+        if b.get("change_status") != "removed" and abs(float(b.get("gain_db", 0.0))) >= min_abs_gain_db
+    ]
+
+
+def _compute_session_pc_preamp(
+    session: TuningSession,
+    isp_headroom_db: float = 1.5,
+) -> tuple[float, float, float]:
+    """Return (uniform_extra_trim_db, effective_global_preamp_db, eff_isp) without double-trimming gain_db."""
+    eff_isp = max(0.0, float(isp_headroom_db))
+    hr = compute_system_headroom_plan(session.channels, session.peq_bands_by_channel, isp_margin_db=eff_isp)
+    needed_trim_db = hr.max_net_peak_db + eff_isp
+    uniform_trim_db = -math.ceil(needed_trim_db * 10.0) / 10.0 if needed_trim_db > 0.05 else 0.0
+    channel_preamps = [round(float(ch.dsp_state.gain_db) + uniform_trim_db, 2) for ch in session.channels]
+    global_preamp_db = min(channel_preamps) if channel_preamps else round(uniform_trim_db, 2)
+    return uniform_trim_db, global_preamp_db, eff_isp
 
 
 def _speed_of_sound_cm_per_ms() -> float:
@@ -191,14 +215,15 @@ def format_rew_generic_peq_txt(
         "",
         "Equaliser: Generic",
     ]
-    for idx, b in enumerate(bands, start=1):
+    active_bands = _active_peq_bands(bands, min_abs_gain_db=0.0)
+    for idx, b in enumerate(active_bands, start=1):
         freq = float(b.get("freq_hz", 1000.0))
         gain = float(b.get("gain_db", 0.0))
         q_val = float(b.get("q", 1.0))
         lines.append(
             f"Filter {idx:>2d}: ON  PK       Fc {freq:>8.1f} Hz  Gain {gain:>+6.2f} dB  Q {q_val:>5.2f}"
         )
-    if not bands:
+    if not active_bands:
         lines.append("Filter  1: None")
     lines.append("")
     return "\n".join(lines)
@@ -212,6 +237,7 @@ def format_minidsp_biquads_txt(
     """Format PEQ bands as pure paste-ready MiniDSP cascaded biquads (zero comments)."""
     del channel  # Signature preserved for direct callers; output must contain zero '#' lines
     sr = 48000 if int(sample_rate) <= 48000 else 96000
+    active_bands = _active_peq_bands(bands, min_abs_gain_db=0.0)
     biquads = [
         compute_rbj_peaking_biquad(
             freq_hz=float(b.get("freq_hz", 1000.0)),
@@ -219,7 +245,7 @@ def format_minidsp_biquads_txt(
             q=float(b.get("q", 1.0)),
             sample_rate=float(sr),
         )
-        for b in bands
+        for b in active_bands
     ]
     return _format_biquad_blocks(biquads)
 
@@ -296,7 +322,7 @@ def format_helix_manual_sheet(session: TuningSession) -> str:
         delay_cm = st.delay_ms * c_cm_ms
         pol = "Inverted (180 deg)" if st.inverted else "Normal (0 deg)"
         apfs = _beneficial_apfs_for_channel(ch.id, session.apf_recommendations)
-        peq_count = len(session.peq_bands_by_channel.get(ch.id, []))
+        peq_count = len(_active_peq_bands(session.peq_bands_by_channel.get(ch.id, []), min_abs_gain_db=0.0))
 
         lines.append(f"[{ch.id}] {ch.label}")
         lines.append(f"  High-Pass (HPF) : {hpf}")
@@ -326,7 +352,7 @@ def format_equalizer_apo_txt(
 ) -> str:
     """Format channel gain, crossovers, PEQ, and Step 9 APF filters in Equalizer APO syntax."""
     st = channel.dsp_state
-    active_bands = [b for b in bands if b.get("change_status") != "removed" and abs(float(b.get("gain_db", 0.0))) >= 0.05]
+    active_bands = _active_peq_bands(bands)
     eff_isp = max(0.0, float(isp_headroom_db))
     if extra_preamp_db is None:
         _pk, net_peak_db, _pk_f = evaluate_channel_electrical_peak(active_bands, channel_gain_db=float(st.gain_db))
@@ -412,10 +438,7 @@ def format_equalizer_apo_session_txt(
     isp_headroom_db: float = 1.5,
 ) -> str:
     """Format a combined Equalizer APO configuration covering every active channel in the session."""
-    eff_isp = max(0.0, float(isp_headroom_db))
-    hr = compute_system_headroom_plan(session.channels, session.peq_bands_by_channel, isp_margin_db=eff_isp)
-    needed_trim_db = hr.max_net_peak_db + eff_isp
-    uniform_trim_db = -math.ceil(needed_trim_db * 10.0) / 10.0 if needed_trim_db > 0.05 else 0.0
+    uniform_trim_db, _global_preamp, eff_isp = _compute_session_pc_preamp(session, isp_headroom_db=isp_headroom_db)
     sections = [
         f"# Ultimate Tuning Tool (UTT) Equalizer APO Combined Config — {session.name}",
         f"# Target: {session.selected_target_curve_id} · Mode: {session.tuning_mode.value}",
@@ -435,6 +458,146 @@ def format_equalizer_apo_session_txt(
         )
         sections.append("")
     return "\n".join(sections)
+
+
+def format_peace_equalizer_ini(
+    session: TuningSession,
+    isp_headroom_db: float = 1.5,
+) -> str:
+    """Format solved session PEQ into a Peace Equalizer (.peace) INI preset with per-channel sections."""
+    _uniform_trim_db, global_preamp_db, eff_isp = _compute_session_pc_preamp(
+        session, isp_headroom_db=isp_headroom_db
+    )
+    lines = [
+        f"; Ultimate Tuning Tool (UTT) Peace Equalizer Preset — {session.name}",
+        "; Install: Copy into C:\\Program Files\\EqualizerAPO\\config\\ and open from Peace GUI (or click Import).",
+        f"; PreAmp includes -{eff_isp:.1f} dB Windows CAudioLimiter/ISP headroom protection (no double-trimming).",
+        "",
+        "[General]",
+        f"PreAmp={global_preamp_db:.2f}",
+        "",
+        "[Speakers]",
+    ]
+    for idx, ch in enumerate(session.channels):
+        lines.append(f"Speaker{idx}={_equalizer_apo_channel_name(ch)}")
+        lines.append(f"SpeakerLabel{idx}={ch.label}")
+    lines.append("")
+
+    for ch_idx, ch in enumerate(session.channels):
+        suffix = "" if ch_idx == 0 else str(ch_idx)
+        active_bands = _active_peq_bands(session.peq_bands_by_channel.get(ch.id, []))
+        lines.append(f"; --- {ch.label} ({ch.id} -> Channel: {_equalizer_apo_channel_name(ch)}) ---")
+        lines.append(f"[Frequencies{suffix}]")
+        for b_idx, b in enumerate(active_bands, start=1):
+            lines.append(f"Frequency{b_idx}={float(b.get('freq_hz', 1000.0)):.1f}")
+        lines.append(f"[Gains{suffix}]")
+        for b_idx, b in enumerate(active_bands, start=1):
+            lines.append(f"Gain{b_idx}={float(b.get('gain_db', 0.0)):.2f}")
+        lines.append(f"[Qualities{suffix}]")
+        for b_idx, b in enumerate(active_bands, start=1):
+            lines.append(f"Quality{b_idx}={float(b.get('q', 1.0)):.2f}")
+        lines.append(f"[FilterTypes{suffix}]")
+        for b_idx, _b in enumerate(active_bands, start=1):
+            lines.append(f"FilterType{b_idx}=0")
+        lines.append("")
+    return "\n".join(lines)
+
+
+def format_fletcher_eq_txt(
+    session: TuningSession,
+    channel_id: Optional[str] = None,
+) -> str:
+    """Format a single channel's solved PEQ in standard REW Filter Settings .txt syntax for Fletcher EQ."""
+    if channel_id:
+        target_ch = next((ch for ch in session.channels if ch.id == channel_id), None)
+    else:
+        target_ch = session.channels[0] if session.channels else None
+
+    if target_ch is None:
+        return "\n".join([
+            "Filter Settings file",
+            "",
+            "Room EQ V5.40",
+            "Dated: Ultimate Tuning Tool (UTT) Export",
+            f"Notes: {session.name}",
+            "",
+            "Equaliser: Generic",
+            "Filter  1: None",
+            "",
+        ])
+
+    bands = session.peq_bands_by_channel.get(target_ch.id, [])
+    return format_rew_generic_peq_txt(target_ch, bands, session_name=session.name)
+
+
+def format_goldhorn_manual_sheet(session: TuningSession) -> str:
+    """Format a Goldhorn DSP tab-separated Freq/Gain/Q sheet with total channel output gain trims."""
+    lines = [
+        "=" * 72,
+        "ULTIMATE TUNING TOOL (UTT) — GOLDHORN DSP SETUP & PEQ ENTRY SHEET",
+        f"Session : {session.name} ({session.vehicle or 'System Unspecified'})",
+        f"Topology: {session.topology_preset} | Target: {session.selected_target_curve_id}",
+        "=" * 72,
+        "HOW TO LOAD INTO GOLDHORN DSP:",
+        "  1. Set each channel's Output Gain to Total Gain below to avoid digital clipping.",
+        "  2. Use Goldhorn's REW PEQ import with each channel's Generic REW .txt file,",
+        "     or copy/enter the tab-separated Band / Freq / Gain / Q rows below.",
+        "",
+    ]
+    for ch in session.channels:
+        st = ch.dsp_state
+        active_bands = _active_peq_bands(session.peq_bands_by_channel.get(ch.id, []))
+        lines.append(f"[{ch.id}] {ch.label}")
+        lines.append(f"  Total Channel Output Gain: {st.gain_db:+.1f} dB")
+        if st.hpf_hz is not None and st.hpf_hz > 0:
+            lines.append(f"  HPF: {st.hpf_hz:.1f} Hz @ {st.hpf_slope_db or 24} dB/oct {st.hpf_type or 'Linkwitz-Riley'}")
+        if st.lpf_hz is not None and st.lpf_hz > 0:
+            lines.append(f"  LPF: {st.lpf_hz:.1f} Hz @ {st.lpf_slope_db or 24} dB/oct {st.lpf_type or 'Linkwitz-Riley'}")
+        lines.append("Band\tType\tFreq (Hz)\tGain (dB)\tQ")
+        if not active_bands:
+            lines.append("-\tBypass\t0.0\t0.00\t1.00")
+        else:
+            for idx, b in enumerate(active_bands, start=1):
+                lines.append(
+                    f"{idx}\tPK\t{float(b.get('freq_hz', 1000.0)):.1f}\t"
+                    f"{float(b.get('gain_db', 0.0)):+.2f}\t{float(b.get('q', 1.0)):.2f}"
+                )
+        lines.append("")
+    lines.append("=" * 72)
+    return "\n".join(lines)
+
+
+def format_rew_generic_session_txt(session: TuningSession) -> str:
+    """Format a combined multi-channel REW Generic PEQ text document for quick inspection/export."""
+    sections: list[str] = []
+    for ch in session.channels:
+        bands = session.peq_bands_by_channel.get(ch.id, [])
+        sections.append(f"# === {ch.label} ({ch.id}) | Total Channel Output Gain: {ch.dsp_state.gain_db:+.1f} dB ===")
+        sections.append(format_rew_generic_peq_txt(ch, bands, session_name=session.name).rstrip())
+        sections.append("")
+    return "\n".join(sections)
+
+
+def format_generic_peq_csv(session: TuningSession) -> str:
+    """Format all active session PEQ bands and total channel gains as CSV."""
+    buf = io.StringIO()
+    writer = csv.writer(buf, lineterminator="\n")
+    writer.writerow(["Channel", "ChannelID", "TotalGain_dB", "Band", "Type", "Freq_Hz", "Gain_dB", "Q", "Role"])
+    for ch in session.channels:
+        active_bands = _active_peq_bands(session.peq_bands_by_channel.get(ch.id, []))
+        for idx, b in enumerate(active_bands, start=1):
+            writer.writerow([
+                ch.label,
+                ch.id,
+                f"{ch.dsp_state.gain_db:+.2f}",
+                idx,
+                "PK",
+                f"{float(b.get('freq_hz', 1000.0)):.1f}",
+                f"{float(b.get('gain_db', 0.0)):+.2f}",
+                f"{float(b.get('q', 1.0)):.2f}",
+                str(b.get("role", "peq")),
+            ])
+    return buf.getvalue()
 
 
 def format_full_car_tuning_sheet(session: TuningSession) -> str:
@@ -537,6 +700,7 @@ def build_peq_export_zip(session: TuningSession) -> bytes:
                     sample_rate=48000,
                 ),
             )
+            zf.writestr(f"fletcher/{ch.id}_Fletcher_REW_PEQ.txt", rew_txt)
             zf.writestr(
                 f"equalizer_apo/{ch.id}_EQAPO.txt",
                 format_equalizer_apo_txt(
@@ -546,6 +710,10 @@ def build_peq_export_zip(session: TuningSession) -> bytes:
                     session_name=session.name,
                 ),
             )
+        safe_sess = "".join(c if c.isalnum() or c in "-_" else "_" for c in session.name).strip("_") or "utt_tune"
         zf.writestr("helix_dsp_pc_tool/Helix_Manual_Entry_Sheet.txt", format_helix_manual_sheet(session))
+        zf.writestr(f"peace/{safe_sess}_Peace.peace", format_peace_equalizer_ini(session))
+        zf.writestr(f"goldhorn/{safe_sess}_Goldhorn_Sheet.txt", format_goldhorn_manual_sheet(session))
+        zf.writestr("generic_peq.csv", format_generic_peq_csv(session))
         zf.writestr("Full_Car_Tuning_Sheet.txt", format_full_car_tuning_sheet(session))
     return buf.getvalue()

@@ -27,11 +27,16 @@ from backend.dsp_targets.exporter import (
     build_peq_export_zip,
     format_equalizer_apo_session_txt,
     format_equalizer_apo_txt,
+    format_fletcher_eq_txt,
     format_full_car_tuning_sheet,
+    format_generic_peq_csv,
+    format_goldhorn_manual_sheet,
     format_helix_manual_sheet,
     format_minidsp_biquads_txt,
     format_minidsp_xo_apf_biquads_txt,
+    format_peace_equalizer_ini,
     format_rew_generic_peq_txt,
+    format_rew_generic_session_txt,
 )
 from backend.dsp_targets.manual_dsp import ManualDspAdapter
 from backend.rew_bridge.automation import MmmCoordinator, SweepTriggerBackend
@@ -638,6 +643,146 @@ async def save_equalizer_apo_to_disk(
         "saved_path": str(dest),
         "bytes_written": len(raw_bytes),
         "content": content,
+    }
+
+
+@router.get("/sessions/{session_id}/export/peace")
+async def export_peace_ini(request: Request, session_id: str) -> PlainTextResponse:
+    store = _get_store(request)
+    session = _require_session(store, session_id)
+    safe_sess = "".join(c if c.isalnum() or c in "-_" else "_" for c in session.name).strip("_") or "utt_tune"
+    content = format_peace_equalizer_ini(session)
+    return PlainTextResponse(
+        content=content,
+        headers={"Content-Disposition": f'attachment; filename="{safe_sess}_Peace.peace"'},
+    )
+
+
+@router.get("/sessions/{session_id}/export/fletcher")
+async def export_fletcher_eq(
+    request: Request,
+    session_id: str,
+    channel_id: Optional[str] = None,
+) -> PlainTextResponse:
+    store = _get_store(request)
+    session = _require_session(store, session_id)
+    if channel_id:
+        target_ch = _require_channel(session, channel_id)
+    elif session.channels:
+        target_ch = session.channels[0]
+    else:
+        raise HTTPException(status_code=400, detail="Session has no active speaker channels")
+    content = format_fletcher_eq_txt(session, channel_id=target_ch.id)
+    return PlainTextResponse(
+        content=content,
+        headers={"Content-Disposition": f'attachment; filename="{target_ch.id}_Fletcher_REW_PEQ.txt"'},
+    )
+
+
+@router.get("/sessions/{session_id}/export/goldhorn")
+async def export_goldhorn_sheet(request: Request, session_id: str) -> PlainTextResponse:
+    store = _get_store(request)
+    session = _require_session(store, session_id)
+    safe_sess = "".join(c if c.isalnum() or c in "-_" else "_" for c in session.name).strip("_") or "utt_tune"
+    content = format_goldhorn_manual_sheet(session)
+    return PlainTextResponse(
+        content=content,
+        headers={"Content-Disposition": f'attachment; filename="{safe_sess}_Goldhorn_Sheet.txt"'},
+    )
+
+
+@router.get("/sessions/{session_id}/export/rew-session")
+async def export_rew_session_txt(request: Request, session_id: str) -> PlainTextResponse:
+    store = _get_store(request)
+    session = _require_session(store, session_id)
+    safe_sess = "".join(c if c.isalnum() or c in "-_" else "_" for c in session.name).strip("_") or "utt_tune"
+    content = format_rew_generic_session_txt(session)
+    return PlainTextResponse(
+        content=content,
+        headers={"Content-Disposition": f'attachment; filename="{safe_sess}_REW_PEQ_All.txt"'},
+    )
+
+
+@router.get("/sessions/{session_id}/export/csv")
+async def export_generic_peq_csv(request: Request, session_id: str) -> PlainTextResponse:
+    store = _get_store(request)
+    session = _require_session(store, session_id)
+    safe_sess = "".join(c if c.isalnum() or c in "-_" else "_" for c in session.name).strip("_") or "utt_tune"
+    content = format_generic_peq_csv(session)
+    return PlainTextResponse(
+        content=content,
+        media_type="text/csv; charset=utf-8",
+        headers={"Content-Disposition": f'attachment; filename="{safe_sess}_PEQ.csv"'},
+    )
+
+
+_WINDOWS_RESERVED_NAMES = {
+    "CON",
+    "PRN",
+    "AUX",
+    "NUL",
+    *{f"COM{i}" for i in range(1, 10)},
+    *{f"LPT{i}" for i in range(1, 10)},
+}
+
+
+def _sanitize_export_filename(raw_name: str) -> str:
+    """Validate and sanitize an export filename cleanly for Windows filesystems without path traversal."""
+    if not raw_name or "\x00" in raw_name or ".." in raw_name or "/" in raw_name or "\\" in raw_name:
+        raise HTTPException(status_code=400, detail="Invalid export filename")
+    if any(ord(c) < 32 or c in '<>:"|?*' for c in raw_name):
+        raise HTTPException(status_code=400, detail="Invalid export filename")
+    clean = raw_name.strip().rstrip(". ")
+    if not clean or Path(clean).stem.upper() in _WINDOWS_RESERVED_NAMES:
+        raise HTTPException(status_code=400, detail="Invalid export filename")
+    return clean
+
+
+class SaveExportTextRequest(BaseModel):
+    filename: str
+    content: str
+    prefer_eqapo_dir: bool = False
+
+
+@router.post("/sessions/{session_id}/export/save-text")
+async def save_generic_export_text(
+    request: Request,
+    session_id: str,
+    payload: SaveExportTextRequest,
+) -> dict[str, Any]:
+    """Write exported filter text/preset safely to EqualizerAPO/config (if requested) or Downloads/exports."""
+    store = _get_store(request)
+    _require_session(store, session_id)
+    safe_name = _sanitize_export_filename(payload.filename)
+    eqapo_dir = Path("C:/Program Files/EqualizerAPO/config")
+    downloads_dir = Path.home() / "Downloads"
+    if payload.prefer_eqapo_dir and eqapo_dir.is_dir():
+        base_dir = eqapo_dir.resolve()
+    elif downloads_dir.is_dir():
+        base_dir = downloads_dir.resolve()
+    else:
+        base_dir = (get_user_data_dir() / "exports").resolve()
+    dest = (base_dir / safe_name).resolve()
+    if dest.parent != base_dir:
+        raise HTTPException(status_code=400, detail="Invalid export path")
+    raw_bytes = payload.content.encode("utf-8")
+    try:
+        dest.parent.mkdir(parents=True, exist_ok=True)
+        dest.write_bytes(raw_bytes)
+    except PermissionError:
+        fallback_base = (
+            downloads_dir.resolve()
+            if downloads_dir.is_dir()
+            else (get_user_data_dir() / "exports").resolve()
+        )
+        dest = (fallback_base / safe_name).resolve()
+        if dest.parent != fallback_base:
+            raise HTTPException(status_code=400, detail="Invalid export path")
+        dest.parent.mkdir(parents=True, exist_ok=True)
+        dest.write_bytes(raw_bytes)
+    return {
+        "saved_path": str(dest),
+        "bytes_written": len(raw_bytes),
     }
 
 

@@ -1377,6 +1377,70 @@ export const api = {
     }
     return resp.text();
   },
+  getPeaceText: async (sessionId: string): Promise<string> => {
+    const resp = await fetch(`/api/sessions/${sessionId}/export/peace`);
+    if (!resp.ok) throw new Error(`Failed to fetch Peace preset (HTTP ${resp.status})`);
+    return resp.text();
+  },
+  getFletcherText: async (sessionId: string, channelId?: string): Promise<string> => {
+    const q = channelId ? `?channel_id=${encodeURIComponent(channelId)}` : "";
+    const resp = await fetch(`/api/sessions/${sessionId}/export/fletcher${q}`);
+    if (!resp.ok) throw new Error(`Failed to fetch Fletcher EQ export (HTTP ${resp.status})`);
+    return resp.text();
+  },
+  getGoldhornText: async (sessionId: string): Promise<string> => {
+    const resp = await fetch(`/api/sessions/${sessionId}/export/goldhorn`);
+    if (!resp.ok) throw new Error(`Failed to fetch Goldhorn sheet (HTTP ${resp.status})`);
+    return resp.text();
+  },
+  getRewSessionText: async (sessionId: string): Promise<string> => {
+    const resp = await fetch(`/api/sessions/${sessionId}/export/rew-session`);
+    if (!resp.ok) throw new Error(`Failed to fetch combined REW PEQ (HTTP ${resp.status})`);
+    return resp.text();
+  },
+  getGenericCsvText: async (sessionId: string): Promise<string> => {
+    const resp = await fetch(`/api/sessions/${sessionId}/export/csv`);
+    if (!resp.ok) throw new Error(`Failed to fetch CSV PEQ table (HTTP ${resp.status})`);
+    return resp.text();
+  },
+  getChannelPeqText: async (sessionId: string, channelId: string): Promise<string> => {
+    const resp = await fetch(`/api/sessions/${sessionId}/export/peq/${encodeURIComponent(channelId)}`);
+    if (!resp.ok) throw new Error(`Failed to fetch REW PEQ (HTTP ${resp.status})`);
+    return resp.text();
+  },
+  getMiniDspBiquadText: async (
+    sessionId: string,
+    channelId: string,
+    sampleRate = 96000,
+    bank: "peq" | "xo_apf" = "peq"
+  ): Promise<string> => {
+    const resp = await fetch(
+      `/api/sessions/${sessionId}/export/minidsp/${encodeURIComponent(channelId)}?sample_rate=${sampleRate}&bank=${bank}`
+    );
+    if (!resp.ok) throw new Error(`Failed to fetch MiniDSP biquads (HTTP ${resp.status})`);
+    return resp.text();
+  },
+  getHelixManualSheetText: async (sessionId: string): Promise<string> => {
+    const resp = await fetch(`/api/sessions/${sessionId}/export/helix-sheet`);
+    if (!resp.ok) throw new Error(`Failed to fetch Helix sheet (HTTP ${resp.status})`);
+    return resp.text();
+  },
+  getHelixRewPeqText: async (sessionId: string, channelId: string): Promise<string> => {
+    const resp = await fetch(`/api/sessions/${sessionId}/export/helix/${encodeURIComponent(channelId)}`);
+    if (!resp.ok) throw new Error(`Failed to fetch Helix REW PEQ (HTTP ${resp.status})`);
+    return resp.text();
+  },
+  saveGenericExportToDisk: (
+    sessionId: string,
+    payload: { filename: string; content: string; prefer_eqapo_dir?: boolean }
+  ) =>
+    apiFetch<{ saved_path: string; bytes_written: number }>(
+      `/api/sessions/${sessionId}/export/save-text`,
+      {
+        method: "POST",
+        body: JSON.stringify(payload),
+      }
+    ),
   saveEqualizerApoToDisk: (
     sessionId: string,
     payload: { channel_id?: string; target_path?: string; filename?: string } = {}
@@ -1439,18 +1503,18 @@ export interface DesktopPyWebViewBridge {
   };
 }
 
-export async function exportEqualizerApoFile(
+export async function saveExportTextFile(
   sessionId: string,
-  channelId?: string
-): Promise<{ savedPath: string | null; cancelled: boolean; content: string }> {
-  const defaultFilename = channelId ? `${channelId}_EQAPO.txt` : "EqualizerAPO_UTT.txt";
-  const content = await api.getEqualizerApoText(sessionId, channelId);
+  defaultFilename: string,
+  content: string,
+  preferEqapoDir = false
+): Promise<{ savedPath: string | null; cancelled: boolean }> {
   const pyw = (window as unknown as { pywebview?: DesktopPyWebViewBridge }).pywebview;
 
   if (pyw?.api?.save_text_file) {
     const dlg = await pyw.api.save_text_file(defaultFilename, content, null);
     if (dlg.cancelled) {
-      return { savedPath: null, cancelled: true, content };
+      return { savedPath: null, cancelled: true };
     }
     if (dlg.permission_denied) {
       throw new Error(
@@ -1458,14 +1522,14 @@ export async function exportEqualizerApoFile(
       );
     }
     if (dlg.saved && dlg.path) {
-      return { savedPath: dlg.path, cancelled: false, content };
+      return { savedPath: dlg.path, cancelled: false };
     }
-    // Fall back to direct backend write if the native dialog was unavailable
-    const saved = await api.saveEqualizerApoToDisk(sessionId, {
-      channel_id: channelId,
+    const saved = await api.saveGenericExportToDisk(sessionId, {
       filename: defaultFilename,
+      content,
+      prefer_eqapo_dir: preferEqapoDir,
     });
-    return { savedPath: saved.saved_path, cancelled: false, content };
+    return { savedPath: saved.saved_path, cancelled: false };
   }
 
   try {
@@ -1479,12 +1543,23 @@ export async function exportEqualizerApoFile(
     link.click();
     link.remove();
     window.setTimeout(() => URL.revokeObjectURL(objUrl), 2000);
-    return { savedPath: defaultFilename, cancelled: false, content };
+    return { savedPath: defaultFilename, cancelled: false };
   } catch {
-    const saved = await api.saveEqualizerApoToDisk(sessionId, {
-      channel_id: channelId,
+    const saved = await api.saveGenericExportToDisk(sessionId, {
       filename: defaultFilename,
+      content,
+      prefer_eqapo_dir: preferEqapoDir,
     });
-    return { savedPath: saved.saved_path, cancelled: false, content };
+    return { savedPath: saved.saved_path, cancelled: false };
   }
+}
+
+export async function exportEqualizerApoFile(
+  sessionId: string,
+  channelId?: string
+): Promise<{ savedPath: string | null; cancelled: boolean; content: string }> {
+  const defaultFilename = channelId ? `${channelId}_EQAPO.txt` : "EqualizerAPO_UTT.txt";
+  const content = await api.getEqualizerApoText(sessionId, channelId);
+  const res = await saveExportTextFile(sessionId, defaultFilename, content, true);
+  return { ...res, content };
 }
