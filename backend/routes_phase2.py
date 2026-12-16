@@ -1144,6 +1144,16 @@ async def update_session(
                 "applied_headroom_trim_db": session.applied_headroom_trim_db,
                 "cut_only": session.cut_only,
                 "target_level_offset_db": session.target_level_offset_db,
+                "rolloff_protection": session.rolloff_protection,
+                "protective_hpf_enabled": session.protective_hpf_enabled,
+                "protective_hpf_hz": session.protective_hpf_hz,
+                "protective_hpf_slope_db": session.protective_hpf_slope_db,
+                "detected_lf_rolloff_by_channel": dict(session.detected_lf_rolloff_by_channel),
+                "detected_hf_rolloff_by_channel": dict(session.detected_hf_rolloff_by_channel),
+                "protective_hpf_by_channel": {k: dict(v) for k, v in session.protective_hpf_by_channel.items()},
+                "protective_hpf_applied_during_trace_by_channel": {
+                    k: dict(v) for k, v in session.protective_hpf_applied_during_trace_by_channel.items()
+                },
                 "selected_target_curve_id": session.selected_target_curve_id,
                 "current_step": session.current_step,
                 "completed_steps": list(session.completed_steps),
@@ -1166,6 +1176,23 @@ async def update_session(
                 session.applied_headroom_trim_db = float(restored.get("applied_headroom_trim_db") or 0.0)
                 session.cut_only = bool(restored.get("cut_only", False))
                 session.target_level_offset_db = restored.get("target_level_offset_db")
+                session.rolloff_protection = bool(restored.get("rolloff_protection", True))
+                session.protective_hpf_enabled = bool(restored.get("protective_hpf_enabled", True))
+                session.protective_hpf_hz = restored.get("protective_hpf_hz")
+                session.protective_hpf_slope_db = int(restored.get("protective_hpf_slope_db") or 12)
+                session.detected_lf_rolloff_by_channel = {
+                    str(k): float(v) for k, v in (restored.get("detected_lf_rolloff_by_channel") or {}).items()
+                }
+                session.detected_hf_rolloff_by_channel = {
+                    str(k): float(v) for k, v in (restored.get("detected_hf_rolloff_by_channel") or {}).items()
+                }
+                session.protective_hpf_by_channel = {
+                    str(k): dict(v) for k, v in (restored.get("protective_hpf_by_channel") or {}).items()
+                }
+                session.protective_hpf_applied_during_trace_by_channel = {
+                    str(k): dict(v)
+                    for k, v in (restored.get("protective_hpf_applied_during_trace_by_channel") or {}).items()
+                }
                 if restored.get("selected_target_curve_id"):
                     session.selected_target_curve_id = str(restored["selected_target_curve_id"])
                 if payload.current_step is None and restored.get("current_step") is not None:
@@ -1181,6 +1208,14 @@ async def update_session(
                 session.applied_headroom_trim_db = 0.0
                 session.cut_only = False
                 session.target_level_offset_db = None
+                session.rolloff_protection = True
+                session.protective_hpf_enabled = True
+                session.protective_hpf_hz = None
+                session.protective_hpf_slope_db = 12
+                session.detected_lf_rolloff_by_channel = {}
+                session.detected_hf_rolloff_by_channel = {}
+                session.protective_hpf_by_channel = {}
+                session.protective_hpf_applied_during_trace_by_channel = {}
                 session.selected_target_curve_id = "flat_studio"
                 if payload.current_step is None:
                     session.current_step = 0
@@ -1194,6 +1229,14 @@ async def update_session(
                 session.applied_headroom_trim_db = 0.0
                 session.cut_only = False
                 session.target_level_offset_db = None
+                session.rolloff_protection = True
+                session.protective_hpf_enabled = True
+                session.protective_hpf_hz = None
+                session.protective_hpf_slope_db = 12
+                session.detected_lf_rolloff_by_channel = {}
+                session.detected_hf_rolloff_by_channel = {}
+                session.protective_hpf_by_channel = {}
+                session.protective_hpf_applied_during_trace_by_channel = {}
                 session.selected_target_curve_id = "audiofrog_wehmeyer"
                 if payload.current_step is None:
                     session.current_step = 0
@@ -1370,8 +1413,36 @@ async def get_audio_devices(request: Request, refresh: bool = False) -> dict[str
         needs_refresh = False
     if needs_refresh:
         with _suspend_mic_meter(request):
-            return await asyncio.to_thread(list_audio_devices, True)
-    return await asyncio.to_thread(list_audio_devices, False)
+            res = await asyncio.to_thread(list_audio_devices, True)
+    else:
+        res = await asyncio.to_thread(list_audio_devices, False)
+    store = _get_store(request)
+    out = dict(res)
+    out["saved_input_device"] = store.get_setting("last_input_device")
+    out["saved_output_device"] = store.get_setting("last_output_device")
+    return out
+
+
+class AudioDevicePreferencesRequest(BaseModel):
+    input_device: Optional[str] = None
+    output_device: Optional[str] = None
+
+
+@router.post("/audio/device-preferences")
+async def save_audio_device_preferences(
+    request: Request,
+    payload: AudioDevicePreferencesRequest,
+) -> dict[str, Optional[str]]:
+    """Persist the user's last chosen input/output audio devices across sessions & restarts."""
+    store = _get_store(request)
+    if "input_device" in payload.model_fields_set and payload.input_device and payload.input_device.strip():
+        store.set_setting("last_input_device", payload.input_device)
+    if "output_device" in payload.model_fields_set and payload.output_device and payload.output_device.strip():
+        store.set_setting("last_output_device", payload.output_device)
+    return {
+        "saved_input_device": store.get_setting("last_input_device"),
+        "saved_output_device": store.get_setting("last_output_device"),
+    }
 
 
 @router.get("/audio/mic-meter")
@@ -1588,6 +1659,10 @@ async def update_topology(
     session.dsp_mode = payload.dsp_mode
     session.input_device = payload.input_device
     session.output_device = payload.output_device
+    if payload.input_device and payload.input_device.strip():
+        store.set_setting("last_input_device", payload.input_device)
+    if payload.output_device and payload.output_device.strip():
+        store.set_setting("last_output_device", payload.output_device)
     if payload.max_peq_bands_per_channel is not None:
         session.max_peq_bands_per_channel = int(payload.max_peq_bands_per_channel)
     if payload.channels is not None:

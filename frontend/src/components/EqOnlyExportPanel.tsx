@@ -48,11 +48,11 @@ const EXPORT_TARGETS: TargetMeta[] = [
     id: "fletcher",
     group: "pc",
     name: "Fletcher EQ",
-    subtitle: "Per-channel REW Filter Settings (.txt)",
+    subtitle: "Unified L/R preset (.txt)",
     ext: ".txt",
     steps: [
-      "Select each speaker channel above (e.g., Left, Right) and download its REW Filter Settings (.txt) file.",
-      "Import the downloaded .txt file(s) directly into Fletcher (v0.7.0+ supports separate Left/Right channel EQ and sets preamp automatically).",
+      "Click Download .txt — the save dialog opens directly in %APPDATA%\\Fletcher\\presets\\ (contains separate Channel: L and Channel: R filter banks plus Preamp).",
+      "Select the saved preset from Fletcher's preset list (restart Fletcher if it was already open so it picks up the new file). Do not use Fletcher's headphone Import button, which merges L & R into a single shared curve.",
     ],
   },
   {
@@ -148,7 +148,6 @@ export function EqOnlyExportPanel({ session, onBackToEq }: Props) {
   }, [selectedChannelId, solvedChannels, session.channels]);
 
   const showChannelTabs =
-    target === "fletcher" ||
     (target === "helix" && helixMode === "rew") ||
     target === "minidsp" ||
     (target === "goldhorn" && goldhornMode === "rew") ||
@@ -164,7 +163,7 @@ export function EqOnlyExportPanel({ session, onBackToEq }: Props) {
       case "peace":
         return `${safeSess}_Peace.peace`;
       case "fletcher":
-        return `${chId}_Fletcher_REW_PEQ.txt`;
+        return `${safeSess}_Fletcher.txt`;
       case "helix":
         return helixMode === "sheet" ? `${safeSess}_Helix_Manual_Entry_Sheet.txt` : `${chId}_Helix_REW_PEQ.txt`;
       case "minidsp": {
@@ -205,9 +204,7 @@ export function EqOnlyExportPanel({ session, onBackToEq }: Props) {
         } else if (target === "peace") {
           text = await api.getPeaceText(session.session_id);
         } else if (target === "fletcher") {
-          text = effectiveChannelId
-            ? await api.getFletcherText(session.session_id, effectiveChannelId)
-            : "# No active channels configured in this session.";
+          text = await api.getFletcherText(session.session_id);
         } else if (target === "helix") {
           text =
             helixMode === "sheet" || !effectiveChannelId
@@ -298,8 +295,18 @@ export function EqOnlyExportPanel({ session, onBackToEq }: Props) {
     setPreviewError(null);
     setStatusMessage(null);
     try {
-      const preferEqapo = target === "eqapo" || target === "peace";
-      const res = await saveExportTextFile(session.session_id, resolvedFilename, previewText, preferEqapo);
+      const targetHint =
+        target === "fletcher"
+          ? "fletcher"
+          : target === "eqapo" || target === "peace"
+          ? target
+          : "downloads";
+      const res = await saveExportTextFile(
+        session.session_id,
+        resolvedFilename,
+        previewText,
+        targetHint
+      );
       if (res.cancelled) {
         setStatusMessage("Export save cancelled.");
       } else {
@@ -407,15 +414,7 @@ export function EqOnlyExportPanel({ session, onBackToEq }: Props) {
       </div>
 
       {/* Headroom / Gain Banner */}
-      {target === "fletcher" ? (
-        <div className="banner info" style={{ justifyContent: "space-between", flexWrap: "wrap", gap: "0.5rem" }}>
-          <span>
-            Fletcher EQ uses standard per-channel REW Filter Settings (.txt) and sets preamp automatically (v0.7.0+
-            supports separate Left/Right channel EQ).
-          </span>
-          {session.cut_only && <span className="badge ok">Cut-Only Active</span>}
-        </div>
-      ) : activeMeta.group === "pc" ? (
+      {activeMeta.group === "pc" ? (
         <div className="banner info" style={{ justifyContent: "space-between", flexWrap: "wrap", gap: "0.5rem" }}>
           <span>
             <strong>Windows CAudioLimiter ISP Protection (-1.5 dB):</strong>{" "}
@@ -427,7 +426,17 @@ export function EqOnlyExportPanel({ session, onBackToEq }: Props) {
               "Includes -1.5 dB inter-sample headroom margin automatically."
             )}
           </span>
-          {session.cut_only && <span className="badge ok">Cut-Only Active</span>}
+          <div className="row" style={{ gap: "0.35rem", flexWrap: "wrap" }}>
+            {Object.keys(session.protective_hpf_by_channel || {}).length > 0 && (
+              <span
+                className="badge info"
+                title="Protective subsonic HPF is included in all PC and Hardware DSP exports below"
+              >
+                Protective HPF Active
+              </span>
+            )}
+            {session.cut_only && <span className="badge ok">Cut-Only Active</span>}
+          </div>
         </div>
       ) : (
         <div className="banner info" style={{ justifyContent: "space-between", flexWrap: "wrap", gap: "0.5rem" }}>
@@ -444,7 +453,17 @@ export function EqOnlyExportPanel({ session, onBackToEq }: Props) {
               </span>
             ))}
           </span>
-          {session.cut_only && <span className="badge ok">Cut-Only (0 dB trim)</span>}
+          <div className="row" style={{ gap: "0.35rem", flexWrap: "wrap" }}>
+            {Object.keys(session.protective_hpf_by_channel || {}).length > 0 && (
+              <span
+                className="badge info"
+                title="Protective subsonic HPF is included in the exported filters / sheets below"
+              >
+                Protective HPF Active
+              </span>
+            )}
+            {session.cut_only && <span className="badge ok">Cut-Only (0 dB trim)</span>}
+          </div>
         </div>
       )}
 

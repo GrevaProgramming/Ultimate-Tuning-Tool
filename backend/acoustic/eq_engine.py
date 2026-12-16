@@ -76,6 +76,11 @@ class EqEngineResult:
     low_end_capped: bool = True
     max_bands_budget: int = 10
     refined_in_place: bool = False
+    detected_lf_rolloff_hz: Optional[float] = None
+    detected_hf_rolloff_hz: Optional[float] = None
+    protective_hpf_hz: Optional[float] = None
+    protective_hpf_slope_db: int = 24
+    protective_hpf_active: bool = False
 
 
 @dataclass(slots=True)
@@ -609,6 +614,237 @@ def _max_null_leakage_db(grid: np.ndarray, eq_db: np.ndarray, nulls: list[NullMa
         else:
             worst = max(worst, float(np.max(eq_db[n_mask])))
     return worst
+
+
+def rbj_hpf_mag_db(
+    freqs_hz: np.ndarray,
+    fc_hz: float,
+    slope_db: int = 12,
+    sample_rate: float = 48000.0,
+) -> np.ndarray:
+    """Compute exact 2nd-order Butterworth (12 dB/oct) or cascaded 4th-order LR (24 dB/oct) HPF magnitude."""
+    if fc_hz <= 0.0:
+        return np.zeros_like(freqs_hz, dtype=np.float64)
+    q_val = 1.0 / math.sqrt(2.0)
+    w0 = 2.0 * math.pi * min(float(fc_hz), sample_rate * 0.45) / sample_rate
+    cos_w0 = math.cos(w0)
+    alpha = math.sin(w0) / (2.0 * q_val)
+
+    b0 = (1.0 + cos_w0) * 0.5
+    b1 = -(1.0 + cos_w0)
+    b2 = (1.0 + cos_w0) * 0.5
+    a0 = 1.0 + alpha
+    a1 = -2.0 * cos_w0
+    a2 = 1.0 - alpha
+
+    w = 2.0 * math.pi * np.clip(freqs_hz, 1.0, sample_rate * 0.49) / sample_rate
+    z1 = np.exp(-1j * w)
+    z2 = np.exp(-2j * w)
+    h = (b0 + b1 * z1 + b2 * z2) / (a0 + a1 * z1 + a2 * z2)
+    stages = 1 if int(slope_db) <= 12 else 2
+    mag_db = 20.0 * stages * np.log10(np.maximum(np.abs(h), 1e-12))
+    return np.asarray(mag_db, dtype=np.float64)
+
+
+def detect_natural_rolloff_limits(
+    grid: np.ndarray,
+    smooth_db: np.ndarray,
+    nulls: list[NullMaskZone],
+    *,
+    hpf_hz: Optional[float] = None,
+    lpf_hz: Optional[float] = None,
+    driver_type: Optional[str] = None,
+    low_snr_mask: Optional[np.ndarray] = None,
+) -> tuple[Optional[float], Optional[float]]:
+    """Detect physical LF/HF speaker roll-off knees while ignoring recoverable local dips and subwoofers."""
+    valid = np.isfinite(grid) & np.isfinite(smooth_db)
+    for n in nulls:
+        valid &= ~((grid >= n.low_hz) & (grid <= n.high_hz))
+    if low_snr_mask is not None and len(low_snr_mask) == len(grid):
+        valid &= ~low_snr_mask
+
+    ref_mask = valid & (grid >= 300.0) & (grid <= 3000.0)
+    if int(np.sum(ref_mask)) < 4:
+        ref_mask = valid & (grid >= 120.0) & (grid <= 6000.0)
+    if int(np.sum(ref_mask)) < 4:
+        return (None, None)
+
+    kw = 10.0 ** (k_weighting_db(grid[ref_mask]) / 20.0)
+    ref_db = _weighted_median(smooth_db[ref_mask], kw)
+    env_db = fractional_octave_smooth(grid, smooth_db, fraction_oct=1.0 / 4.0)
+
+    detected_lf: Optional[float] = None
+    skip_lf = (
+        driver_type == "subwoofer"
+        or (hpf_hz is not None and float(hpf_hz) > 35.0)
+        or (lpf_hz is not None and float(lpf_hz) <= 200.0)
+    )
+    if not skip_lf and float(grid[0]) <= 220.0:
+        cand_indices = [
+            i for i in range(len(grid) - 1, -1, -1)
+            if 28.0 <= float(grid[i]) <= 350.0 and bool(valid[i])
+        ]
+        for idx in cand_indices:
+            f_cur = float(grid[idx])
+            if env_db[idx] > ref_db - 6.0:
+                continue
+            below = (grid < f_cur * 0.96) & valid
+            if int(np.sum(below)) < 3:
+                continue
+            # A local SBIR dip that recovers back near passband below is NOT natural roll-off.
+            if float(np.max(env_db[below])) > ref_db - 4.0:
+                continue
+            f_probe_lo = max(float(grid[0]), f_cur / 1.55)
+            oct_span = math.log2(max(f_cur, 1.0) / max(f_probe_lo, 1.0))
+            if oct_span < 0.25:
+                continue
+            level_lo = float(np.interp(f_probe_lo, grid, env_db))
+            slope_oct = (float(env_db[idx]) - level_lo) / oct_span
+            if slope_oct >= 8.0:
+                # Report the acoustic -6 dB knee cleanly
+                detected_lf = round(f_cur, 1)
+                break
+
+    detected_hf: Optional[float] = None
+    skip_hf = lpf_hz is not None and float(lpf_hz) < 14000.0
+    if not skip_hf and float(grid[-1]) >= 8000.0:
+        hf_ref_mask = valid & (grid >= 2000.0) & (grid <= 6000.0)
+        hf_ref_db = (
+            float(np.median(smooth_db[hf_ref_mask]))
+            if int(np.sum(hf_ref_mask)) >= 4
+            else ref_db
+        )
+        cand_hi = [
+            i for i in range(len(grid))
+            if 4000.0 <= float(grid[i]) <= min(19200.0, float(grid[-1]) * 0.96) and bool(valid[i])
+        ]
+        for idx in cand_hi:
+            f_cur = float(grid[idx])
+            if smooth_db[idx] > hf_ref_db - 6.0:
+                continue
+            above = (grid > f_cur * 1.03) & valid
+            if int(np.sum(above)) < 2:
+                continue
+            if float(np.max(smooth_db[above])) > hf_ref_db - 4.5:
+                continue
+            f_probe_hi = min(float(grid[-1]), f_cur * 1.35)
+            oct_span = math.log2(max(f_probe_hi, 1.0) / max(f_cur, 1.0))
+            if oct_span < 0.08:
+                continue
+            level_hi = float(np.interp(f_probe_hi, grid, smooth_db))
+            slope_oct = (float(smooth_db[idx]) - level_hi) / oct_span
+            if slope_oct >= 10.0:
+                detected_hf = round(f_cur, 1)
+                break
+
+    return (detected_lf, detected_hf)
+
+
+def _compute_auto_protective_hpf_hz(
+    grid: np.ndarray,
+    smooth_db: np.ndarray,
+    detected_lf_hz: float,
+    nulls: list[NullMaskZone],
+    low_snr_mask: Optional[np.ndarray] = None,
+) -> float:
+    """Place Auto protective HPF conservatively below the -6 dB knee (around -10 to -12 dB)."""
+    knee = float(detected_lf_hz)
+    lo_clamp = max(20.0, knee * 0.55)
+    hi_clamp = min(500.0, knee * 0.82)
+    fallback_fc = max(20.0, min(500.0, knee * 0.78))
+
+    valid = np.isfinite(grid) & np.isfinite(smooth_db)
+    for n in nulls:
+        valid &= ~((grid >= n.low_hz) & (grid <= n.high_hz))
+    if low_snr_mask is not None and len(low_snr_mask) == len(grid):
+        valid &= ~low_snr_mask
+
+    ref_mask = valid & (grid >= 300.0) & (grid <= 3000.0)
+    if int(np.sum(ref_mask)) < 4:
+        ref_mask = valid & (grid >= 120.0) & (grid <= 6000.0)
+    if int(np.sum(ref_mask)) < 4:
+        return round(fallback_fc, 1)
+
+    kw = 10.0 ** (k_weighting_db(grid[ref_mask]) / 20.0)
+    ref_db = _weighted_median(smooth_db[ref_mask], kw)
+    env_db = fractional_octave_smooth(grid, smooth_db, fraction_oct=1.0 / 4.0)
+
+    cand_fc: Optional[float] = None
+    for idx in range(len(grid) - 1, -1, -1):
+        f_cur = float(grid[idx])
+        if f_cur >= knee * 0.96 or f_cur < 20.0:
+            continue
+        if not bool(valid[idx]):
+            continue
+        if float(env_db[idx]) <= ref_db - 11.0:
+            cand_fc = f_cur
+            break
+    if cand_fc is None:
+        return round(fallback_fc, 1)
+    return round(float(np.clip(cand_fc, lo_clamp, max(lo_clamp, hi_clamp))), 1)
+
+
+def _enforce_rolloff_boost_guard(
+    grid: np.ndarray,
+    bands: list[PeqBand],
+    detected_lf: Optional[float],
+    detected_hf: Optional[float],
+) -> list[PeqBand]:
+    """Ensure net positive PEQ boost never leaks > 0.08 dB past physical LF/HF roll-off boundaries."""
+    if not bands or (detected_lf is None and detected_hf is None):
+        return bands
+    guarded = [
+        PeqBand(
+            freq_hz=b.freq_hz,
+            gain_db=b.gain_db,
+            q=b.q,
+            role=b.role,
+            notes=b.notes,
+            pass_number=b.pass_number,
+            band_index=b.band_index,
+            change_status=b.change_status,
+            prev_freq_hz=b.prev_freq_hz,
+            prev_gain_db=b.prev_gain_db,
+            prev_q=b.prev_q,
+        )
+        for b in bands
+    ]
+    out_mask = np.zeros(len(grid), dtype=bool)
+    if detected_lf is not None:
+        out_mask |= grid <= float(detected_lf)
+    if detected_hf is not None:
+        out_mask |= grid >= float(detected_hf)
+    if not np.any(out_mask):
+        return guarded
+
+    zeros = np.zeros_like(grid)
+    for _ in range(10):
+        net_eq = apply_peq_cascade(grid, zeros, guarded)
+        excess = float(np.max(net_eq[out_mask]))
+        if excess <= 0.08:
+            break
+        # Find boosting filter with strongest spillover into the roll-off zone
+        worst_idx = int(np.argmax(np.where(out_mask, net_eq, -999.0)))
+        worst_f = float(grid[worst_idx])
+        best_bi = -1
+        best_contrib = 0.0
+        for i, b in enumerate(guarded):
+            if b.gain_db <= 0.05 or b.change_status == "removed":
+                continue
+            c = float(rbj_peaking_eq_mag_db(np.array([worst_f]), b.freq_hz, b.gain_db, b.q)[0])
+            if c > best_contrib:
+                best_contrib = c
+                best_bi = i
+        if best_bi < 0 or best_contrib <= 0.01:
+            break
+        b = guarded[best_bi]
+        # Tighten Q toward edges or attenuate gain so spillover drops below threshold
+        if b.q < 2.2:
+            b.q = round(min(3.5, b.q * 1.45), 2)
+        else:
+            scale = max(0.0, 1.0 - (excess / max(best_contrib, 0.25)))
+            b.gain_db = round(b.gain_db * scale, 1)
+    return [b for b in guarded if abs(b.gain_db) >= 0.3 or b.change_status == "removed"]
 
 
 def _merge_nearby_bands(
@@ -1236,6 +1472,14 @@ def run_unsmoothed_eq_engine(
     ambient_mag_db: Optional[list[float]] = None,
     min_snr_db: float = 8.0,
     target_level_offset_db: Optional[float] = None,
+    rolloff_protection: bool = True,
+    protective_hpf_enabled: bool = True,
+    protective_hpf_hz: Optional[float] = None,
+    protective_hpf_slope_db: int = 12,
+    driver_type: Optional[str] = None,
+    locked_lf_rolloff_hz: Optional[float] = None,
+    locked_hf_rolloff_hz: Optional[float] = None,
+    existing_protective_hpf: Optional[dict[str, Any]] = None,
 ) -> EqEngineResult:
     """Analyze raw unsmoothed FR, mask cancellations, cut reflection spikes, and shape/refine under max_bands."""
     if not frequencies_hz or not magnitude_db or len(frequencies_hz) != len(magnitude_db):
@@ -1267,6 +1511,10 @@ def run_unsmoothed_eq_engine(
         raw_m = _subtract_existing_peq_mag(raw_f, raw_m, previous_peq_bands or [])
     elif existing_peq_bands:
         raw_m = _subtract_existing_peq_mag(raw_f, raw_m, existing_peq_bands)
+    if existing_protective_hpf and float(existing_protective_hpf.get("freq_hz") or 0.0) > 0.0:
+        prev_fc = float(existing_protective_hpf["freq_hz"])
+        prev_slope = 12 if int(existing_protective_hpf.get("slope_db") or 12) <= 12 else 24
+        raw_m = raw_m - np.maximum(-24.0, rbj_hpf_mag_db(raw_f, prev_fc, slope_db=prev_slope))
 
     # Resample onto 288 high-resolution log bins (20 Hz - 20 kHz) preserving narrow features
     lo_grid = max(20.0, float(raw_f[0]))
@@ -1317,12 +1565,30 @@ def run_unsmoothed_eq_engine(
         grid, raw_db, envelope_1_3_db, phase_grid, lo_band, hi_band, low_snr_mask=active_low_snr_mask
     )
 
-    # Level-align target curve to the driver's median passband SPL (ignoring nulls & low-SNR bins)
+    detected_lf, detected_hf = detect_natural_rolloff_limits(
+        grid,
+        smooth_db,
+        nulls,
+        hpf_hz=hpf_hz,
+        lpf_hz=lpf_hz,
+        driver_type=driver_type,
+        low_snr_mask=active_low_snr_mask,
+    )
+    if locked_lf_rolloff_hz is not None and float(locked_lf_rolloff_hz) > 0.0:
+        detected_lf = round(float(locked_lf_rolloff_hz), 1)
+    if locked_hf_rolloff_hz is not None and float(locked_hf_rolloff_hz) > 0.0:
+        detected_hf = round(float(locked_hf_rolloff_hz), 1)
+    eff_lo_band = max(lo_band, float(detected_lf)) if (rolloff_protection and detected_lf is not None) else lo_band
+    eff_hi_band = min(hi_band, float(detected_hf)) if (rolloff_protection and detected_hf is not None) else hi_band
+    if eff_hi_band <= eff_lo_band * 1.2:
+        eff_lo_band, eff_hi_band = lo_band, hi_band
+
+    # Level-align target curve to the driver's median passband SPL (ignoring nulls, low-SNR, and natural roll-off)
     rel_target = np.asarray(
         evaluate_target_curve(target_curve_id, grid.tolist(), custom_curve=custom_target_curve),
         dtype=np.float64,
     )
-    pass_mask = (grid >= lo_band) & (grid <= hi_band)
+    pass_mask = (grid >= eff_lo_band) & (grid <= eff_hi_band)
     for n in nulls:
         pass_mask &= ~((grid >= n.low_hz) & (grid <= n.high_hz))
     if active_low_snr_mask is not None:
@@ -1349,6 +1615,22 @@ def run_unsmoothed_eq_engine(
     )
     level_offset = base_level_offset + (float(target_level_offset_db) if target_level_offset_db is not None else 0.0)
     target_db = rel_target + level_offset
+    if rolloff_protection:
+        if detected_lf is not None:
+            lf_alpha = np.where(
+                grid < detected_lf,
+                np.clip(np.log2(float(detected_lf) / np.maximum(grid, 1.0)) / 0.5, 0.0, 1.0),
+                0.0,
+            )
+            target_db = (1.0 - lf_alpha) * target_db + lf_alpha * smooth_db
+        if detected_hf is not None:
+            hf_alpha = np.where(
+                grid > detected_hf,
+                np.clip(np.log2(np.maximum(grid, 1.0) / float(detected_hf)) / 0.35, 0.0, 1.0),
+                0.0,
+            )
+            target_db = (1.0 - hf_alpha) * target_db + hf_alpha * smooth_db
+    lo_band, hi_band = eff_lo_band, eff_hi_band
     weights = _passband_weights(grid, lo_band, hi_band, nulls, low_snr_mask=active_low_snr_mask)
 
     removed_bands: list[PeqBand] = []
@@ -1546,7 +1828,28 @@ def run_unsmoothed_eq_engine(
     if capped_boost <= 0.0:
         bands = [b for b in bands if b.gain_db <= 0.0]
 
+    if rolloff_protection and (detected_lf is not None or detected_hf is not None):
+        bands = _enforce_rolloff_boost_guard(grid, bands, detected_lf, detected_hf)
+
+    active_prot_hpf_hz: Optional[float] = None
+    eff_prot_slope = 12 if int(protective_hpf_slope_db) <= 12 else 24
+    prot_active = False
+    if protective_hpf_enabled and (hpf_hz is None or float(hpf_hz) <= 35.0) and driver_type != "subwoofer":
+        if protective_hpf_hz is not None:
+            cand_hpf = float(protective_hpf_hz)
+        elif detected_lf is not None:
+            cand_hpf = _compute_auto_protective_hpf_hz(
+                grid, smooth_db, float(detected_lf), nulls, active_low_snr_mask
+            )
+        else:
+            cand_hpf = 0.0
+        if 20.0 <= cand_hpf <= 500.0:
+            active_prot_hpf_hz = round(cand_hpf, 1)
+            prot_active = True
+
     predicted_db = apply_peq_cascade(grid, raw_db, bands)
+    if prot_active and active_prot_hpf_hz is not None:
+        predicted_db = predicted_db + rbj_hpf_mag_db(grid, active_prot_hpf_hz, slope_db=eff_prot_slope)
 
     return EqEngineResult(
         target_curve_id=target_curve_id,
@@ -1564,6 +1867,11 @@ def run_unsmoothed_eq_engine(
         low_end_capped=True,
         max_bands_budget=budget,
         refined_in_place=use_in_place,
+        detected_lf_rolloff_hz=detected_lf,
+        detected_hf_rolloff_hz=detected_hf,
+        protective_hpf_hz=active_prot_hpf_hz,
+        protective_hpf_slope_db=eff_prot_slope,
+        protective_hpf_active=prot_active,
     )
 
 
@@ -1889,6 +2197,7 @@ class SystemHeadroomPlan:
 def evaluate_channel_electrical_peak(
     bands: list[dict[str, Any]] | list[PeqBand],
     channel_gain_db: float = 0.0,
+    protective_hpf: Optional[dict[str, Any]] = None,
 ) -> tuple[float, float, float]:
     """Evaluate worst-case electrical transfer peak (dBFS relative to 0 dBFS input).
 
@@ -1909,7 +2218,19 @@ def evaluate_channel_electrical_peak(
             q_val = float(b.q)
         h_peq += rbj_peaking_eq_mag_db(grid, fc, gain, q_val)
 
-    peq_peak = float(np.max(h_peq)) if bands else 0.0
+    has_prot_hpf = bool(
+        protective_hpf
+        and protective_hpf.get("enabled", True)
+        and float(protective_hpf.get("freq_hz") or 0.0) > 0.0
+    )
+    if has_prot_hpf and protective_hpf is not None:
+        h_peq += rbj_hpf_mag_db(
+            grid,
+            float(protective_hpf["freq_hz"]),
+            slope_db=int(protective_hpf.get("slope_db") or 24),
+        )
+
+    peq_peak = float(np.max(h_peq)) if (bands or has_prot_hpf) else 0.0
     net_curve = float(channel_gain_db) + h_peq
     peak_idx = int(np.argmax(net_curve))
     net_peak = float(net_curve[peak_idx])
@@ -1938,13 +2259,19 @@ def compute_system_headroom_plan(
     channels: list["ChannelConfig"],
     peq_bands_by_channel: dict[str, list[dict[str, Any]]],
     isp_margin_db: float = 0.0,
+    protective_hpf_by_channel: Optional[dict[str, dict[str, Any]]] = None,
 ) -> SystemHeadroomPlan:
     """Audit all channels for >0 dBFS electrical boosts and compute uniform master trim."""
     audits: list[ChannelHeadroomAudit] = []
     for ch in channels:
         bands = peq_bands_by_channel.get(ch.id, [])
+        prot_hpf = protective_hpf_by_channel.get(ch.id) if protective_hpf_by_channel else None
+        if prot_hpf and ch.dsp_state.hpf_hz is not None and ch.dsp_state.hpf_hz > 0.0:
+            prot_hpf = None
         peq_peak, net_peak, peak_freq = evaluate_channel_electrical_peak(
-            bands, channel_gain_db=float(ch.dsp_state.gain_db)
+            bands,
+            channel_gain_db=float(ch.dsp_state.gain_db),
+            protective_hpf=prot_hpf,
         )
         audits.append(
             ChannelHeadroomAudit(

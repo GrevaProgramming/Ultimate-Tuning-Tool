@@ -5,6 +5,7 @@ from __future__ import annotations
 import base64
 from dataclasses import asdict
 from datetime import datetime, timezone
+import os
 from pathlib import Path
 from typing import Any, Optional
 import uuid
@@ -471,7 +472,12 @@ async def export_channel_peq_txt(request: Request, session_id: str, channel_id: 
     session = _require_session(store, session_id)
     ch = _require_channel(session, channel_id)
     bands = session.peq_bands_by_channel.get(ch.id, [])
-    content = format_rew_generic_peq_txt(ch, bands, session_name=session.name)
+    content = format_rew_generic_peq_txt(
+        ch,
+        bands,
+        session_name=session.name,
+        protective_hpf=session.protective_hpf_by_channel.get(ch.id),
+    )
     return PlainTextResponse(
         content=content,
         headers={"Content-Disposition": f'attachment; filename="{ch.id}_PEQ.txt"'},
@@ -514,16 +520,18 @@ async def export_minidsp_biquads(
     session = _require_session(store, session_id)
     ch = _require_channel(session, channel_id)
     sr_tag = "48k" if sample_rate <= 48000 else "96k"
+    prot = session.protective_hpf_by_channel.get(ch.id)
     if bank.strip().lower() in ("xo_apf", "crossover", "xo"):
         content = format_minidsp_xo_apf_biquads_txt(
             ch,
             apf_recommendations=session.apf_recommendations,
             sample_rate=sample_rate,
+            protective_hpf=prot,
         )
         filename = f"{ch.id}_minidsp_{sr_tag}_xo_apf.txt"
     else:
         bands = session.peq_bands_by_channel.get(ch.id, [])
-        content = format_minidsp_biquads_txt(ch, bands, sample_rate=sample_rate)
+        content = format_minidsp_biquads_txt(ch, bands, sample_rate=sample_rate, protective_hpf=prot)
         filename = f"{ch.id}_minidsp_{sr_tag}_peq.txt"
     return PlainTextResponse(
         content=content,
@@ -537,7 +545,12 @@ async def export_helix_rew_peq(request: Request, session_id: str, channel_id: st
     session = _require_session(store, session_id)
     ch = _require_channel(session, channel_id)
     bands = session.peq_bands_by_channel.get(ch.id, [])
-    content = format_rew_generic_peq_txt(ch, bands, session_name=session.name)
+    content = format_rew_generic_peq_txt(
+        ch,
+        bands,
+        session_name=session.name,
+        protective_hpf=session.protective_hpf_by_channel.get(ch.id),
+    )
     return PlainTextResponse(
         content=content,
         headers={"Content-Disposition": f'attachment; filename="{ch.id}_Helix_REW_PEQ.txt"'},
@@ -579,6 +592,7 @@ async def export_equalizer_apo(request: Request, session_id: str, channel_id: st
         bands,
         apf_recommendations=session.apf_recommendations,
         session_name=session.name,
+        protective_hpf=session.protective_hpf_by_channel.get(ch.id),
     )
     return PlainTextResponse(
         content=content,
@@ -608,6 +622,7 @@ async def save_equalizer_apo_to_disk(
             session.peq_bands_by_channel.get(ch.id, []),
             apf_recommendations=session.apf_recommendations,
             session_name=session.name,
+            protective_hpf=session.protective_hpf_by_channel.get(ch.id),
         )
         default_name = payload.filename or f"{ch.id}_EQAPO.txt"
     else:
@@ -662,20 +677,14 @@ async def export_peace_ini(request: Request, session_id: str) -> PlainTextRespon
 async def export_fletcher_eq(
     request: Request,
     session_id: str,
-    channel_id: Optional[str] = None,
 ) -> PlainTextResponse:
     store = _get_store(request)
     session = _require_session(store, session_id)
-    if channel_id:
-        target_ch = _require_channel(session, channel_id)
-    elif session.channels:
-        target_ch = session.channels[0]
-    else:
-        raise HTTPException(status_code=400, detail="Session has no active speaker channels")
-    content = format_fletcher_eq_txt(session, channel_id=target_ch.id)
+    safe_sess = "".join(c if c.isalnum() or c in "-_" else "_" for c in session.name).strip("_") or "utt_tune"
+    content = format_fletcher_eq_txt(session)
     return PlainTextResponse(
         content=content,
-        headers={"Content-Disposition": f'attachment; filename="{target_ch.id}_Fletcher_REW_PEQ.txt"'},
+        headers={"Content-Disposition": f'attachment; filename="{safe_sess}_Fletcher.txt"'},
     )
 
 
@@ -742,6 +751,7 @@ class SaveExportTextRequest(BaseModel):
     filename: str
     content: str
     prefer_eqapo_dir: bool = False
+    prefer_fletcher_dir: bool = False
 
 
 @router.post("/sessions/{session_id}/export/save-text")
@@ -750,13 +760,17 @@ async def save_generic_export_text(
     session_id: str,
     payload: SaveExportTextRequest,
 ) -> dict[str, Any]:
-    """Write exported filter text/preset safely to EqualizerAPO/config (if requested) or Downloads/exports."""
+    """Write exported filter text/preset safely to EqualizerAPO/config, Fletcher presets, or Downloads/exports."""
     store = _get_store(request)
     _require_session(store, session_id)
     safe_name = _sanitize_export_filename(payload.filename)
     eqapo_dir = Path("C:/Program Files/EqualizerAPO/config")
+    appdata = os.environ.get("APPDATA", "")
+    fletcher_dir = (Path(appdata) / "Fletcher" / "presets") if appdata else None
     downloads_dir = Path.home() / "Downloads"
-    if payload.prefer_eqapo_dir and eqapo_dir.is_dir():
+    if payload.prefer_fletcher_dir and fletcher_dir is not None and fletcher_dir.is_dir():
+        base_dir = fletcher_dir.resolve()
+    elif payload.prefer_eqapo_dir and eqapo_dir.is_dir():
         base_dir = eqapo_dir.resolve()
     elif downloads_dir.is_dir():
         base_dir = downloads_dir.resolve()

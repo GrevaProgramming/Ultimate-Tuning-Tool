@@ -21,13 +21,36 @@ def _active_peq_bands(bands: list[dict[str, Any]], min_abs_gain_db: float = 0.05
     ]
 
 
+def _effective_channel_hpf(
+    channel: ChannelConfig,
+    protective_hpf: Optional[dict[str, Any]] = None,
+) -> tuple[Optional[float], int, Optional[str], bool]:
+    """Return (hpf_hz, slope_db, topology, is_protective); explicit crossover HPF always takes precedence."""
+    st = channel.dsp_state
+    if st.hpf_hz is not None and float(st.hpf_hz) > 0.0:
+        return (float(st.hpf_hz), int(st.hpf_slope_db or 24), st.hpf_type, False)
+    if (
+        protective_hpf
+        and protective_hpf.get("enabled", True)
+        and float(protective_hpf.get("freq_hz") or 0.0) > 0.0
+    ):
+        slope = 12 if int(protective_hpf.get("slope_db") or 12) <= 12 else 24
+        return (float(protective_hpf["freq_hz"]), slope, "Linkwitz-Riley" if slope >= 24 else "Butterworth", True)
+    return (None, 24, None, False)
+
+
 def _compute_session_pc_preamp(
     session: TuningSession,
     isp_headroom_db: float = 1.5,
 ) -> tuple[float, float, float]:
     """Return (uniform_extra_trim_db, effective_global_preamp_db, eff_isp) without double-trimming gain_db."""
     eff_isp = max(0.0, float(isp_headroom_db))
-    hr = compute_system_headroom_plan(session.channels, session.peq_bands_by_channel, isp_margin_db=eff_isp)
+    hr = compute_system_headroom_plan(
+        session.channels,
+        session.peq_bands_by_channel,
+        isp_margin_db=eff_isp,
+        protective_hpf_by_channel=getattr(session, "protective_hpf_by_channel", None),
+    )
     needed_trim_db = hr.max_net_peak_db + eff_isp
     uniform_trim_db = -math.ceil(needed_trim_db * 10.0) / 10.0 if needed_trim_db > 0.05 else 0.0
     channel_preamps = [round(float(ch.dsp_state.gain_db) + uniform_trim_db, 2) for ch in session.channels]
@@ -204,8 +227,9 @@ def format_rew_generic_peq_txt(
     channel: ChannelConfig,
     bands: list[dict[str, Any]],
     session_name: str = "",
+    protective_hpf: Optional[dict[str, Any]] = None,
 ) -> str:
-    """Format PEQ bands in standard REW Generic Equalizer .txt syntax (also native to Helix DSP PC-Tool)."""
+    """Format PEQ bands (and optional protective HPF) in standard REW Generic Equalizer .txt syntax."""
     lines = [
         "Filter Settings file",
         "",
@@ -215,15 +239,26 @@ def format_rew_generic_peq_txt(
         "",
         "Equaliser: Generic",
     ]
+    filter_idx = 1
+    hp_fc, hp_slope, hp_topo, is_prot = _effective_channel_hpf(channel, protective_hpf)
+    if is_prot and hp_fc is not None:
+        for q_val in _crossover_section_qs(hp_slope, hp_topo):
+            q_eff = float(q_val or 0.7071)
+            lines.append(
+                f"Filter {filter_idx:>2d}: ON  HPQ      Fc {hp_fc:>8.1f} Hz  Q  {q_eff:>4.2f}"
+            )
+            filter_idx += 1
+
     active_bands = _active_peq_bands(bands, min_abs_gain_db=0.0)
-    for idx, b in enumerate(active_bands, start=1):
+    for b in active_bands:
         freq = float(b.get("freq_hz", 1000.0))
         gain = float(b.get("gain_db", 0.0))
         q_val = float(b.get("q", 1.0))
         lines.append(
-            f"Filter {idx:>2d}: ON  PK       Fc {freq:>8.1f} Hz  Gain {gain:>+6.2f} dB  Q {q_val:>5.2f}"
+            f"Filter {filter_idx:>2d}: ON  PK       Fc {freq:>8.1f} Hz  Gain {gain:>+6.2f} dB  Q {q_val:>5.2f}"
         )
-    if not active_bands:
+        filter_idx += 1
+    if filter_idx == 1:
         lines.append("Filter  1: None")
     lines.append("")
     return "\n".join(lines)
@@ -233,12 +268,24 @@ def format_minidsp_biquads_txt(
     channel: ChannelConfig,
     bands: list[dict[str, Any]],
     sample_rate: int = 96000,
+    protective_hpf: Optional[dict[str, Any]] = None,
 ) -> str:
-    """Format PEQ bands as pure paste-ready MiniDSP cascaded biquads (zero comments)."""
-    del channel  # Signature preserved for direct callers; output must contain zero '#' lines
+    """Format PEQ bands (and optional protective HPF) as pure paste-ready MiniDSP biquads (zero comments)."""
     sr = 48000 if int(sample_rate) <= 48000 else 96000
+    biquads: list[tuple[float, float, float, float, float]] = []
+    hp_fc, hp_slope, hp_topo, is_prot = _effective_channel_hpf(channel, protective_hpf)
+    if is_prot and hp_fc is not None:
+        biquads.extend(
+            compute_rbj_crossover_biquads(
+                kind="hpf",
+                freq_hz=hp_fc,
+                slope_db=hp_slope,
+                topology=hp_topo,
+                sample_rate=float(sr),
+            )
+        )
     active_bands = _active_peq_bands(bands, min_abs_gain_db=0.0)
-    biquads = [
+    biquads.extend(
         compute_rbj_peaking_biquad(
             freq_hz=float(b.get("freq_hz", 1000.0)),
             gain_db=float(b.get("gain_db", 0.0)),
@@ -246,7 +293,7 @@ def format_minidsp_biquads_txt(
             sample_rate=float(sr),
         )
         for b in active_bands
-    ]
+    )
     return _format_biquad_blocks(biquads)
 
 
@@ -254,18 +301,20 @@ def format_minidsp_xo_apf_biquads_txt(
     channel: ChannelConfig,
     apf_recommendations: Optional[list[dict[str, Any]]] = None,
     sample_rate: int = 96000,
+    protective_hpf: Optional[dict[str, Any]] = None,
 ) -> str:
-    """Format HPF/LPF crossovers and Step 9 APFs as pure paste-ready MiniDSP biquads."""
+    """Format HPF/LPF crossovers (or protective HPF) and Step 9 APFs as pure paste-ready MiniDSP biquads."""
     sr = 48000 if int(sample_rate) <= 48000 else 96000
     st = channel.dsp_state
     biquads: list[tuple[float, float, float, float, float]] = []
-    if st.hpf_hz is not None and st.hpf_hz > 0.0:
+    hp_fc, hp_slope, hp_topo, _is_prot = _effective_channel_hpf(channel, protective_hpf)
+    if hp_fc is not None:
         biquads.extend(
             compute_rbj_crossover_biquads(
                 kind="hpf",
-                freq_hz=float(st.hpf_hz),
-                slope_db=int(st.hpf_slope_db or 24),
-                topology=st.hpf_type,
+                freq_hz=hp_fc,
+                slope_db=hp_slope,
+                topology=hp_topo,
                 sample_rate=float(sr),
             )
         )
@@ -309,9 +358,13 @@ def format_helix_manual_sheet(session: TuningSession) -> str:
     ]
     for ch in session.channels:
         st = ch.dsp_state
+        hp_fc, hp_slope, hp_topo, is_prot = _effective_channel_hpf(
+            ch, session.protective_hpf_by_channel.get(ch.id)
+        )
         hpf = (
-            f"{st.hpf_hz:.1f} Hz | {st.hpf_slope_db or 24} dB/oct | {st.hpf_type or 'Linkwitz-Riley'}"
-            if st.hpf_hz is not None
+            f"{hp_fc:.1f} Hz | {hp_slope} dB/oct | {hp_topo or 'Linkwitz-Riley'}"
+            f"{' (Protective HPF)' if is_prot else ''}"
+            if hp_fc is not None
             else "Bypass (OFF)"
         )
         lpf = (
@@ -325,7 +378,7 @@ def format_helix_manual_sheet(session: TuningSession) -> str:
         peq_count = len(_active_peq_bands(session.peq_bands_by_channel.get(ch.id, []), min_abs_gain_db=0.0))
 
         lines.append(f"[{ch.id}] {ch.label}")
-        lines.append(f"  High-Pass (HPF) : {hpf}")
+        lines.append(f"  {'Protective HPF' if is_prot else 'High-Pass (HPF)'} : {hpf}")
         lines.append(f"  Low-Pass  (LPF) : {lpf}")
         lines.append(f"  Time Alignment  : {st.delay_ms:.2f} ms ({delay_cm:.1f} cm)")
         lines.append(f"  Output Level    : {st.gain_db:+.1f} dB")
@@ -349,13 +402,19 @@ def format_equalizer_apo_txt(
     session_name: str = "",
     extra_preamp_db: Optional[float] = None,
     isp_headroom_db: float = 1.5,
+    protective_hpf: Optional[dict[str, Any]] = None,
 ) -> str:
-    """Format channel gain, crossovers, PEQ, and Step 9 APF filters in Equalizer APO syntax."""
+    """Format channel gain, crossovers, protective HPF, PEQ, and Step 9 APF filters in Equalizer APO syntax."""
     st = channel.dsp_state
     active_bands = _active_peq_bands(bands)
     eff_isp = max(0.0, float(isp_headroom_db))
+    hp_fc, hp_slope, hp_topo, _is_prot = _effective_channel_hpf(channel, protective_hpf)
     if extra_preamp_db is None:
-        _pk, net_peak_db, _pk_f = evaluate_channel_electrical_peak(active_bands, channel_gain_db=float(st.gain_db))
+        _pk, net_peak_db, _pk_f = evaluate_channel_electrical_peak(
+            active_bands,
+            channel_gain_db=float(st.gain_db),
+            protective_hpf=protective_hpf if _is_prot else None,
+        )
         needed_trim_db = net_peak_db + eff_isp
         auto_trim_db = -math.ceil(needed_trim_db * 10.0) / 10.0 if needed_trim_db > 0.05 else 0.0
     else:
@@ -374,12 +433,12 @@ def format_equalizer_apo_txt(
         )
     lines.append(f"Preamp: {effective_preamp_db:+.2f} dB")
 
-    if st.hpf_hz is not None and st.hpf_hz > 0.0:
-        for q_val in _crossover_section_qs(int(st.hpf_slope_db or 24), st.hpf_type):
+    if hp_fc is not None:
+        for q_val in _crossover_section_qs(hp_slope, hp_topo):
             if q_val is None:
-                lines.append(f"Filter: ON HP Fc {st.hpf_hz:.1f} Hz")
+                lines.append(f"Filter: ON HP Fc {hp_fc:.1f} Hz")
             else:
-                lines.append(f"Filter: ON HPQ Fc {st.hpf_hz:.1f} Hz Q {q_val:.4f}")
+                lines.append(f"Filter: ON HPQ Fc {hp_fc:.1f} Hz Q {q_val:.4f}")
 
     if st.lpf_hz is not None and st.lpf_hz > 0.0:
         for q_val in _crossover_section_qs(int(st.lpf_slope_db or 24), st.lpf_type):
@@ -454,6 +513,7 @@ def format_equalizer_apo_session_txt(
                 session_name=session.name,
                 extra_preamp_db=uniform_trim_db,
                 isp_headroom_db=eff_isp,
+                protective_hpf=session.protective_hpf_by_channel.get(ch.id),
             ).rstrip()
         )
         sections.append("")
@@ -485,49 +545,93 @@ def format_peace_equalizer_ini(
 
     for ch_idx, ch in enumerate(session.channels):
         suffix = "" if ch_idx == 0 else str(ch_idx)
-        active_bands = _active_peq_bands(session.peq_bands_by_channel.get(ch.id, []))
+        hp_fc, hp_slope, hp_topo, is_prot = _effective_channel_hpf(
+            ch, session.protective_hpf_by_channel.get(ch.id)
+        )
+        peace_filters: list[tuple[float, float, float, int]] = []
+        if is_prot and hp_fc is not None:
+            for q_val in _crossover_section_qs(hp_slope, hp_topo):
+                peace_filters.append((hp_fc, 0.0, float(q_val or 0.7071), 7))
+        for b in _active_peq_bands(session.peq_bands_by_channel.get(ch.id, [])):
+            peace_filters.append((
+                float(b.get("freq_hz", 1000.0)),
+                float(b.get("gain_db", 0.0)),
+                float(b.get("q", 1.0)),
+                0,
+            ))
+
         lines.append(f"; --- {ch.label} ({ch.id} -> Channel: {_equalizer_apo_channel_name(ch)}) ---")
         lines.append(f"[Frequencies{suffix}]")
-        for b_idx, b in enumerate(active_bands, start=1):
-            lines.append(f"Frequency{b_idx}={float(b.get('freq_hz', 1000.0)):.1f}")
+        for b_idx, (freq, _g, _q, _ft) in enumerate(peace_filters, start=1):
+            lines.append(f"Frequency{b_idx}={freq:.1f}")
         lines.append(f"[Gains{suffix}]")
-        for b_idx, b in enumerate(active_bands, start=1):
-            lines.append(f"Gain{b_idx}={float(b.get('gain_db', 0.0)):.2f}")
+        for b_idx, (_f, gain, _q, _ft) in enumerate(peace_filters, start=1):
+            lines.append(f"Gain{b_idx}={gain:.2f}")
         lines.append(f"[Qualities{suffix}]")
-        for b_idx, b in enumerate(active_bands, start=1):
-            lines.append(f"Quality{b_idx}={float(b.get('q', 1.0)):.2f}")
+        for b_idx, (_f, _g, q_val, _ft) in enumerate(peace_filters, start=1):
+            lines.append(f"Quality{b_idx}={q_val:.2f}")
         lines.append(f"[FilterTypes{suffix}]")
-        for b_idx, _b in enumerate(active_bands, start=1):
-            lines.append(f"FilterType{b_idx}=0")
+        for b_idx, (_f, _g, _q, ftype) in enumerate(peace_filters, start=1):
+            lines.append(f"FilterType{b_idx}={ftype}")
         lines.append("")
     return "\n".join(lines)
 
 
 def format_fletcher_eq_txt(
     session: TuningSession,
-    channel_id: Optional[str] = None,
+    isp_headroom_db: float = 1.5,
 ) -> str:
-    """Format a single channel's solved PEQ in standard REW Filter Settings .txt syntax for Fletcher EQ."""
-    if channel_id:
-        target_ch = next((ch for ch in session.channels if ch.id == channel_id), None)
-    else:
-        target_ch = session.channels[0] if session.channels else None
+    """Format a unified stereo Fletcher preset (.txt) containing Channel: all/L/R blocks and Preamp."""
+    _uniform_trim_db, global_preamp_db, _eff_isp = _compute_session_pc_preamp(
+        session, isp_headroom_db=isp_headroom_db
+    )
+    left_filters: list[str] = []
+    right_filters: list[str] = []
+    has_sub = False
 
-    if target_ch is None:
-        return "\n".join([
-            "Filter Settings file",
-            "",
-            "Room EQ V5.40",
-            "Dated: Ultimate Tuning Tool (UTT) Export",
-            f"Notes: {session.name}",
-            "",
-            "Equaliser: Generic",
-            "Filter  1: None",
-            "",
-        ])
+    def _append_channel_filters(dest: list[str], ch: ChannelConfig) -> None:
+        hp_fc, hp_slope, hp_topo, is_prot = _effective_channel_hpf(
+            ch, session.protective_hpf_by_channel.get(ch.id)
+        )
+        if is_prot and hp_fc is not None:
+            for q_val in _crossover_section_qs(hp_slope, hp_topo):
+                idx = len(dest) + 1
+                dest.append(f"Filter {idx}: ON HPQ Fc {hp_fc:.1f} Hz Gain 0 dB Q {float(q_val or 0.7071):.4f}")
+        for b in _active_peq_bands(session.peq_bands_by_channel.get(ch.id, [])):
+            idx = len(dest) + 1
+            freq = float(b.get("freq_hz", 1000.0))
+            gain = float(b.get("gain_db", 0.0))
+            q_val = float(b.get("q", 1.0))
+            dest.append(f"Filter {idx}: ON PK Fc {freq:.1f} Hz Gain {gain:.2f} dB Q {q_val:.2f}")
 
-    bands = session.peq_bands_by_channel.get(target_ch.id, [])
-    return format_rew_generic_peq_txt(target_ch, bands, session_name=session.name)
+    for ch in session.channels:
+        if ch.driver_type.value == "subwoofer" or ch.side.value == "mono":
+            has_sub = True
+            continue
+        if ch.side.value == "left":
+            _append_channel_filters(left_filters, ch)
+        elif ch.side.value == "right":
+            _append_channel_filters(right_filters, ch)
+
+    lines = [
+        f"# Ultimate Tuning Tool (UTT) Fletcher Preset — {session.name}",
+    ]
+    if has_sub:
+        lines.append("# Note: Subwoofer channel omitted (Fletcher presets support stereo L/R channels)")
+    lines.extend([
+        "Channel: all",
+        f"Preamp: {global_preamp_db:.2f} dB",
+    ])
+
+    if left_filters or right_filters:
+        lines.append("Channel: L")
+        lines.extend(left_filters)
+        lines.append("Channel: R")
+        lines.extend(right_filters)
+        lines.append("Channel: all")
+
+    lines.append("")
+    return "\n".join(lines)
 
 
 def format_goldhorn_manual_sheet(session: TuningSession) -> str:
@@ -546,22 +650,32 @@ def format_goldhorn_manual_sheet(session: TuningSession) -> str:
     ]
     for ch in session.channels:
         st = ch.dsp_state
+        hp_fc, hp_slope, hp_topo, is_prot = _effective_channel_hpf(
+            ch, session.protective_hpf_by_channel.get(ch.id)
+        )
         active_bands = _active_peq_bands(session.peq_bands_by_channel.get(ch.id, []))
         lines.append(f"[{ch.id}] {ch.label}")
         lines.append(f"  Total Channel Output Gain: {st.gain_db:+.1f} dB")
-        if st.hpf_hz is not None and st.hpf_hz > 0:
-            lines.append(f"  HPF: {st.hpf_hz:.1f} Hz @ {st.hpf_slope_db or 24} dB/oct {st.hpf_type or 'Linkwitz-Riley'}")
+        if hp_fc is not None:
+            hp_label = "Protective HPF" if is_prot else "HPF"
+            lines.append(f"  {hp_label}: {hp_fc:.1f} Hz @ {hp_slope} dB/oct {hp_topo or 'Linkwitz-Riley'}")
         if st.lpf_hz is not None and st.lpf_hz > 0:
             lines.append(f"  LPF: {st.lpf_hz:.1f} Hz @ {st.lpf_slope_db or 24} dB/oct {st.lpf_type or 'Linkwitz-Riley'}")
         lines.append("Band\tType\tFreq (Hz)\tGain (dB)\tQ")
-        if not active_bands:
+        band_idx = 1
+        if is_prot and hp_fc is not None:
+            for q_val in _crossover_section_qs(hp_slope, hp_topo):
+                lines.append(f"{band_idx}\tHPQ\t{hp_fc:.1f}\t0.00\t{float(q_val or 0.7071):.2f}")
+                band_idx += 1
+        if not active_bands and band_idx == 1:
             lines.append("-\tBypass\t0.0\t0.00\t1.00")
         else:
-            for idx, b in enumerate(active_bands, start=1):
+            for b in active_bands:
                 lines.append(
-                    f"{idx}\tPK\t{float(b.get('freq_hz', 1000.0)):.1f}\t"
+                    f"{band_idx}\tPK\t{float(b.get('freq_hz', 1000.0)):.1f}\t"
                     f"{float(b.get('gain_db', 0.0)):+.2f}\t{float(b.get('q', 1.0)):.2f}"
                 )
+                band_idx += 1
         lines.append("")
     lines.append("=" * 72)
     return "\n".join(lines)
@@ -572,20 +686,43 @@ def format_rew_generic_session_txt(session: TuningSession) -> str:
     sections: list[str] = []
     for ch in session.channels:
         bands = session.peq_bands_by_channel.get(ch.id, [])
+        prot = session.protective_hpf_by_channel.get(ch.id)
         sections.append(f"# === {ch.label} ({ch.id}) | Total Channel Output Gain: {ch.dsp_state.gain_db:+.1f} dB ===")
-        sections.append(format_rew_generic_peq_txt(ch, bands, session_name=session.name).rstrip())
+        sections.append(
+            format_rew_generic_peq_txt(
+                ch, bands, session_name=session.name, protective_hpf=prot
+            ).rstrip()
+        )
         sections.append("")
     return "\n".join(sections)
 
 
 def format_generic_peq_csv(session: TuningSession) -> str:
-    """Format all active session PEQ bands and total channel gains as CSV."""
+    """Format all active session PEQ bands, protective HPFs, and total channel gains as CSV."""
     buf = io.StringIO()
     writer = csv.writer(buf, lineterminator="\n")
     writer.writerow(["Channel", "ChannelID", "TotalGain_dB", "Band", "Type", "Freq_Hz", "Gain_dB", "Q", "Role"])
     for ch in session.channels:
+        idx = 1
+        hp_fc, hp_slope, hp_topo, is_prot = _effective_channel_hpf(
+            ch, session.protective_hpf_by_channel.get(ch.id)
+        )
+        if is_prot and hp_fc is not None:
+            for q_val in _crossover_section_qs(hp_slope, hp_topo):
+                writer.writerow([
+                    ch.label,
+                    ch.id,
+                    f"{ch.dsp_state.gain_db:+.2f}",
+                    idx,
+                    "HPQ",
+                    f"{hp_fc:.1f}",
+                    "0.00",
+                    f"{float(q_val or 0.7071):.2f}",
+                    "protective_hpf",
+                ])
+                idx += 1
         active_bands = _active_peq_bands(session.peq_bands_by_channel.get(ch.id, []))
-        for idx, b in enumerate(active_bands, start=1):
+        for b in active_bands:
             writer.writerow([
                 ch.label,
                 ch.id,
@@ -597,6 +734,7 @@ def format_generic_peq_csv(session: TuningSession) -> str:
                 f"{float(b.get('q', 1.0)):.2f}",
                 str(b.get("role", "peq")),
             ])
+            idx += 1
     return buf.getvalue()
 
 
@@ -673,12 +811,13 @@ def build_peq_export_zip(session: TuningSession) -> bytes:
     with zipfile.ZipFile(buf, mode="w", compression=zipfile.ZIP_DEFLATED) as zf:
         for ch in session.channels:
             bands = session.peq_bands_by_channel.get(ch.id, [])
-            rew_txt = format_rew_generic_peq_txt(ch, bands, session_name=session.name)
+            prot = session.protective_hpf_by_channel.get(ch.id)
+            rew_txt = format_rew_generic_peq_txt(ch, bands, session_name=session.name, protective_hpf=prot)
             zf.writestr(f"{ch.id}_PEQ.txt", rew_txt)
             zf.writestr(f"helix_dsp_pc_tool/{ch.id}_REW_PEQ.txt", rew_txt)
             zf.writestr(
                 f"minidsp_96k/{ch.id}_peq.txt",
-                format_minidsp_biquads_txt(ch, bands, sample_rate=96000),
+                format_minidsp_biquads_txt(ch, bands, sample_rate=96000, protective_hpf=prot),
             )
             zf.writestr(
                 f"minidsp_96k/{ch.id}_xo_apf.txt",
@@ -686,11 +825,12 @@ def build_peq_export_zip(session: TuningSession) -> bytes:
                     ch,
                     apf_recommendations=session.apf_recommendations,
                     sample_rate=96000,
+                    protective_hpf=prot,
                 ),
             )
             zf.writestr(
                 f"minidsp_48k/{ch.id}_peq.txt",
-                format_minidsp_biquads_txt(ch, bands, sample_rate=48000),
+                format_minidsp_biquads_txt(ch, bands, sample_rate=48000, protective_hpf=prot),
             )
             zf.writestr(
                 f"minidsp_48k/{ch.id}_xo_apf.txt",
@@ -698,9 +838,9 @@ def build_peq_export_zip(session: TuningSession) -> bytes:
                     ch,
                     apf_recommendations=session.apf_recommendations,
                     sample_rate=48000,
+                    protective_hpf=prot,
                 ),
             )
-            zf.writestr(f"fletcher/{ch.id}_Fletcher_REW_PEQ.txt", rew_txt)
             zf.writestr(
                 f"equalizer_apo/{ch.id}_EQAPO.txt",
                 format_equalizer_apo_txt(
@@ -708,11 +848,13 @@ def build_peq_export_zip(session: TuningSession) -> bytes:
                     bands,
                     apf_recommendations=session.apf_recommendations,
                     session_name=session.name,
+                    protective_hpf=prot,
                 ),
             )
         safe_sess = "".join(c if c.isalnum() or c in "-_" else "_" for c in session.name).strip("_") or "utt_tune"
         zf.writestr("helix_dsp_pc_tool/Helix_Manual_Entry_Sheet.txt", format_helix_manual_sheet(session))
         zf.writestr(f"peace/{safe_sess}_Peace.peace", format_peace_equalizer_ini(session))
+        zf.writestr(f"fletcher/{safe_sess}_Fletcher.txt", format_fletcher_eq_txt(session))
         zf.writestr(f"goldhorn/{safe_sess}_Goldhorn_Sheet.txt", format_goldhorn_manual_sheet(session))
         zf.writestr("generic_peq.csv", format_generic_peq_csv(session))
         zf.writestr("Full_Car_Tuning_Sheet.txt", format_full_car_tuning_sheet(session))

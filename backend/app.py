@@ -288,6 +288,12 @@ def create_app(config: Optional[AppConfig] = None) -> FastAPI:
 
     @app.post("/api/rew/audio-devices/sync", response_model=RewAudioDevicesStatus)
     async def sync_rew_audio_devices(payload: RewDeviceSyncRequest) -> RewAudioDevicesStatus:
+        store = getattr(app.state, "store", None)
+        if store is not None:
+            if payload.input_device and payload.input_device.strip():
+                store.set_setting("last_input_device", payload.input_device)
+            if payload.output_device and payload.output_device.strip():
+                store.set_setting("last_output_device", payload.output_device)
         with app.state.mic_meter.suspended():
             transport = getattr(app.state, "rew_transport", None)
             base_url = "http://rew.sim" if transport is not None else app.state.config.rew_base_url

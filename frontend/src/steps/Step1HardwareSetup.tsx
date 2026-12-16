@@ -88,12 +88,24 @@ export function Step1HardwareSetup({
       setOutputs(res.outputs);
       const curIn = inputDevRef.current;
       if (res.inputs.length > 0 && (!curIn || !res.inputs.some((d) => d.name === curIn))) {
+        const savedInMatch =
+          res.saved_input_device && res.inputs.some((d) => d.name === res.saved_input_device)
+            ? res.saved_input_device
+            : null;
+        const fallbackIn =
+          savedInMatch || res.inputs.find((d) => d.is_top_recommendation)?.name || res.inputs[0].name;
         setMicMeter(null);
-        setInputDev(res.inputs[0].name);
+        setInputDev(fallbackIn);
       }
       const curOut = outputDevRef.current;
       if (res.outputs.length > 0 && (!curOut || !res.outputs.some((d) => d.name === curOut))) {
-        setOutputDev(res.outputs[0].name);
+        const savedOutMatch =
+          res.saved_output_device && res.outputs.some((d) => d.name === res.saved_output_device)
+            ? res.saved_output_device
+            : null;
+        const fallbackOut =
+          savedOutMatch || res.outputs.find((d) => d.is_default_output)?.name || res.outputs[0].name;
+        setOutputDev(fallbackOut);
       }
     } catch {
       // ignore transient device refresh failures
@@ -526,6 +538,7 @@ export function Step1HardwareSetup({
                   onClick={() => {
                     setMicMeter(null);
                     setInputDev(topRecInput.name);
+                    void api.saveAudioDevicePreferences(topRecInput.name, outputDev || null).catch(() => {});
                   }}
                 >
                   Use Recommended ({topRecInput.recognized_device_type || "WASAPI"})
@@ -537,8 +550,10 @@ export function Step1HardwareSetup({
             <select
               value={inputDev}
               onChange={(e) => {
+                const nextIn = e.target.value;
                 setMicMeter(null);
-                setInputDev(e.target.value);
+                setInputDev(nextIn);
+                void api.saveAudioDevicePreferences(nextIn || null, outputDev || null).catch(() => {});
               }}
               style={{ flex: "1 1 0%", minWidth: 0, textOverflow: "ellipsis" }}
             >
@@ -679,7 +694,14 @@ export function Step1HardwareSetup({
 
         <label className="field">
           Audio Output Interface
-          <select value={outputDev} onChange={(e) => setOutputDev(e.target.value)}>
+          <select
+            value={outputDev}
+            onChange={(e) => {
+              const nextOut = e.target.value;
+              setOutputDev(nextOut);
+              void api.saveAudioDevicePreferences(inputDev || null, nextOut || null).catch(() => {});
+            }}
+          >
             {outputs.length === 0 && <option value="">Default System Output</option>}
             {outputs.map((d) => (
               <option key={d.index} value={d.name}>

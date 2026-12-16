@@ -108,8 +108,17 @@ export interface TuningSession {
   max_boost_db: number;
   target_level_offset_db?: number | null;
   cut_only?: boolean;
+  rolloff_protection?: boolean;
+  protective_hpf_enabled?: boolean;
+  protective_hpf_hz?: number | null;
+  protective_hpf_slope_db?: number;
+  detected_lf_rolloff_by_channel?: Record<string, number>;
+  detected_hf_rolloff_by_channel?: Record<string, number>;
+  protective_hpf_by_channel?: Record<string, { enabled?: boolean; freq_hz: number; slope_db: number }>;
+  protective_hpf_applied_during_trace_by_channel?: Record<string, { enabled?: boolean; freq_hz: number; slope_db: number }>;
   max_peq_bands_per_channel?: number | null;
   peq_bands_by_channel?: Record<string, PeqBand[]>;
+  peq_applied_during_trace_by_channel?: Record<string, PeqBand[]>;
   last_ta_solve_sig?: Record<string, string>;
   lr_dip_offers_by_pair?: Record<string, LrDipCompensationOffer & { trace_sig?: string }>;
   lr_dip_resolution_by_pair?: Record<
@@ -391,11 +400,17 @@ export interface SolveEqResponse {
   rms_before_db?: number | null;
   rms_after_db?: number | null;
   refined_in_place?: boolean;
+  is_pass2_refinement?: boolean;
   traces_averaged: number;
   limiting_channel_id?: string | null;
   limiting_channel_label?: string | null;
   target_shift_db: number;
   low_end_capped: boolean;
+  detected_lf_rolloff_hz?: number | null;
+  detected_hf_rolloff_hz?: number | null;
+  protective_hpf_hz?: number | null;
+  protective_hpf_slope_db?: number;
+  protective_hpf_active?: boolean;
   electrical_peak_db?: number;
   electrical_peak_freq_hz?: number;
   used_imported_peq_subtraction?: boolean;
@@ -873,8 +888,19 @@ export const api = {
     }),
 
   getAudioDevices: (refresh = false) =>
-    apiFetch<{ inputs: AudioDeviceInfo[]; outputs: AudioDeviceInfo[] }>(
-      refresh ? "/api/audio/devices?refresh=true" : "/api/audio/devices"
+    apiFetch<{
+      inputs: AudioDeviceInfo[];
+      outputs: AudioDeviceInfo[];
+      saved_input_device?: string | null;
+      saved_output_device?: string | null;
+    }>(refresh ? "/api/audio/devices?refresh=true" : "/api/audio/devices"),
+  saveAudioDevicePreferences: (input_device?: string | null, output_device?: string | null) =>
+    apiFetch<{ saved_input_device?: string | null; saved_output_device?: string | null }>(
+      "/api/audio/device-preferences",
+      {
+        method: "POST",
+        body: JSON.stringify({ input_device, output_device }),
+      }
     ),
   getMicMeter: (device?: string | null) =>
     apiFetch<MicMeterReading>(
@@ -1205,7 +1231,7 @@ export const api = {
       rew_free_rta_checklist?: string | null;
     }>(`/api/sessions/${sessionId}/measure/mmm`, { method: "POST", body: JSON.stringify(payload) }),
   resetChannelMmmTraces: (sessionId: string, channelId: string, preservePeq = false) =>
-    apiFetch<{ deleted_count: number; channel_id: string; session: TuningSession }>(
+    apiFetch<{ deleted_count: number; channel_id: string; headroom?: SystemHeadroomPlan; session: TuningSession }>(
       `/api/sessions/${sessionId}/channels/${encodeURIComponent(channelId)}/mmm-traces${preservePeq ? "?preserve_peq=true" : ""}`,
       { method: "DELETE" }
     ),
@@ -1218,6 +1244,10 @@ export const api = {
       max_bands?: number;
       target_level_offset_db?: number | null;
       cut_only?: boolean;
+      rolloff_protection?: boolean;
+      protective_hpf_enabled?: boolean;
+      protective_hpf_hz?: number | null;
+      protective_hpf_slope_db?: number;
       higher_accuracy?: boolean;
       power_averages?: number;
       use_weakest_speaker_leveling?: boolean;
@@ -1237,6 +1267,10 @@ export const api = {
       max_bands?: number;
       target_level_offset_db?: number | null;
       cut_only?: boolean;
+      rolloff_protection?: boolean;
+      protective_hpf_enabled?: boolean;
+      protective_hpf_hz?: number | null;
+      protective_hpf_slope_db?: number;
       higher_accuracy?: boolean;
       power_averages?: number;
       use_weakest_speaker_leveling?: boolean;
@@ -1382,9 +1416,8 @@ export const api = {
     if (!resp.ok) throw new Error(`Failed to fetch Peace preset (HTTP ${resp.status})`);
     return resp.text();
   },
-  getFletcherText: async (sessionId: string, channelId?: string): Promise<string> => {
-    const q = channelId ? `?channel_id=${encodeURIComponent(channelId)}` : "";
-    const resp = await fetch(`/api/sessions/${sessionId}/export/fletcher${q}`);
+  getFletcherText: async (sessionId: string): Promise<string> => {
+    const resp = await fetch(`/api/sessions/${sessionId}/export/fletcher`);
     if (!resp.ok) throw new Error(`Failed to fetch Fletcher EQ export (HTTP ${resp.status})`);
     return resp.text();
   },
@@ -1432,7 +1465,7 @@ export const api = {
   },
   saveGenericExportToDisk: (
     sessionId: string,
-    payload: { filename: string; content: string; prefer_eqapo_dir?: boolean }
+    payload: { filename: string; content: string; prefer_eqapo_dir?: boolean; prefer_fletcher_dir?: boolean }
   ) =>
     apiFetch<{ saved_path: string; bytes_written: number }>(
       `/api/sessions/${sessionId}/export/save-text`,
@@ -1493,12 +1526,15 @@ export const api = {
     `/api/sessions/${sessionId}/presets/${snapshotId}/download`,
 };
 
+export type ExportSaveTargetHint = "eqapo" | "peace" | "fletcher" | "downloads";
+
 export interface DesktopPyWebViewBridge {
   api?: {
     save_text_file?: (
       defaultFilename: string,
       content: string,
-      defaultDir?: string | null
+      defaultDir?: string | null,
+      targetHint?: ExportSaveTargetHint | string | null
     ) => Promise<{ saved: boolean; cancelled?: boolean; permission_denied?: boolean; path?: string; error?: string }>;
   };
 }
@@ -1507,12 +1543,14 @@ export async function saveExportTextFile(
   sessionId: string,
   defaultFilename: string,
   content: string,
-  preferEqapoDir = false
+  targetHint: ExportSaveTargetHint = "downloads"
 ): Promise<{ savedPath: string | null; cancelled: boolean }> {
   const pyw = (window as unknown as { pywebview?: DesktopPyWebViewBridge }).pywebview;
+  const preferEqapoDir = targetHint === "eqapo" || targetHint === "peace";
+  const preferFletcherDir = targetHint === "fletcher";
 
   if (pyw?.api?.save_text_file) {
-    const dlg = await pyw.api.save_text_file(defaultFilename, content, null);
+    const dlg = await pyw.api.save_text_file(defaultFilename, content, null, targetHint);
     if (dlg.cancelled) {
       return { savedPath: null, cancelled: true };
     }
@@ -1528,6 +1566,7 @@ export async function saveExportTextFile(
       filename: defaultFilename,
       content,
       prefer_eqapo_dir: preferEqapoDir,
+      prefer_fletcher_dir: preferFletcherDir,
     });
     return { savedPath: saved.saved_path, cancelled: false };
   }
@@ -1549,6 +1588,7 @@ export async function saveExportTextFile(
       filename: defaultFilename,
       content,
       prefer_eqapo_dir: preferEqapoDir,
+      prefer_fletcher_dir: preferFletcherDir,
     });
     return { savedPath: saved.saved_path, cancelled: false };
   }
@@ -1560,6 +1600,6 @@ export async function exportEqualizerApoFile(
 ): Promise<{ savedPath: string | null; cancelled: boolean; content: string }> {
   const defaultFilename = channelId ? `${channelId}_EQAPO.txt` : "EqualizerAPO_UTT.txt";
   const content = await api.getEqualizerApoText(sessionId, channelId);
-  const res = await saveExportTextFile(sessionId, defaultFilename, content, true);
+  const res = await saveExportTextFile(sessionId, defaultFilename, content, "eqapo");
   return { ...res, content };
 }

@@ -8,7 +8,7 @@ import {
   TargetCurveSpec,
   TracePlotData,
 } from "../api/client";
-import { rbjPeakingEqMagDb } from "../utils/peqCurves";
+import { rbjHpfMagDb, rbjPeakingEqMagDb } from "../utils/peqCurves";
 import { DISPLAY_SMOOTHING_OPTIONS, DisplaySmoothingDenom, smoothFrCurve } from "../utils/smoothing";
 import { computePassbandEqYAxis } from "./eqChartUtils";
 
@@ -45,6 +45,7 @@ export interface AcousticChartPeqOverlay {
   bands: PeqBand[];
   frequencies_hz: number[];
   reference_db: number[];
+  protectiveHpf?: { enabled?: boolean; freq_hz: number; slope_db: number } | null;
 }
 
 interface Props {
@@ -1033,7 +1034,8 @@ export function AcousticChart({
             const activeBands = ov.bands.filter(
               (b) => b.change_status !== "removed" && Math.abs(b.gain_db) >= 0.05
             );
-            if (!activeBands.length || !ov.frequencies_hz.length || !ov.reference_db.length) return null;
+            const hasHpf = Boolean(ov.protectiveHpf && ov.protectiveHpf.enabled !== false && ov.protectiveHpf.freq_hz > 0);
+            if ((!activeBands.length && !hasHpf) || !ov.frequencies_hz.length || !ov.reference_db.length) return null;
             const sampleFreqs = ov.frequencies_hz.filter(
               (_, idx) => idx % 2 === 0 || idx === ov.frequencies_hz.length - 1
             );
@@ -1042,6 +1044,9 @@ export function AcousticChart({
               let sumDb = 0;
               for (const b of activeBands) {
                 sumDb += rbjPeakingEqMagDb(f, b.freq_hz, b.gain_db, b.q);
+              }
+              if (hasHpf && ov.protectiveHpf) {
+                sumDb += rbjHpfMagDb(f, ov.protectiveHpf.freq_hz, ov.protectiveHpf.slope_db);
               }
               return sumDb;
             });
@@ -1086,6 +1091,9 @@ export function AcousticChart({
                   let netAtFc = 0;
                   for (const b2 of activeBands) {
                     netAtFc += rbjPeakingEqMagDb(b.freq_hz, b2.freq_hz, b2.gain_db, b2.q);
+                  }
+                  if (ov.protectiveHpf && ov.protectiveHpf.enabled !== false && ov.protectiveHpf.freq_hz > 0) {
+                    netAtFc += rbjHpfMagDb(b.freq_hz, ov.protectiveHpf.freq_hz, ov.protectiveHpf.slope_db);
                   }
                   const fcX = xOfView(b.freq_hz);
                   const fcRef = interpLogFreq(ov.frequencies_hz, ov.reference_db, b.freq_hz);
@@ -1452,7 +1460,8 @@ export function AcousticChart({
                   const activeBands = ov.bands.filter(
                     (b) => b.change_status !== "removed" && Math.abs(b.gain_db) >= 0.05
                   );
-                  if (!activeBands.length || !ov.frequencies_hz.length || !ov.reference_db.length) return null;
+                  const hasHpf = Boolean(ov.protectiveHpf && ov.protectiveHpf.enabled !== false && ov.protectiveHpf.freq_hz > 0);
+                  if ((!activeBands.length && !hasHpf) || !ov.frequencies_hz.length || !ov.reference_db.length) return null;
                   const sampleFreqs = ov.frequencies_hz.filter(
                     (_, idx) => idx % 2 === 0 || idx === ov.frequencies_hz.length - 1
                   );
@@ -1461,6 +1470,9 @@ export function AcousticChart({
                     let sumDb = 0;
                     for (const b of activeBands) {
                       sumDb += rbjPeakingEqMagDb(f, b.freq_hz, b.gain_db, b.q);
+                    }
+                    if (hasHpf && ov.protectiveHpf) {
+                      sumDb += rbjHpfMagDb(f, ov.protectiveHpf.freq_hz, ov.protectiveHpf.slope_db);
                     }
                     return sumDb;
                   });
@@ -1501,6 +1513,9 @@ export function AcousticChart({
                         let netAtFc = 0;
                         for (const b2 of activeBands) {
                           netAtFc += rbjPeakingEqMagDb(b.freq_hz, b2.freq_hz, b2.gain_db, b2.q);
+                        }
+                        if (ov.protectiveHpf && ov.protectiveHpf.enabled !== false && ov.protectiveHpf.freq_hz > 0) {
+                          netAtFc += rbjHpfMagDb(b.freq_hz, ov.protectiveHpf.freq_hz, ov.protectiveHpf.slope_db);
                         }
                         const fcX = xOfView(b.freq_hz);
                         const fcRef = interpLogFreq(ov.frequencies_hz, ov.reference_db, b.freq_hz);

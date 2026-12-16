@@ -11,10 +11,18 @@ interface Props {
   busy: boolean;
   targetLevelOffsetDb: number | null;
   cutOnly: boolean;
+  rolloffProtection?: boolean;
+  detectedLfRolloffHz?: number | null;
+  detectedHfRolloffHz?: number | null;
+  protectiveHpfEnabled?: boolean;
+  protectiveHpfHz?: number | null;
+  protectiveHpfSlopeDb?: number;
   onSelectBudget: (nextBudget: number) => void;
   onSimplify: (nextBudget: number) => void;
   onChangeTargetLevel: (nextOffsetDb: number | null) => void;
   onToggleCutOnly: (nextCutOnly: boolean) => void;
+  onToggleRolloffProtection?: (nextEnabled: boolean) => void;
+  onChangeProtectiveHpf?: (patch: { enabled?: boolean; hz?: number | null; slopeDb?: number }) => void;
   extraSettings?: ReactNode;
 }
 
@@ -27,18 +35,50 @@ export function MaxBandsControl({
   busy,
   targetLevelOffsetDb,
   cutOnly,
+  rolloffProtection = true,
+  detectedLfRolloffHz = null,
+  detectedHfRolloffHz = null,
+  protectiveHpfEnabled = true,
+  protectiveHpfHz = null,
+  protectiveHpfSlopeDb = 12,
   onSelectBudget,
   onSimplify,
   onChangeTargetLevel,
   onToggleCutOnly,
+  onToggleRolloffProtection,
+  onChangeProtectiveHpf,
   extraSettings,
 }: Props) {
   const nextTighter = simplifyNextBudget(budget);
   const [draft, setDraft] = useState<string>(String(budget));
+  const [hpfDraft, setHpfDraft] = useState<string>(protectiveHpfHz != null ? String(protectiveHpfHz) : "");
 
   useEffect(() => {
     setDraft(String(budget));
   }, [budget]);
+
+  useEffect(() => {
+    setHpfDraft(protectiveHpfHz != null ? String(protectiveHpfHz) : "");
+  }, [protectiveHpfHz]);
+
+  const commitHpfHz = () => {
+    if (!onChangeProtectiveHpf) return;
+    const trimmed = hpfDraft.trim();
+    if (!trimmed) {
+      onChangeProtectiveHpf({ hz: null });
+      return;
+    }
+    const parsed = Number(trimmed);
+    if (!Number.isFinite(parsed)) {
+      setHpfDraft(protectiveHpfHz != null ? String(protectiveHpfHz) : "");
+      return;
+    }
+    const clamped = Math.max(20, Math.min(500, Math.round(parsed)));
+    setHpfDraft(String(clamped));
+    if (clamped !== protectiveHpfHz) {
+      onChangeProtectiveHpf({ hz: clamped });
+    }
+  };
 
   const commitCustomBudget = () => {
     const trimmed = draft.trim();
@@ -230,6 +270,96 @@ export function MaxBandsControl({
                 <strong>Cut-Only Mode (&le; 0 dB)</strong> — no preamp/trim needed
               </span>
             </label>
+            {onToggleRolloffProtection && (
+              <div style={{ display: "flex", flexDirection: "column", gap: "0.2rem" }}>
+                <label
+                  className="row"
+                  style={{ gap: "0.4rem", cursor: "pointer", fontSize: "0.8rem" }}
+                  title="Automatically blocks positive PEQ boost below a speaker's physical low-end roll-off (and above any steep HF cliff) so small drivers aren't pushed beyond excursion limits."
+                >
+                  <input
+                    type="checkbox"
+                    checked={rolloffProtection}
+                    onChange={(e) => onToggleRolloffProtection(e.target.checked)}
+                  />
+                  <span>
+                    <strong>Auto Roll-Off Protection</strong> — block boost below physical roll-off
+                  </span>
+                </label>
+                {rolloffProtection && (detectedLfRolloffHz || detectedHfRolloffHz) && (
+                  <div style={{ fontSize: "0.72rem", color: "var(--muted)", paddingLeft: "1.35rem" }}>
+                    {detectedLfRolloffHz ? `Detected LF roll-off: ~${Math.round(detectedLfRolloffHz)} Hz — boosting blocked below knee` : ""}
+                    {detectedLfRolloffHz && detectedHfRolloffHz ? " · " : ""}
+                    {detectedHfRolloffHz ? `HF cliff: ~${Math.round(detectedHfRolloffHz)} Hz` : ""}
+                  </div>
+                )}
+              </div>
+            )}
+            {onChangeProtectiveHpf && (
+              <div style={{ display: "flex", flexDirection: "column", gap: "0.35rem" }}>
+                <label
+                  className="row"
+                  style={{ gap: "0.4rem", cursor: "pointer", fontSize: "0.8rem" }}
+                  title="Adds an electrical Butterworth/LR subsonic HPF at the detected roll-off knee (or custom Hz) to strip wasted low-bass excursion."
+                >
+                  <input
+                    type="checkbox"
+                    checked={protectiveHpfEnabled}
+                    onChange={(e) => onChangeProtectiveHpf({ enabled: e.target.checked })}
+                  />
+                  <span>
+                    <strong>Protective Subsonic HPF</strong> — trim dead sub-bass excursion
+                  </span>
+                </label>
+                {protectiveHpfEnabled && (
+                  <div
+                    className="row"
+                    style={{ gap: "0.35rem", flexWrap: "wrap", paddingLeft: "1.35rem", fontSize: "0.74rem" }}
+                  >
+                    <button
+                      type="button"
+                      className={`btn sm ${protectiveHpfSlopeDb <= 12 ? "primary" : ""}`}
+                      onClick={() => onChangeProtectiveHpf({ slopeDb: 12 })}
+                    >
+                      12 dB/oct
+                    </button>
+                    <button
+                      type="button"
+                      className={`btn sm ${protectiveHpfSlopeDb > 12 ? "primary" : ""}`}
+                      onClick={() => onChangeProtectiveHpf({ slopeDb: 24 })}
+                    >
+                      24 dB/oct
+                    </button>
+                    <button
+                      type="button"
+                      className={`btn sm ${protectiveHpfHz === null ? "primary" : ""}`}
+                      onClick={() => onChangeProtectiveHpf({ hz: null })}
+                      title="Use detected LF roll-off knee automatically"
+                    >
+                      Auto
+                    </button>
+                    <input
+                      type="number"
+                      min={20}
+                      max={500}
+                      placeholder={detectedLfRolloffHz ? String(Math.round(detectedLfRolloffHz)) : "Hz"}
+                      value={hpfDraft}
+                      onChange={(e) => setHpfDraft(e.target.value)}
+                      onBlur={commitHpfHz}
+                      onKeyDown={(e) => {
+                        if (e.key === "Enter") {
+                          e.preventDefault();
+                          commitHpfHz();
+                        }
+                      }}
+                      style={{ width: "68px", padding: "0.14rem 0.32rem", fontSize: "0.74rem" }}
+                      title="Custom protective HPF frequency in Hz (20-500 Hz)"
+                    />
+                    <span className="muted">Hz</span>
+                  </div>
+                )}
+              </div>
+            )}
             {extraSettings}
           </AdvancedSettingsCog>
         </div>

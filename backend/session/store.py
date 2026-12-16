@@ -94,6 +94,10 @@ class SessionStore:
                     FOREIGN KEY (session_id) REFERENCES sessions(session_id) ON DELETE CASCADE
                 );
                 CREATE INDEX IF NOT EXISTS idx_presets_session ON preset_snapshots(session_id, created_at);
+                CREATE TABLE IF NOT EXISTS app_settings (
+                    key TEXT PRIMARY KEY,
+                    value TEXT
+                );
                 """
             )
             existing_cols = {row[1] for row in conn.execute("PRAGMA table_info(traces)").fetchall()}
@@ -116,6 +120,8 @@ class SessionStore:
         tuning_mode: TuningMode = TuningMode.FRESH,
         eq_only_submode: str = "fresh",
     ) -> TuningSession:
+        saved_in = self.get_setting("last_input_device")
+        saved_out = self.get_setting("last_output_device")
         session = TuningSession(
             name=name.strip() or "New Car Audio Tune",
             vehicle=vehicle.strip(),
@@ -123,11 +129,37 @@ class SessionStore:
             dsp_mode=dsp_mode,
             tuning_mode=tuning_mode,
             eq_only_submode=eq_only_submode if eq_only_submode in ("fresh", "iterate") else "fresh",
+            input_device=saved_in,
+            output_device=saved_out,
             selected_target_curve_id="flat_studio" if tuning_mode == TuningMode.EQ_ONLY else "audiofrog_wehmeyer",
             current_step=0,
             channels=build_topology_channels(topology_preset),
         )
         return self.save_session(session)
+
+    def get_setting(self, key: str) -> Optional[str]:
+        """Read a global application setting persisted in SQLite."""
+        with self._connect() as conn:
+            row = conn.execute("SELECT value FROM app_settings WHERE key = ?", (key,)).fetchone()
+        if row is None:
+            return None
+        val = row["value"]
+        return str(val) if val is not None and str(val).strip() else None
+
+    def set_setting(self, key: str, value: Optional[str]) -> None:
+        """Persist or clear a global application setting in SQLite."""
+        cleaned = str(value).strip() if value is not None else ""
+        with self._connect() as conn:
+            if not cleaned:
+                conn.execute("DELETE FROM app_settings WHERE key = ?", (key,))
+            else:
+                conn.execute(
+                    """
+                    INSERT INTO app_settings (key, value) VALUES (?, ?)
+                    ON CONFLICT(key) DO UPDATE SET value = excluded.value
+                    """,
+                    (key, cleaned),
+                )
 
     def save_session(self, session: TuningSession) -> TuningSession:
         session.updated_at = datetime.now(timezone.utc).isoformat()

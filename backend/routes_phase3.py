@@ -31,6 +31,7 @@ from backend.acoustic.eq_engine import (
     evaluate_channel_electrical_peak,
     fractional_octave_smooth,
     parse_rew_peq_txt,
+    rbj_hpf_mag_db,
     recompute_predicted_eq_curve,
     recommended_isp_margin_db,
     run_unsmoothed_eq_engine,
@@ -141,6 +142,10 @@ class SolveEqRequest(BaseModel):
     max_bands: Optional[int] = Field(default=None, ge=1, le=31)
     target_level_offset_db: Optional[float] = Field(default=None, ge=-15.0, le=15.0)
     cut_only: Optional[bool] = None
+    rolloff_protection: Optional[bool] = None
+    protective_hpf_enabled: Optional[bool] = None
+    protective_hpf_hz: Optional[float] = Field(default=None, ge=20.0, le=500.0)
+    protective_hpf_slope_db: Optional[int] = Field(default=None, ge=12, le=24)
     higher_accuracy: Optional[bool] = None
     power_averages: Optional[int] = Field(default=None, ge=1, le=12)
     use_weakest_speaker_leveling: bool = True
@@ -249,11 +254,17 @@ class SolveEqResponse(BaseModel):
     rms_before_db: Optional[float] = None
     rms_after_db: Optional[float] = None
     refined_in_place: bool = False
+    is_pass2_refinement: bool = False
     traces_averaged: int = 1
     limiting_channel_id: Optional[str] = None
     limiting_channel_label: Optional[str] = None
     target_shift_db: float = 0.0
     low_end_capped: bool = True
+    detected_lf_rolloff_hz: Optional[float] = None
+    detected_hf_rolloff_hz: Optional[float] = None
+    protective_hpf_hz: Optional[float] = None
+    protective_hpf_slope_db: int = 12
+    protective_hpf_active: bool = False
     electrical_peak_db: float = 0.0
     electrical_peak_freq_hz: float = 1000.0
     used_imported_peq_subtraction: bool = False
@@ -816,10 +827,25 @@ async def reset_channel_mmm_traces(
         session.peq_bands_by_channel.pop(ch.id, None)
         session.peq_solved_trace_sig_by_channel.pop(ch.id, None)
         session.peq_applied_during_trace_by_channel.pop(ch.id, None)
+        session.detected_lf_rolloff_by_channel.pop(ch.id, None)
+        session.detected_hf_rolloff_by_channel.pop(ch.id, None)
+        session.protective_hpf_by_channel.pop(ch.id, None)
+        session.protective_hpf_applied_during_trace_by_channel.pop(ch.id, None)
+        any_active_bands = any(
+            any(b.get("change_status") != "removed" for b in (bs or []))
+            for bs in session.peq_bands_by_channel.values()
+        )
+        if not any_active_bands or session.tuning_mode == TuningMode.EQ_ONLY:
+            _reset_stale_headroom_trim(session, eff_cut_only=True)
     session.lr_dip_resolution_by_pair.pop(ch.pair_key, None)
     session.lr_dip_offers_by_pair.pop(ch.pair_key, None)
     store.save_session(session)
-    return {"deleted_count": deleted, "channel_id": ch.id, "session": session}
+    return {
+        "deleted_count": deleted,
+        "channel_id": ch.id,
+        "headroom": _build_headroom_dto(session),
+        "session": session,
+    }
 
 
 def _channel_fr_trace_sig(all_traces: list[TraceRecord], channel_id: str, avg_n: int = 12) -> str:
@@ -866,6 +892,7 @@ def _build_headroom_dto(session: TuningSession) -> SystemHeadroomDto:
             session.peq_bands_by_channel,
             cut_only=bool(getattr(session, "cut_only", False)),
         ),
+        protective_hpf_by_channel=getattr(session, "protective_hpf_by_channel", None),
     )
     return SystemHeadroomDto(
         safe=hr_plan.safe,
@@ -997,6 +1024,30 @@ async def solve_unsmoothed_eq(
         else bool(getattr(session, "cut_only", False))
     )
     eff_max_boost = 0.0 if eff_cut_only else max_boost
+    eff_rolloff_prot = (
+        bool(payload.rolloff_protection)
+        if payload.rolloff_protection is not None
+        else bool(getattr(session, "rolloff_protection", True))
+    )
+    eff_prot_hpf_enabled = (
+        bool(payload.protective_hpf_enabled)
+        if payload.protective_hpf_enabled is not None
+        else bool(getattr(session, "protective_hpf_enabled", True))
+    )
+    if "protective_hpf_hz" in payload.model_fields_set:
+        eff_prot_hpf_hz = round(float(payload.protective_hpf_hz), 1) if payload.protective_hpf_hz is not None else None
+    else:
+        eff_prot_hpf_hz = getattr(session, "protective_hpf_hz", None)
+    eff_prot_hpf_slope = (
+        12
+        if int(
+            payload.protective_hpf_slope_db
+            if payload.protective_hpf_slope_db is not None
+            else getattr(session, "protective_hpf_slope_db", 12)
+        )
+        <= 12
+        else 24
+    )
 
     # System-wide weakest-speaker target curve leveling
     limiting_id: Optional[str] = None
@@ -1065,12 +1116,28 @@ async def solve_unsmoothed_eq(
     if use_in_place:
         applied_during_trace = [b for b in prior_bands if b.get("change_status") != "removed"]
         eff_existing_peq = existing_peq
+        prior_prot = session.protective_hpf_by_channel.get(channel.id)
+        applied_hpf_during_trace = (
+            dict(prior_prot)
+            if isinstance(prior_prot, dict) and prior_prot.get("enabled", True) and float(prior_prot.get("freq_hz") or 0.0) > 0.0
+            else None
+        )
+        locked_lf = session.detected_lf_rolloff_by_channel.get(channel.id)
+        locked_hf = session.detected_hf_rolloff_by_channel.get(channel.id)
     elif existing_peq is None and current_trace_sig == prev_trace_sig:
         applied_during_trace = list(session.peq_applied_during_trace_by_channel.get(channel.id, []))
         eff_existing_peq = applied_during_trace or None
+        applied_hpf_during_trace = session.protective_hpf_applied_during_trace_by_channel.get(channel.id)
+        is_pass2_trace = bool(applied_during_trace) or bool(applied_hpf_during_trace)
+        locked_lf = session.detected_lf_rolloff_by_channel.get(channel.id) if is_pass2_trace else None
+        locked_hf = session.detected_hf_rolloff_by_channel.get(channel.id) if is_pass2_trace else None
     else:
         applied_during_trace = []
         eff_existing_peq = existing_peq
+        applied_hpf_during_trace = None
+        locked_lf = None
+        locked_hf = None
+    is_pass2_refinement = bool(use_in_place or applied_during_trace or applied_hpf_during_trace)
 
     amb_freqs, amb_mags = _load_ambient_fr(store, session_id)
     eq_res = run_unsmoothed_eq_engine(
@@ -1078,7 +1145,7 @@ async def solve_unsmoothed_eq(
         magnitude_db=mags,
         target_curve_id=curve_id,
         phase_deg=phase,
-        hpf_hz=channel.dsp_state.hpf_hz or channel.min_safe_hz,
+        hpf_hz=channel.dsp_state.hpf_hz if (channel.dsp_state.hpf_hz and channel.dsp_state.hpf_hz > 0) else min(35.0, float(channel.min_safe_hz)),
         lpf_hz=channel.dsp_state.lpf_hz,
         max_boost_db=eff_max_boost,
         max_bands=resolved_max_bands,
@@ -1090,6 +1157,14 @@ async def solve_unsmoothed_eq(
         ambient_freqs_hz=amb_freqs,
         ambient_mag_db=amb_mags,
         target_level_offset_db=eff_target_offset_db,
+        rolloff_protection=eff_rolloff_prot,
+        protective_hpf_enabled=eff_prot_hpf_enabled,
+        protective_hpf_hz=eff_prot_hpf_hz,
+        protective_hpf_slope_db=eff_prot_hpf_slope,
+        driver_type=channel.driver_type.value,
+        locked_lf_rolloff_hz=locked_lf,
+        locked_hf_rolloff_hz=locked_hf,
+        existing_protective_hpf=applied_hpf_during_trace,
     )
 
     lr_div_warn: Optional[str] = None
@@ -1225,6 +1300,59 @@ async def solve_unsmoothed_eq(
         session.max_boost_db = eq_res.max_boost_db
     session.target_level_offset_db = eff_target_offset_db
     session.cut_only = eff_cut_only
+    session.rolloff_protection = eff_rolloff_prot
+    session.protective_hpf_enabled = eff_prot_hpf_enabled
+    session.protective_hpf_hz = eff_prot_hpf_hz
+    session.protective_hpf_slope_db = eff_prot_hpf_slope
+    if eq_res.detected_lf_rolloff_hz is not None:
+        session.detected_lf_rolloff_by_channel[channel.id] = eq_res.detected_lf_rolloff_hz
+    else:
+        session.detected_lf_rolloff_by_channel.pop(channel.id, None)
+    if eq_res.detected_hf_rolloff_hz is not None:
+        session.detected_hf_rolloff_by_channel[channel.id] = eq_res.detected_hf_rolloff_hz
+    else:
+        session.detected_hf_rolloff_by_channel.pop(channel.id, None)
+    prot_hpf_info: Optional[dict[str, Any]] = None
+    if eq_res.protective_hpf_active and eq_res.protective_hpf_hz is not None:
+        eff_hpf_fc = float(eq_res.protective_hpf_hz)
+        if eff_prot_hpf_hz is None and channel.side in (SpeakerSide.LEFT, SpeakerSide.RIGHT):
+            peer_ch_hpf = next(
+                (
+                    c
+                    for c in session.channels
+                    if c.pair_key == channel.pair_key
+                    and c.id != channel.id
+                    and c.side in (SpeakerSide.LEFT, SpeakerSide.RIGHT)
+                ),
+                None,
+            )
+            if peer_ch_hpf is not None:
+                peer_prot = session.protective_hpf_by_channel.get(peer_ch_hpf.id)
+                if isinstance(peer_prot, dict) and peer_prot.get("enabled", True) and float(peer_prot.get("freq_hz") or 0.0) > 0.0:
+                    eff_hpf_fc = round(max(eff_hpf_fc, float(peer_prot["freq_hz"])), 1)
+                    if eff_hpf_fc != eq_res.protective_hpf_hz:
+                        eq_res.protective_hpf_hz = eff_hpf_fc
+                        g_hz = np.asarray(eq_res.frequencies_hz, dtype=np.float64)
+                        r_vals = np.asarray(eq_res.raw_db, dtype=np.float64)
+                        eq_res.predicted_db = np.round(
+                            apply_peq_cascade(g_hz, r_vals, eq_res.bands)
+                            + rbj_hpf_mag_db(g_hz, eff_hpf_fc, slope_db=eq_res.protective_hpf_slope_db),
+                            2,
+                        ).tolist()
+                    peer_prot["freq_hz"] = eff_hpf_fc
+                    peer_prot["slope_db"] = eq_res.protective_hpf_slope_db
+        prot_hpf_info = {
+            "enabled": True,
+            "freq_hz": eff_hpf_fc,
+            "slope_db": eq_res.protective_hpf_slope_db,
+        }
+        session.protective_hpf_by_channel[channel.id] = prot_hpf_info
+    else:
+        session.protective_hpf_by_channel.pop(channel.id, None)
+    if applied_hpf_during_trace:
+        session.protective_hpf_applied_during_trace_by_channel[channel.id] = dict(applied_hpf_during_trace)
+    else:
+        session.protective_hpf_applied_during_trace_by_channel.pop(channel.id, None)
     if payload.max_bands is not None:
         session.max_peq_bands_per_channel = resolved_max_bands
     session.peq_bands_by_channel[channel.id] = band_dicts
@@ -1238,7 +1366,11 @@ async def solve_unsmoothed_eq(
     session.current_step = max(session.current_step, 7)
     store.save_session(session)
 
-    _peq_pk, ch_net_pk, ch_pk_freq = evaluate_channel_electrical_peak(band_dicts, channel.dsp_state.gain_db)
+    _peq_pk, ch_net_pk, ch_pk_freq = evaluate_channel_electrical_peak(
+        band_dicts,
+        channel.dsp_state.gain_db,
+        protective_hpf=prot_hpf_info,
+    )
     hr_plan = compute_system_headroom_plan(
         session.channels,
         session.peq_bands_by_channel,
@@ -1246,6 +1378,7 @@ async def solve_unsmoothed_eq(
             session.peq_bands_by_channel,
             cut_only=bool(getattr(session, "cut_only", False)),
         ),
+        protective_hpf_by_channel=session.protective_hpf_by_channel,
     )
     hr_dto = SystemHeadroomDto(
         safe=hr_plan.safe,
@@ -1264,6 +1397,7 @@ async def solve_unsmoothed_eq(
         max_boost_db=eq_res.max_boost_db,
         removed_bands=removed_band_dicts,
         max_bands_budget=resolved_max_bands,
+        protective_hpf=prot_hpf_info,
     )
     pos_gains = [b.gain_db for b in eq_res.bands if b.gain_db > 0]
     low_pos = [b.gain_db for b in eq_res.bands if b.gain_db > 0 and b.freq_hz < 60.0]
@@ -1371,11 +1505,17 @@ async def solve_unsmoothed_eq(
         rms_before_db=rms_before_db,
         rms_after_db=rms_after_db,
         refined_in_place=eq_res.refined_in_place,
+        is_pass2_refinement=is_pass2_refinement,
         traces_averaged=len(chosen_list),
         limiting_channel_id=limiting_id,
         limiting_channel_label=limiting_label,
         target_shift_db=target_shift_db,
         low_end_capped=eq_res.low_end_capped,
+        detected_lf_rolloff_hz=eq_res.detected_lf_rolloff_hz,
+        detected_hf_rolloff_hz=eq_res.detected_hf_rolloff_hz,
+        protective_hpf_hz=eq_res.protective_hpf_hz,
+        protective_hpf_slope_db=eq_res.protective_hpf_slope_db,
+        protective_hpf_active=eq_res.protective_hpf_active,
         electrical_peak_db=ch_net_pk,
         electrical_peak_freq_hz=ch_pk_freq,
         used_imported_peq_subtraction=bool(existing_peq),
@@ -1394,6 +1534,10 @@ class SolveAllEqRequest(BaseModel):
     max_bands: Optional[int] = Field(default=None, ge=1, le=31)
     target_level_offset_db: Optional[float] = Field(default=None, ge=-15.0, le=15.0)
     cut_only: Optional[bool] = None
+    rolloff_protection: Optional[bool] = None
+    protective_hpf_enabled: Optional[bool] = None
+    protective_hpf_hz: Optional[float] = Field(default=None, ge=20.0, le=500.0)
+    protective_hpf_slope_db: Optional[int] = Field(default=None, ge=12, le=24)
     higher_accuracy: Optional[bool] = None
     power_averages: Optional[int] = Field(default=None, ge=1, le=12)
     use_weakest_speaker_leveling: bool = True
@@ -1442,6 +1586,30 @@ async def solve_all_eq(
         else bool(getattr(session, "cut_only", False))
     )
     eff_max_boost = 0.0 if eff_cut_only else max_boost
+    eff_rolloff_prot = (
+        bool(payload.rolloff_protection)
+        if payload.rolloff_protection is not None
+        else bool(getattr(session, "rolloff_protection", True))
+    )
+    eff_prot_hpf_enabled = (
+        bool(payload.protective_hpf_enabled)
+        if payload.protective_hpf_enabled is not None
+        else bool(getattr(session, "protective_hpf_enabled", True))
+    )
+    if "protective_hpf_hz" in payload.model_fields_set:
+        eff_prot_hpf_hz = round(float(payload.protective_hpf_hz), 1) if payload.protective_hpf_hz is not None else None
+    else:
+        eff_prot_hpf_hz = getattr(session, "protective_hpf_hz", None)
+    eff_prot_hpf_slope = (
+        12
+        if int(
+            payload.protective_hpf_slope_db
+            if payload.protective_hpf_slope_db is not None
+            else getattr(session, "protective_hpf_slope_db", 12)
+        )
+        <= 12
+        else 24
+    )
 
     per_channel_data: dict[str, tuple[list[float], list[float], Optional[list[float]], int, list[TraceRecord]]] = {}
     skipped: list[str] = []
@@ -1548,19 +1716,35 @@ async def solve_all_eq(
         if use_in_place:
             applied_during_trace = [b for b in prior_bands if b.get("change_status") != "removed"]
             eff_existing_peq = existing_peq
+            prior_prot = session.protective_hpf_by_channel.get(ch.id)
+            applied_hpf_during_trace = (
+                dict(prior_prot)
+                if isinstance(prior_prot, dict) and prior_prot.get("enabled", True) and float(prior_prot.get("freq_hz") or 0.0) > 0.0
+                else None
+            )
+            locked_lf = session.detected_lf_rolloff_by_channel.get(ch.id)
+            locked_hf = session.detected_hf_rolloff_by_channel.get(ch.id)
         elif existing_peq is None and cur_sig == prev_sig:
             applied_during_trace = list(session.peq_applied_during_trace_by_channel.get(ch.id, []))
             eff_existing_peq = applied_during_trace or None
+            applied_hpf_during_trace = session.protective_hpf_applied_during_trace_by_channel.get(ch.id)
+            is_pass2_trace = bool(applied_during_trace) or bool(applied_hpf_during_trace)
+            locked_lf = session.detected_lf_rolloff_by_channel.get(ch.id) if is_pass2_trace else None
+            locked_hf = session.detected_hf_rolloff_by_channel.get(ch.id) if is_pass2_trace else None
         else:
             applied_during_trace = []
             eff_existing_peq = existing_peq
+            applied_hpf_during_trace = None
+            locked_lf = None
+            locked_hf = None
+        is_pass2_refinement = bool(use_in_place or applied_during_trace or applied_hpf_during_trace)
 
         eq_res = run_unsmoothed_eq_engine(
             frequencies_hz=freqs,
             magnitude_db=mags,
             target_curve_id=curve_id,
             phase_deg=phase,
-            hpf_hz=ch.dsp_state.hpf_hz or ch.min_safe_hz,
+            hpf_hz=ch.dsp_state.hpf_hz if (ch.dsp_state.hpf_hz and ch.dsp_state.hpf_hz > 0) else min(35.0, float(ch.min_safe_hz)),
             lpf_hz=ch.dsp_state.lpf_hz,
             max_boost_db=eff_max_boost,
             max_bands=resolved_max_bands,
@@ -1572,12 +1756,46 @@ async def solve_all_eq(
             ambient_freqs_hz=amb_freqs,
             ambient_mag_db=amb_mags,
             target_level_offset_db=eff_target_offset_db,
+            rolloff_protection=eff_rolloff_prot,
+            protective_hpf_enabled=eff_prot_hpf_enabled,
+            protective_hpf_hz=eff_prot_hpf_hz,
+            protective_hpf_slope_db=eff_prot_hpf_slope,
+            driver_type=ch.driver_type.value,
+            locked_lf_rolloff_hz=locked_lf,
+            locked_hf_rolloff_hz=locked_hf,
+            existing_protective_hpf=applied_hpf_during_trace,
         )
         eq_results_by_id[ch.id] = eq_res
         if not eff_cut_only:
             session.max_boost_db = eq_res.max_boost_db
         session.target_level_offset_db = eff_target_offset_db
         session.cut_only = eff_cut_only
+        session.rolloff_protection = eff_rolloff_prot
+        session.protective_hpf_enabled = eff_prot_hpf_enabled
+        session.protective_hpf_hz = eff_prot_hpf_hz
+        session.protective_hpf_slope_db = eff_prot_hpf_slope
+        if eq_res.detected_lf_rolloff_hz is not None:
+            session.detected_lf_rolloff_by_channel[ch.id] = eq_res.detected_lf_rolloff_hz
+        else:
+            session.detected_lf_rolloff_by_channel.pop(ch.id, None)
+        if eq_res.detected_hf_rolloff_hz is not None:
+            session.detected_hf_rolloff_by_channel[ch.id] = eq_res.detected_hf_rolloff_hz
+        else:
+            session.detected_hf_rolloff_by_channel.pop(ch.id, None)
+        ch_prot_hpf: Optional[dict[str, Any]] = None
+        if eq_res.protective_hpf_active and eq_res.protective_hpf_hz is not None:
+            ch_prot_hpf = {
+                "enabled": True,
+                "freq_hz": eq_res.protective_hpf_hz,
+                "slope_db": eq_res.protective_hpf_slope_db,
+            }
+            session.protective_hpf_by_channel[ch.id] = ch_prot_hpf
+        else:
+            session.protective_hpf_by_channel.pop(ch.id, None)
+        if applied_hpf_during_trace:
+            session.protective_hpf_applied_during_trace_by_channel[ch.id] = dict(applied_hpf_during_trace)
+        else:
+            session.protective_hpf_applied_during_trace_by_channel.pop(ch.id, None)
         if payload.max_bands is not None:
             session.max_peq_bands_per_channel = resolved_max_bands
         raw_band_dicts = [_peq_band_to_dict(b) for b in eq_res.bands]
@@ -1598,6 +1816,7 @@ async def solve_all_eq(
             max_boost_db=eq_res.max_boost_db,
             removed_bands=removed_band_dicts,
             max_bands_budget=resolved_max_bands,
+            protective_hpf=ch_prot_hpf,
         )
         g_arr_ch = np.asarray(eq_res.frequencies_hz, dtype=np.float64)
         r_arr_ch = np.asarray(eq_res.raw_db, dtype=np.float64)
@@ -1657,11 +1876,17 @@ async def solve_all_eq(
                 rms_before_db=ch_rms_before,
                 rms_after_db=ch_rms_after,
                 refined_in_place=eq_res.refined_in_place,
+                is_pass2_refinement=is_pass2_refinement,
                 traces_averaged=avg_cnt,
                 limiting_channel_id=limiting_id,
                 limiting_channel_label=limiting_label,
                 target_shift_db=target_shift_db,
                 low_end_capped=eq_res.low_end_capped,
+                detected_lf_rolloff_hz=eq_res.detected_lf_rolloff_hz,
+                detected_hf_rolloff_hz=eq_res.detected_hf_rolloff_hz,
+                protective_hpf_hz=eq_res.protective_hpf_hz,
+                protective_hpf_slope_db=eq_res.protective_hpf_slope_db,
+                protective_hpf_active=eq_res.protective_hpf_active,
                 used_imported_peq_subtraction=bool(existing_peq),
                 pair_target_db=pair_tgt,
                 unshifted_target_db=unshifted_tgt,
@@ -1683,6 +1908,40 @@ async def solve_all_eq(
             continue
         eq_l = eq_results_by_id[left_ch.id]
         eq_r = eq_results_by_id[right_ch.id]
+        if (
+            eff_prot_hpf_enabled
+            and eff_prot_hpf_hz is None
+            and eq_l.protective_hpf_active
+            and eq_r.protective_hpf_active
+            and eq_l.protective_hpf_hz is not None
+            and eq_r.protective_hpf_hz is not None
+        ):
+            shared_fc = round(max(float(eq_l.protective_hpf_hz), float(eq_r.protective_hpf_hz)), 1)
+            for ch_pair, eq_pair in ((left_ch, eq_l), (right_ch, eq_r)):
+                eq_pair.protective_hpf_hz = shared_fc
+                g_hz = np.asarray(eq_pair.frequencies_hz, dtype=np.float64)
+                r_vals = np.asarray(eq_pair.raw_db, dtype=np.float64)
+                eq_pair.predicted_db = np.round(
+                    apply_peq_cascade(g_hz, r_vals, eq_pair.bands)
+                    + rbj_hpf_mag_db(g_hz, shared_fc, slope_db=eq_pair.protective_hpf_slope_db),
+                    2,
+                ).tolist()
+                session.protective_hpf_by_channel[ch_pair.id] = {
+                    "enabled": True,
+                    "freq_hz": shared_fc,
+                    "slope_db": eq_pair.protective_hpf_slope_db,
+                }
+                r_dto_hpf = res_by_id[ch_pair.id]
+                r_dto_hpf.protective_hpf_hz = shared_fc
+                r_dto_hpf.predicted_db = eq_pair.predicted_db
+                m_pair = (g_hz >= float(ch_pair.dsp_state.hpf_hz or ch_pair.min_safe_hz)) & (
+                    g_hz <= float(ch_pair.dsp_state.lpf_hz or 16000.0)
+                )
+                if not np.any(m_pair):
+                    m_pair = np.ones_like(g_hz, dtype=bool)
+                t_vals = np.asarray(eq_pair.target_db, dtype=np.float64)
+                p_vals = np.asarray(eq_pair.predicted_db, dtype=np.float64)
+                r_dto_hpf.rms_after_db = round(float(np.sqrt(np.mean((p_vals[m_pair] - t_vals[m_pair]) ** 2))), 2)
         lo_shared = max(
             float(left_ch.dsp_state.hpf_hz or left_ch.min_safe_hz),
             float(right_ch.dsp_state.hpf_hz or right_ch.min_safe_hz),
@@ -1718,6 +1977,7 @@ async def solve_all_eq(
                 max_boost_db=eq_pair.max_boost_db,
                 removed_bands=removed_pair_dicts,
                 max_bands_budget=resolved_max_bands,
+                protective_hpf=session.protective_hpf_by_channel.get(ch_pair.id),
             )
             if div_warn:
                 r_dto.lr_divergence_warning = div_warn
@@ -1767,6 +2027,7 @@ async def solve_all_eq(
             session.peq_bands_by_channel,
             cut_only=bool(getattr(session, "cut_only", False)),
         ),
+        protective_hpf_by_channel=session.protective_hpf_by_channel,
     )
     hr_dto = SystemHeadroomDto(
         safe=hr_plan.safe,

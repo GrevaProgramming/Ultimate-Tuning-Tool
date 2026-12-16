@@ -5,6 +5,16 @@ All notable changes to **Ultimate Tuning Tool (UTT)** are documented in this fil
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [1.8.0] - 2026-12-16
+
+### Natural Roll-Off Awareness, Default-ON Conservative Protective HPF, Fletcher Unified Presets & EQ UX Polish
+- **Natural Roll-Off Awareness & Boost Guard (`eq_engine.py`, `routes_phase3.py`, `models.py`):** Automatically detects sustained LF roll-off knees (`>= 6 dB` drop, `>= 8 dB/oct` slope) and HF cliffs (`>= 10 dB/oct` slope) on uncrossed speakers (ignoring recoverable SBIR nulls and subwoofers), tapers targets outside physical limits, and enforces zero net PEQ boost past roll-off boundaries (`rolloff_protection = True`).
+- **Default-ON Conservative Protective Subsonic HPF & L/R Matching (`eq_engine.py`, `routes_phase3.py`, `exporter.py`, `MaxBandsControl.tsx`):** Enabled `protective_hpf_enabled = True` (`12 dB/oct` default, `24 dB/oct` optional in `⚙ EQ Settings`), places Auto HPF conservatively further down the roll-off (`~0.55–0.82×` the `-6 dB` knee near `-11 dB`), matches stereo L/R Auto HPF frequencies (`max(L, R)`), preserves Pass 1 knees and active HPFs across Pass 2 in-place refinement, isolates settings inside `mode_snapshots`, and exports across all PC/DSP targets (`1` `HPQ` / `FilterType=7` biquad at `12 dB/oct`; `2` cascaded `Q=0.7071` biquads at `24 dB/oct`).
+- **Unified Fletcher EQ Preset & Target-Aware Save Dialogs (`exporter.py`, `routes_phase4.py`, `desktop/main.py`, `EqOnlyExportPanel.tsx`):** Switched Fletcher EQ export to the combined `Channel: all` / `Channel: L` / `Channel: R` + `Preamp:` preset syntax saved directly into `%APPDATA%\Fletcher\presets\` with target-aware Save-As directory routing (`desktop/main.py` / `/export/save-text`).
+- **Measurement Removal & Pass 2 Refinement Clarity (`routes_phase3.py`, `EqOnlyWorkflow.tsx`, `Step7UnsmoothedEq.tsx`):** Added `Remove` / `Remove All Measurements` buttons that clear stale EQ Only uniform trims, roll-off/HPF state, and re-lock `05 Export`, surfaced `Pass 2 — Refinement` badges with unambiguous `Re-solve Pass 2 (Refine)` actions, and removed duplicate export buttons from Step 04.
+- **Clickable Preamp/Trim Popover & Collapsible Tables (`PreampTrimBadge.tsx`, `HeadroomBar.tsx`, `ManualDspCard.tsx`):** Replaced inline `"What is this?"` / `"I don't see this"` buttons with a clickable `Preamp / Trim` badge + integrated Cut-Only switch, and collapsed **Output Gain Trims** and **Manual DSP: PEQ Filters** into compact accordions by default.
+- **Persistent Audio Device Selection (`store.py`, `routes_phase2.py`, `app.py`, `Step1HardwareSetup.tsx`):** Persisted the user's last chosen input/output audio devices in SQLite `app_settings` so restarts and new sessions restore their selected mic (only falling back to auto-recommendation when absent or disconnected).
+
 ## [1.7.1] - 2026-12-16
 
 ### EQ Only `05 Export` Workflow (PC Software EQ & Hardware DSP Presets)

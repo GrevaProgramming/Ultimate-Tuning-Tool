@@ -78,6 +78,12 @@ export function Step7UnsmoothedEq({ session, useMock, onSessionUpdate, onNext }:
     () => session.target_level_offset_db ?? null
   );
   const [cutOnly, setCutOnly] = useState<boolean>(() => Boolean(session.cut_only));
+  const [rolloffProtection, setRolloffProtection] = useState<boolean>(() => session.rolloff_protection ?? true);
+  const [protectiveHpfEnabled, setProtectiveHpfEnabled] = useState<boolean>(
+    () => session.protective_hpf_enabled ?? true
+  );
+  const [protectiveHpfHz, setProtectiveHpfHz] = useState<number | null>(() => session.protective_hpf_hz ?? null);
+  const [protectiveHpfSlopeDb, setProtectiveHpfSlopeDb] = useState<number>(() => session.protective_hpf_slope_db || 12);
   const [cutOnlyNotice, setCutOnlyNotice] = useState<string | null>(null);
   const [powerAverages, setPowerAverages] = useState<number | "auto">("auto");
   const [eqPassNum, setEqPassNum] = useState<number>(1);
@@ -122,6 +128,10 @@ export function Step7UnsmoothedEq({ session, useMock, onSessionUpdate, onNext }:
     maxBands: number;
     targetLevelOffsetDb: number | null;
     cutOnly: boolean;
+    rolloffProtection: boolean;
+    protectiveHpfEnabled: boolean;
+    protectiveHpfHz: number | null;
+    protectiveHpfSlopeDb: number;
   } | null>(null);
 
   const loadWorkspaceData = useCallback(async () => {
@@ -186,6 +196,10 @@ export function Step7UnsmoothedEq({ session, useMock, onSessionUpdate, onNext }:
     setMaxBands(defaultMaxPeqBandsForSession(session));
     setTargetLevelOffsetDb(session.target_level_offset_db ?? null);
     setCutOnly(Boolean(session.cut_only));
+    setRolloffProtection(session.rolloff_protection ?? true);
+    setProtectiveHpfEnabled(session.protective_hpf_enabled ?? true);
+    setProtectiveHpfHz(session.protective_hpf_hz ?? null);
+    setProtectiveHpfSlopeDb(session.protective_hpf_slope_db || 12);
     setChannelId((prev) => (session.channels.some((c) => c.id === prev) ? prev : session.channels[0]?.id || ""));
   }, [session.session_id, session.tuning_mode, channelSig]);
 
@@ -355,6 +369,10 @@ export function Step7UnsmoothedEq({ session, useMock, onSessionUpdate, onNext }:
         max_bands: effBudget,
         target_level_offset_db: targetLevelOffsetDb,
         cut_only: cutOnly,
+        rolloff_protection: rolloffProtection,
+        protective_hpf_enabled: protectiveHpfEnabled,
+        protective_hpf_hz: protectiveHpfHz,
+        protective_hpf_slope_db: protectiveHpfSlopeDb,
         higher_accuracy: powerAverages === "auto" || powerAverages >= 2,
         power_averages: powerAverages === "auto" ? undefined : powerAverages,
         use_weakest_speaker_leveling: true,
@@ -433,11 +451,19 @@ export function Step7UnsmoothedEq({ session, useMock, onSessionUpdate, onNext }:
     budgetOverride?: number,
     refineInPlace = true,
     targetOverride?: number | null,
-    cutOnlyOverride?: boolean
+    cutOnlyOverride?: boolean,
+    rolloffOverride?: boolean,
+    protEnabledOverride?: boolean,
+    protHzOverride?: number | null,
+    protSlopeOverride?: number
   ) => {
     const effBudget = budgetOverride ?? maxBands;
     const effTarget = targetOverride !== undefined ? targetOverride : targetLevelOffsetDb;
     const effCutOnly = cutOnlyOverride !== undefined ? cutOnlyOverride : cutOnly;
+    const effRolloff = rolloffOverride !== undefined ? rolloffOverride : rolloffProtection;
+    const effProtEnabled = protEnabledOverride !== undefined ? protEnabledOverride : protectiveHpfEnabled;
+    const effProtHz = protHzOverride !== undefined ? protHzOverride : protectiveHpfHz;
+    const effProtSlope = protSlopeOverride !== undefined ? protSlopeOverride : protectiveHpfSlopeDb;
     const seq = ++solveSeqRef.current;
     solvingRef.current = true;
     setBusy(true);
@@ -449,6 +475,10 @@ export function Step7UnsmoothedEq({ session, useMock, onSessionUpdate, onNext }:
         max_bands: effBudget,
         target_level_offset_db: effTarget,
         cut_only: effCutOnly,
+        rolloff_protection: effRolloff,
+        protective_hpf_enabled: effProtEnabled,
+        protective_hpf_hz: effProtHz,
+        protective_hpf_slope_db: effProtSlope,
         higher_accuracy: powerAverages === "auto" || powerAverages >= 2,
         power_averages: powerAverages === "auto" ? undefined : powerAverages,
         use_weakest_speaker_leveling: true,
@@ -476,15 +506,31 @@ export function Step7UnsmoothedEq({ session, useMock, onSessionUpdate, onNext }:
     maxBands?: number;
     targetLevelOffsetDb?: number | null;
     cutOnly?: boolean;
+    rolloffProtection?: boolean;
+    protectiveHpfEnabled?: boolean;
+    protectiveHpfHz?: number | null;
+    protectiveHpfSlopeDb?: number;
   }) => {
     const nextMaxBands = overrides.maxBands ?? maxBands;
     const nextTargetOffset =
       overrides.targetLevelOffsetDb !== undefined ? overrides.targetLevelOffsetDb : targetLevelOffsetDb;
     const nextCutOnly = overrides.cutOnly !== undefined ? overrides.cutOnly : cutOnly;
+    const nextRolloff =
+      overrides.rolloffProtection !== undefined ? overrides.rolloffProtection : rolloffProtection;
+    const nextProtEnabled =
+      overrides.protectiveHpfEnabled !== undefined ? overrides.protectiveHpfEnabled : protectiveHpfEnabled;
+    const nextProtHz =
+      overrides.protectiveHpfHz !== undefined ? overrides.protectiveHpfHz : protectiveHpfHz;
+    const nextProtSlope =
+      overrides.protectiveHpfSlopeDb !== undefined ? overrides.protectiveHpfSlopeDb : protectiveHpfSlopeDb;
 
     setMaxBands(nextMaxBands);
     setTargetLevelOffsetDb(nextTargetOffset);
     setCutOnly(nextCutOnly);
+    setRolloffProtection(nextRolloff);
+    setProtectiveHpfEnabled(nextProtEnabled);
+    setProtectiveHpfHz(nextProtHz);
+    setProtectiveHpfSlopeDb(nextProtSlope);
 
     const hasMeasured = session.channels.some((c) => Boolean(plotsByCh[c.id])) || Object.keys(resultsByCh).length > 0;
     if (!hasMeasured) {
@@ -493,6 +539,10 @@ export function Step7UnsmoothedEq({ session, useMock, onSessionUpdate, onNext }:
           max_peq_bands_per_channel: nextMaxBands,
           target_level_offset_db: nextTargetOffset,
           cut_only: nextCutOnly,
+          rolloff_protection: nextRolloff,
+          protective_hpf_enabled: nextProtEnabled,
+          protective_hpf_hz: nextProtHz,
+          protective_hpf_slope_db: nextProtSlope,
         });
         onSessionUpdate(upd);
       } catch {
@@ -505,10 +555,23 @@ export function Step7UnsmoothedEq({ session, useMock, onSessionUpdate, onNext }:
         maxBands: nextMaxBands,
         targetLevelOffsetDb: nextTargetOffset,
         cutOnly: nextCutOnly,
+        rolloffProtection: nextRolloff,
+        protectiveHpfEnabled: nextProtEnabled,
+        protectiveHpfHz: nextProtHz,
+        protectiveHpfSlopeDb: nextProtSlope,
       };
       return;
     }
-    await handleSolveAll(nextMaxBands, false, nextTargetOffset, nextCutOnly);
+    await handleSolveAll(
+      nextMaxBands,
+      false,
+      nextTargetOffset,
+      nextCutOnly,
+      nextRolloff,
+      nextProtEnabled,
+      nextProtHz,
+      nextProtSlope
+    );
   };
 
   const applyMirrorUpdateToChannel = (res: Awaited<ReturnType<typeof api.applyMirrorDip>>) => {
@@ -937,6 +1000,13 @@ export function Step7UnsmoothedEq({ session, useMock, onSessionUpdate, onNext }:
                     </span>
                   )}
                   {isSolved && <span className="badge ok">EQ Solved ✓</span>}
+                  {Boolean(
+                    resultsByCh[ch.id]?.is_pass2_refinement ||
+                      resultsByCh[ch.id]?.refined_in_place ||
+                      eqPassNum >= 2 ||
+                      (session.peq_applied_during_trace_by_channel?.[ch.id]?.length ?? 0) > 0 ||
+                      session.protective_hpf_applied_during_trace_by_channel?.[ch.id]
+                  ) && <span className="badge warn">Pass 2 — Refinement</span>}
                   {isLimiting && <span className="badge warn">Weakest Anchor</span>}
                 </div>
 
@@ -959,7 +1029,15 @@ export function Step7UnsmoothedEq({ session, useMock, onSessionUpdate, onNext }:
                     disabled={busy || !isMeasured}
                     onClick={() => handleSolveOne(ch.id)}
                   >
-                    {isSolved ? "Re-solve" : "Solve EQ"}
+                    {resultsByCh[ch.id]?.is_pass2_refinement ||
+                    resultsByCh[ch.id]?.refined_in_place ||
+                    eqPassNum >= 2 ||
+                    (session.peq_applied_during_trace_by_channel?.[ch.id]?.length ?? 0) > 0 ||
+                    session.protective_hpf_applied_during_trace_by_channel?.[ch.id]
+                      ? "Re-solve Pass 2 (Refine)"
+                      : isSolved
+                      ? "Re-solve EQ"
+                      : "Solve EQ"}
                   </button>
                   <button
                     type="button"
@@ -982,6 +1060,14 @@ export function Step7UnsmoothedEq({ session, useMock, onSessionUpdate, onNext }:
         {cutOnlyNotice && <div className="banner info">{cutOnlyNotice}</div>}
         {(() => {
           const activeBudgetRes = (activeCh && resultsByCh[activeCh.id]) || result;
+          const detLf =
+            activeBudgetRes?.detected_lf_rolloff_hz ??
+            (activeCh ? session.detected_lf_rolloff_by_channel?.[activeCh.id] : undefined) ??
+            null;
+          const detHf =
+            activeBudgetRes?.detected_hf_rolloff_hz ??
+            (activeCh ? session.detected_hf_rolloff_by_channel?.[activeCh.id] : undefined) ??
+            null;
           return (
             <MaxBandsControl
               budget={maxBands}
@@ -996,6 +1082,12 @@ export function Step7UnsmoothedEq({ session, useMock, onSessionUpdate, onNext }:
               busy={busy}
               targetLevelOffsetDb={targetLevelOffsetDb}
               cutOnly={cutOnly}
+              rolloffProtection={rolloffProtection}
+              detectedLfRolloffHz={detLf}
+              detectedHfRolloffHz={detHf}
+              protectiveHpfEnabled={protectiveHpfEnabled}
+              protectiveHpfHz={protectiveHpfHz}
+              protectiveHpfSlopeDb={protectiveHpfSlopeDb}
               onSelectBudget={(nextBudget) => {
                 void requestEqSolve({ maxBands: nextBudget });
               }}
@@ -1008,6 +1100,16 @@ export function Step7UnsmoothedEq({ session, useMock, onSessionUpdate, onNext }:
               onToggleCutOnly={(nextCutOnly) => {
                 setCutOnlyNotice(null);
                 void requestEqSolve({ cutOnly: nextCutOnly });
+              }}
+              onToggleRolloffProtection={(nextEnabled) => {
+                void requestEqSolve({ rolloffProtection: nextEnabled });
+              }}
+              onChangeProtectiveHpf={(patch) => {
+                void requestEqSolve({
+                  protectiveHpfEnabled: patch.enabled,
+                  protectiveHpfHz: patch.hz,
+                  protectiveHpfSlopeDb: patch.slopeDb,
+                });
               }}
               extraSettings={
                 <>
@@ -1195,7 +1297,16 @@ export function Step7UnsmoothedEq({ session, useMock, onSessionUpdate, onNext }:
                 .map((c): AcousticChartPeqOverlay | null => {
                   const r = resultsByCh[c.id];
                   const activeBands = (r?.bands || []).filter((b) => b.change_status !== "removed");
-                  if (!r || !activeBands.length) return null;
+                  const protHpf =
+                    r?.protective_hpf_active && r?.protective_hpf_hz
+                      ? {
+                          enabled: true,
+                          freq_hz: r.protective_hpf_hz,
+                          slope_db: r.protective_hpf_slope_db || 24,
+                        }
+                      : session.protective_hpf_by_channel?.[c.id] || null;
+                  const hasProt = Boolean(protHpf && protHpf.enabled !== false && protHpf.freq_hz > 0);
+                  if (!r || (!activeBands.length && !hasProt)) return null;
                   const refCurve = r.pair_target_db?.length ? r.pair_target_db : r.target_db;
                   if (!refCurve?.length) return null;
                   const fam = familyById[c.id] || getSpeakerColorFamily(0);
@@ -1206,6 +1317,7 @@ export function Step7UnsmoothedEq({ session, useMock, onSessionUpdate, onNext }:
                     bands: activeBands,
                     frequencies_hz: r.frequencies_hz,
                     reference_db: refCurve,
+                    protectiveHpf: protHpf,
                   };
                 })
                 .filter((x): x is AcousticChartPeqOverlay => x !== null)
@@ -1413,6 +1525,12 @@ export function Step7UnsmoothedEq({ session, useMock, onSessionUpdate, onNext }:
                 headroom={headroom}
                 onHeadroomUpdate={setHeadroom}
                 onSessionUpdate={onSessionUpdate}
+                onSwitchToCutOnly={() => {
+                  setCutOnlyNotice(
+                    "Switched to Cut-Only Mode (<= 0 dB) and re-solved all speakers so no preamp or level trim is required."
+                  );
+                  void requestEqSolve({ cutOnly: true });
+                }}
               />
 
               {cardResult && (
@@ -1464,6 +1582,7 @@ export function Step7UnsmoothedEq({ session, useMock, onSessionUpdate, onNext }:
                         : hrCh && hrCh.channel_gain_db < -0.05 && chPeqPeak > 0.1
                         ? hrCh.channel_gain_db
                         : null;
+                    const activeBandCount = cardResult.bands.filter((b) => b.change_status !== "removed").length;
                     return (
                       <ManualDspCard
                         card={cardResult.dsp_card}
@@ -1479,6 +1598,9 @@ export function Step7UnsmoothedEq({ session, useMock, onSessionUpdate, onNext }:
                           );
                           void requestEqSolve({ cutOnly: true });
                         }}
+                        collapsible
+                        defaultOpen={false}
+                        collapsedSummary={`Manual DSP: PEQ Filters (${activeBandCount} bands)`}
                       />
                     );
                   })()}
@@ -1494,6 +1616,12 @@ export function Step7UnsmoothedEq({ session, useMock, onSessionUpdate, onNext }:
             headroom={headroom}
             onHeadroomUpdate={setHeadroom}
             onSessionUpdate={onSessionUpdate}
+            onSwitchToCutOnly={() => {
+              setCutOnlyNotice(
+                "Switched to Cut-Only Mode (<= 0 dB) and re-solved all speakers so no preamp or level trim is required."
+              );
+              void requestEqSolve({ cutOnly: true });
+            }}
           />
         )}
 

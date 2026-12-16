@@ -104,8 +104,27 @@ class ManualDspAdapter(DspOutputAdapter):
         *,
         removed_bands: Optional[list[dict[str, object]]] = None,
         max_bands_budget: Optional[int] = None,
+        protective_hpf: Optional[dict[str, object]] = None,
     ) -> DspInstructionCard:
         rows: list[DspInstructionRow] = []
+        if (
+            protective_hpf
+            and protective_hpf.get("enabled", True)
+            and float(protective_hpf.get("freq_hz") or 0.0) > 0.0  # type: ignore[arg-type]
+        ):
+            hp_fc = float(protective_hpf["freq_hz"])  # type: ignore[arg-type]
+            hp_slope = int(protective_hpf.get("slope_db") or 24)  # type: ignore[arg-type]
+            q_label = "2x Q=0.71" if hp_slope >= 24 else "Q=0.71"
+            rows.append(
+                DspInstructionRow(
+                    id=f"prot_hpf_{channel_id}",
+                    channel_id=channel_id,
+                    channel_label=channel_label,
+                    setting="Protective HPF",
+                    value=f"{hp_fc:.1f} Hz | {hp_slope} dB/oct ({q_label})",
+                    notes="Subsonic excursion protection below natural roll-off",
+                )
+            )
         for idx, b in enumerate(bands, start=1):
             slot = int(b.get("band_index") or idx)  # type: ignore[arg-type]
             freq = float(b["freq_hz"])  # type: ignore[arg-type]

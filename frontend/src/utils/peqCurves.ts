@@ -99,12 +99,56 @@ export function evaluateBandCurveDb(freqsHz: number[], band: PeqBand): number[] 
   return freqsHz.map((f) => rbjPeakingEqMagDb(f, band.freq_hz, band.gain_db, band.q));
 }
 
-export function evaluateCombinedPeqDb(freqsHz: number[], bands: PeqBand[]): number[] {
+export function rbjHpfMagDb(
+  freqHz: number,
+  fcHz: number,
+  slopeDb = 24,
+  sampleRate = 48000
+): number {
+  if (!Number.isFinite(freqHz) || freqHz <= 0 || !Number.isFinite(fcHz) || fcHz <= 0) return 0;
+  const q = Math.SQRT1_2;
+  const w0 = (2 * Math.PI * Math.min(fcHz, sampleRate * 0.45)) / sampleRate;
+  const cosW0 = Math.cos(w0);
+  const alpha = Math.sin(w0) / (2 * q);
+
+  const b0 = (1 + cosW0) * 0.5;
+  const b1 = -(1 + cosW0);
+  const b2 = (1 + cosW0) * 0.5;
+  const a0 = 1 + alpha;
+  const a1 = -2 * cosW0;
+  const a2 = 1 - alpha;
+
+  const w = (2 * Math.PI * Math.max(1, Math.min(freqHz, sampleRate * 0.49))) / sampleRate;
+  const cos1 = Math.cos(-w);
+  const sin1 = Math.sin(-w);
+  const cos2 = Math.cos(-2 * w);
+  const sin2 = Math.sin(-2 * w);
+
+  const numRe = b0 + b1 * cos1 + b2 * cos2;
+  const numIm = b1 * sin1 + b2 * sin2;
+  const denRe = a0 + a1 * cos1 + a2 * cos2;
+  const denIm = a1 * sin1 + a2 * sin2;
+
+  const numMag = Math.hypot(numRe, numIm);
+  const denMag = Math.max(1e-12, Math.hypot(denRe, denIm));
+  const stages = slopeDb <= 12 ? 1 : 2;
+  return 20 * stages * Math.log10(Math.max(1e-12, numMag / denMag));
+}
+
+export function evaluateCombinedPeqDb(
+  freqsHz: number[],
+  bands: PeqBand[],
+  protectiveHpf?: { enabled?: boolean; freq_hz: number; slope_db: number } | null
+): number[] {
+  const hasHpf = Boolean(protectiveHpf && protectiveHpf.enabled !== false && protectiveHpf.freq_hz > 0);
   return freqsHz.map((f) => {
     let sum = 0;
     for (const b of bands) {
       if (b.change_status === "removed") continue;
       sum += rbjPeakingEqMagDb(f, b.freq_hz, b.gain_db, b.q);
+    }
+    if (hasHpf && protectiveHpf) {
+      sum += rbjHpfMagDb(f, protectiveHpf.freq_hz, protectiveHpf.slope_db);
     }
     return sum;
   });

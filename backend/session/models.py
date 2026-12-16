@@ -283,6 +283,14 @@ class TuningSession(BaseModel):
     max_boost_db: float = 4.5
     target_level_offset_db: Optional[float] = None
     cut_only: bool = False
+    rolloff_protection: bool = True
+    protective_hpf_enabled: bool = True
+    protective_hpf_hz: Optional[float] = None
+    protective_hpf_slope_db: int = 12
+    detected_lf_rolloff_by_channel: dict[str, float] = Field(default_factory=dict)
+    detected_hf_rolloff_by_channel: dict[str, float] = Field(default_factory=dict)
+    protective_hpf_by_channel: dict[str, dict[str, Any]] = Field(default_factory=dict)
+    protective_hpf_applied_during_trace_by_channel: dict[str, dict[str, Any]] = Field(default_factory=dict)
     applied_headroom_trim_db: float = 0.0
     max_peq_bands_per_channel: Optional[int] = Field(default=None, ge=1, le=31)
     peq_bands_by_channel: dict[str, list[dict[str, Any]]] = Field(default_factory=dict)

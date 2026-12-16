@@ -2,6 +2,7 @@ import { useState } from "react";
 import { api, DspInstructionCard, DspInstructionRow, SystemHeadroomPlan, TuningSession } from "../api/client";
 import { InfoTip } from "./Disclosure";
 import { ManualDspCard } from "./ManualDspCard";
+import { PreampTrimBadge } from "./PreampTrimBadge";
 
 function formatSignedDb(val: number): string {
   const fixed = Math.abs(val) < 0.05 ? 0 : val;
@@ -75,9 +76,16 @@ interface Props {
   headroom: SystemHeadroomPlan | null;
   onHeadroomUpdate: (h: SystemHeadroomPlan) => void;
   onSessionUpdate: (s: TuningSession) => void;
+  onSwitchToCutOnly?: () => void;
 }
 
-export function HeadroomBar({ sessionId, headroom, onHeadroomUpdate, onSessionUpdate }: Props) {
+export function HeadroomBar({
+  sessionId,
+  headroom,
+  onHeadroomUpdate,
+  onSessionUpdate,
+  onSwitchToCutOnly,
+}: Props) {
   const [busy, setBusy] = useState(false);
   const [trimCard, setTrimCard] = useState<DspInstructionCard | null>(null);
   const [err, setErr] = useState<string | null>(null);
@@ -87,6 +95,19 @@ export function HeadroomBar({ sessionId, headroom, onHeadroomUpdate, onSessionUp
   const effectiveTrimCard = headroom.safe
     ? trimCard ?? buildTrimCardFromHeadroom(headroom)
     : buildTrimCardFromHeadroom(headroom);
+
+  const minTrimDb =
+    !headroom.safe && headroom.recommended_uniform_trim_db < -0.05
+      ? headroom.recommended_uniform_trim_db
+      : headroom.channels.reduce(
+          (mn, ch) => (ch.channel_gain_db < mn ? ch.channel_gain_db : mn),
+          0
+        );
+  const trimSummary =
+    Math.abs(minTrimDb) >= 0.05
+      ? `Output Gain Trims (${formatSignedDb(minTrimDb)})`
+      : "Output Gain Trims";
+  const maxPeqPeak = headroom.channels.reduce((mx, c) => Math.max(mx, c.peq_peak_db), 0);
 
   const handleApplyTrim = async () => {
     setBusy(true);
@@ -128,14 +149,21 @@ export function HeadroomBar({ sessionId, headroom, onHeadroomUpdate, onSessionUp
           )}
         </div>
       ) : (
-        <div className="banner warn">
-          <div className="row" style={{ gap: "0.45rem", flex: "1 1 320px" }}>
+        <div className="banner warn" style={{ flexWrap: "wrap", gap: "0.45rem" }}>
+          <div className="row" style={{ gap: "0.45rem", flex: "1 1 320px", flexWrap: "wrap" }}>
             <span>
               <strong>0 dBFS Clipping Risk:</strong>{" "}
               <code className="mono">+{headroom.max_net_peak_db.toFixed(1)} dB</code>
               {headroom.limiting_freq_hz ? ` @ ${Math.round(headroom.limiting_freq_hz)} Hz` : ""} (
               {headroom.limiting_channel_label || "channel"})
             </span>
+            {onSwitchToCutOnly && headroom.recommended_uniform_trim_db < -0.1 && (
+              <PreampTrimBadge
+                preampDb={headroom.recommended_uniform_trim_db}
+                peqPeakDb={maxPeqPeak}
+                onSwitchToCutOnly={onSwitchToCutOnly}
+              />
+            )}
             <InfoTip
               label="Fix clipping risk"
               text={
@@ -152,7 +180,14 @@ export function HeadroomBar({ sessionId, headroom, onHeadroomUpdate, onSessionUp
       )}
 
       {err && <div className="banner danger">{err}</div>}
-      {effectiveTrimCard && <ManualDspCard card={effectiveTrimCard} />}
+      {effectiveTrimCard && (
+        <ManualDspCard
+          card={effectiveTrimCard}
+          collapsible
+          defaultOpen={false}
+          collapsedSummary={trimSummary}
+        />
+      )}
     </div>
   );
 }

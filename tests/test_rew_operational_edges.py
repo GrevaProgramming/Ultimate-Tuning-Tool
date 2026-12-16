@@ -2613,3 +2613,47 @@ def test_in_place_engine_direct_diff_statuses_adjusted_unchanged_added_removed()
     assert any(rb.band_index == 2 and rb.change_status == "removed" for rb in res.removed_bands) or any(
         b.change_status == "added" for b in res.bands
     )
+
+
+def test_saved_audio_device_preference_persists_across_new_sessions(tmp_path: Path, monkeypatch):
+    from fastapi.testclient import TestClient
+    from backend.app import create_app
+    from backend.config import AppConfig
+    from backend.session.store import SessionStore
+
+    monkeypatch.setenv("REW_CAR_TUNER_DATA_DIR", str(tmp_path / "RewCarTuner"))
+    db_path = tmp_path / "RewCarTuner" / "sessions.db"
+    proj_dir = tmp_path / "RewCarTuner" / "projects"
+
+    store1 = SessionStore(db_path=db_path, projects_dir=proj_dir)
+    app1 = create_app(AppConfig())
+    app1.state.store = store1
+
+    with TestClient(app1) as c1:
+        pref_resp = c1.post(
+            "/api/audio/device-preferences",
+            json={"input_device": "EXCL: UMIK-1 (WASAPI)", "output_device": "Focusrite USB (WASAPI)"},
+        )
+        assert pref_resp.status_code == 200
+        assert pref_resp.json()["saved_input_device"] == "EXCL: UMIK-1 (WASAPI)"
+        assert pref_resp.json()["saved_output_device"] == "Focusrite USB (WASAPI)"
+
+        devs_resp = c1.get("/api/audio/devices")
+        assert devs_resp.status_code == 200
+        assert devs_resp.json()["saved_input_device"] == "EXCL: UMIK-1 (WASAPI)"
+        assert devs_resp.json()["saved_output_device"] == "Focusrite USB (WASAPI)"
+
+    # Simulate app restart with a fresh SessionStore pointing at the same SQLite DB
+    store2 = SessionStore(db_path=db_path, projects_dir=proj_dir)
+    app2 = create_app(AppConfig())
+    app2.state.store = store2
+    with TestClient(app2) as c2:
+        new_sess = c2.post(
+            "/api/sessions",
+            json={"name": "Restart Session", "topology_preset": "stereo_2_0", "tuning_mode": "eq_only"},
+        )
+        assert new_sess.status_code == 200
+        body = new_sess.json()
+        assert body["input_device"] == "EXCL: UMIK-1 (WASAPI)"
+        assert body["output_device"] == "Focusrite USB (WASAPI)"
+

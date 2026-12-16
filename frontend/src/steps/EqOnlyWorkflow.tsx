@@ -1,7 +1,6 @@
 import { ChangeEvent, useEffect, useRef, useState } from "react";
 import {
   api,
-  exportEqualizerApoFile,
   isRewNotRunningError,
   RewDetectionStatus,
   SolveEqResponse,
@@ -18,6 +17,7 @@ import { EqOnlyExportPanel } from "../components/EqOnlyExportPanel";
 import { HeadroomBar } from "../components/HeadroomBar";
 import { ManualDspCard, ManualDspChannelTab } from "../components/ManualDspCard";
 import { MaxBandsControl } from "../components/MaxBandsControl";
+import { PreampTrimBadge } from "../components/PreampTrimBadge";
 import { RewOfflineBanner } from "../components/RewOfflineBanner";
 import { StepShell } from "../components/StepShell";
 import { SweepLevelBanner } from "../components/SweepLevelBanner";
@@ -82,13 +82,19 @@ export function EqOnlyWorkflow({
     () => session.target_level_offset_db ?? null
   );
   const [cutOnly, setCutOnly] = useState<boolean>(() => Boolean(session.cut_only));
+  const [rolloffProtection, setRolloffProtection] = useState<boolean>(() => session.rolloff_protection ?? true);
+  const [protectiveHpfEnabled, setProtectiveHpfEnabled] = useState<boolean>(
+    () => session.protective_hpf_enabled ?? true
+  );
+  const [protectiveHpfHz, setProtectiveHpfHz] = useState<number | null>(() => session.protective_hpf_hz ?? null);
+  const [protectiveHpfSlopeDb, setProtectiveHpfSlopeDb] = useState<number>(() => session.protective_hpf_slope_db || 12);
   const [cutOnlyNotice, setCutOnlyNotice] = useState<string | null>(null);
-  const [showExportPreampInfo, setShowExportPreampInfo] = useState<boolean>(false);
   const [headroom, setHeadroom] = useState<SystemHeadroomPlan | null>(null);
   const [appendRefinement, setAppendRefinement] = useState<boolean>(false);
-  const [exportMsg, setExportMsg] = useState<string | null>(null);
   const [measuringId, setMeasuringId] = useState<string | null>(null);
   const [solvingId, setSolvingId] = useState<string | null>(null);
+  const [removingId, setRemovingId] = useState<string | null>(null);
+  const [removingAll, setRemovingAll] = useState<boolean>(false);
   const [activeEq, setActiveEq] = useState<SolveEqResponse | null>(null);
   const [sweepAlert, setSweepAlert] = useState<{ warning: string; action: "turn_up" | "turn_down" | null } | null>(
     null
@@ -100,6 +106,10 @@ export function EqOnlyWorkflow({
     maxBands: number;
     targetLevelOffsetDb: number | null;
     cutOnly: boolean;
+    rolloffProtection: boolean;
+    protectiveHpfEnabled: boolean;
+    protectiveHpfHz: number | null;
+    protectiveHpfSlopeDb: number;
   } | null>(null);
   const [peqUploadChId, setPeqUploadChId] = useState<string>(session.channels[0]?.id || "");
 
@@ -151,13 +161,15 @@ export function EqOnlyWorkflow({
     setPlotsByCh({});
     setActiveEq(null);
     setHeadroom(null);
-    setExportMsg(null);
     setCutOnlyNotice(null);
-    setShowExportPreampInfo(false);
     setHiddenChartChannels(new Set());
     setMaxBands(defaultMaxPeqBandsForSession(session));
     setTargetLevelOffsetDb(session.target_level_offset_db ?? null);
     setCutOnly(Boolean(session.cut_only));
+    setRolloffProtection(session.rolloff_protection ?? true);
+    setProtectiveHpfEnabled(session.protective_hpf_enabled ?? true);
+    setProtectiveHpfHz(session.protective_hpf_hz ?? null);
+    setProtectiveHpfSlopeDb(session.protective_hpf_slope_db || 12);
     setFocusedChartCh((prev) =>
       session.channels.some((c) => c.id === prev) ? prev : session.channels[0]?.id || ""
     );
@@ -326,15 +338,31 @@ export function EqOnlyWorkflow({
     maxBands?: number;
     targetLevelOffsetDb?: number | null;
     cutOnly?: boolean;
+    rolloffProtection?: boolean;
+    protectiveHpfEnabled?: boolean;
+    protectiveHpfHz?: number | null;
+    protectiveHpfSlopeDb?: number;
   }) => {
     const nextMaxBands = overrides.maxBands ?? maxBands;
     const nextTargetOffset =
       overrides.targetLevelOffsetDb !== undefined ? overrides.targetLevelOffsetDb : targetLevelOffsetDb;
     const nextCutOnly = overrides.cutOnly !== undefined ? overrides.cutOnly : cutOnly;
+    const nextRolloffProt =
+      overrides.rolloffProtection !== undefined ? overrides.rolloffProtection : rolloffProtection;
+    const nextProtEnabled =
+      overrides.protectiveHpfEnabled !== undefined ? overrides.protectiveHpfEnabled : protectiveHpfEnabled;
+    const nextProtHz =
+      overrides.protectiveHpfHz !== undefined ? overrides.protectiveHpfHz : protectiveHpfHz;
+    const nextProtSlope =
+      overrides.protectiveHpfSlopeDb !== undefined ? overrides.protectiveHpfSlopeDb : protectiveHpfSlopeDb;
 
     setMaxBands(nextMaxBands);
     setTargetLevelOffsetDb(nextTargetOffset);
     setCutOnly(nextCutOnly);
+    setRolloffProtection(nextRolloffProt);
+    setProtectiveHpfEnabled(nextProtEnabled);
+    setProtectiveHpfHz(nextProtHz);
+    setProtectiveHpfSlopeDb(nextProtSlope);
 
     const hasTraces = mmmTraces.length > 0 || Object.keys(resultsByCh).length > 0;
     if (!hasTraces) {
@@ -343,6 +371,10 @@ export function EqOnlyWorkflow({
           max_peq_bands_per_channel: nextMaxBands,
           target_level_offset_db: nextTargetOffset,
           cut_only: nextCutOnly,
+          rolloff_protection: nextRolloffProt,
+          protective_hpf_enabled: nextProtEnabled,
+          protective_hpf_hz: nextProtHz,
+          protective_hpf_slope_db: nextProtSlope,
         });
         onSessionUpdate(upd);
       } catch {
@@ -355,13 +387,16 @@ export function EqOnlyWorkflow({
         maxBands: nextMaxBands,
         targetLevelOffsetDb: nextTargetOffset,
         cutOnly: nextCutOnly,
+        rolloffProtection: nextRolloffProt,
+        protectiveHpfEnabled: nextProtEnabled,
+        protectiveHpfHz: nextProtHz,
+        protectiveHpfSlopeDb: nextProtSlope,
       };
       return;
     }
     const seq = ++solveSeqRef.current;
     solvingRef.current = true;
     setErr(null);
-    setExportMsg(null);
     setSolvingId("all");
     try {
       const allRes = await api.solveAllEq(session.session_id, {
@@ -370,6 +405,10 @@ export function EqOnlyWorkflow({
         max_bands: nextMaxBands,
         target_level_offset_db: nextTargetOffset,
         cut_only: nextCutOnly,
+        rolloff_protection: nextRolloffProt,
+        protective_hpf_enabled: nextProtEnabled,
+        protective_hpf_hz: nextProtHz,
+        protective_hpf_slope_db: nextProtSlope,
         refine_in_place: false,
       });
       if (seq !== solveSeqRef.current) return;
@@ -405,7 +444,6 @@ export function EqOnlyWorkflow({
     const seq = ++solveSeqRef.current;
     solvingRef.current = true;
     setErr(null);
-    setExportMsg(null);
     setSolvingId(channelId);
     try {
       const res = await api.solveEq(session.session_id, {
@@ -415,6 +453,10 @@ export function EqOnlyWorkflow({
         max_bands: effBudget,
         target_level_offset_db: targetLevelOffsetDb,
         cut_only: cutOnly,
+        rolloff_protection: rolloffProtection,
+        protective_hpf_enabled: protectiveHpfEnabled,
+        protective_hpf_hz: protectiveHpfHz,
+        protective_hpf_slope_db: protectiveHpfSlopeDb,
         refine_in_place: refineInPlace,
       });
       if (seq !== solveSeqRef.current) return;
@@ -445,9 +487,85 @@ export function EqOnlyWorkflow({
     }
   };
 
+  const handleRemoveChannelMeasurements = async (channelId: string) => {
+    setRemovingId(channelId);
+    setErr(null);
+    setStatusMsg(null);
+    try {
+      const res = await api.resetChannelMmmTraces(session.session_id, channelId, false);
+      setMmmTraces((prev) => prev.filter((t) => t.channel_id !== channelId));
+      setPlotsByCh((prev) => {
+        const next = { ...prev };
+        delete next[channelId];
+        return next;
+      });
+      const nextResults = { ...resultsByCh };
+      delete nextResults[channelId];
+      setResultsByCh(nextResults);
+      const remainingIds = Object.keys(nextResults);
+      if (activeEq?.channel_id === channelId) {
+        setActiveEq(remainingIds.length > 0 ? nextResults[remainingIds[0]] : null);
+      }
+      if (focusedChartCh === channelId) {
+        setFocusedChartCh(remainingIds[0] || session.channels.find((c) => c.id !== channelId)?.id || "");
+      }
+      onSessionUpdate(res.session);
+      const anyBandsLeft = Object.values(res.session.peq_bands_by_channel || {}).some(
+        (b) => Array.isArray(b) && b.some((band) => band.change_status !== "removed")
+      );
+      if (anyBandsLeft) {
+        if (res.headroom) {
+          setHeadroom(res.headroom);
+        } else {
+          try {
+            setHeadroom(await api.getHeadroom(session.session_id));
+          } catch {
+            setHeadroom(null);
+          }
+        }
+      } else {
+        setHeadroom(null);
+      }
+      const chLabel = session.channels.find((c) => c.id === channelId)?.label || channelId;
+      setStatusMsg(`Removed saved measurements for ${chLabel} — ready for fresh captures.`);
+    } catch (ex) {
+      setErr(ex instanceof Error ? ex.message : String(ex));
+    } finally {
+      setRemovingId(null);
+    }
+  };
+
+  const handleRemoveAllMeasurements = async () => {
+    setRemovingAll(true);
+    setErr(null);
+    setStatusMsg(null);
+    try {
+      let latestSession = session;
+      for (const ch of session.channels) {
+        const hasM = mmmTraces.some((t) => t.channel_id === ch.id);
+        const hasB = (session.peq_bands_by_channel?.[ch.id] || []).length > 0;
+        if (hasM || hasB) {
+          const res = await api.resetChannelMmmTraces(session.session_id, ch.id, false);
+          latestSession = res.session;
+        }
+      }
+      setMmmTraces([]);
+      setPlotsByCh({});
+      setResultsByCh({});
+      setActiveEq(null);
+      setHeadroom(null);
+      setHiddenChartChannels(new Set());
+      onSessionUpdate(latestSession);
+      setStatusMsg("Removed all saved measurements — ready for fresh captures.");
+    } catch (ex) {
+      setErr(ex instanceof Error ? ex.message : String(ex));
+    } finally {
+      setRemovingAll(false);
+    }
+  };
+
   const handleRemeasureAndRefine = async () => {
     setErr(null);
-    setExportMsg(null);
     setActiveEq(null);
     const hasExistingBands = Object.values(session.peq_bands_by_channel || {}).some(
       (b) => Array.isArray(b) && b.length > 0
@@ -472,6 +590,10 @@ export function EqOnlyWorkflow({
         max_bands: maxBands,
         target_level_offset_db: targetLevelOffsetDb,
         cut_only: cutOnly,
+        rolloff_protection: rolloffProtection,
+        protective_hpf_enabled: protectiveHpfEnabled,
+        protective_hpf_hz: protectiveHpfHz,
+        protective_hpf_slope_db: protectiveHpfSlopeDb,
         refine_in_place: hasExistingBands && !appendRefinement,
         append_refinement: hasExistingBands && appendRefinement,
       });
@@ -490,9 +612,9 @@ export function EqOnlyWorkflow({
       setStatusMsg(
         hasExistingBands
           ? appendRefinement
-            ? "Additive refinement pass complete — export Equalizer APO .txt below (passes stacked)."
-            : "In-place PEQ refinement complete — existing bands consolidated cleanly within your budget."
-          : "Pass 1 complete — export Equalizer APO .txt below, apply it, then click Re-measure & Refine EQ to verify."
+            ? "Pass 2 Solved (additive pass stacked onto Pass 1)"
+            : "Pass 2 Solved (building on Pass 1)"
+          : "Pass 1 complete — open Step 05 Export to save/apply, then click Re-measure & Refine EQ to run Pass 2."
       );
     } catch (ex) {
       if (isRewNotRunningError(ex)) {
@@ -500,35 +622,6 @@ export function EqOnlyWorkflow({
       } else {
         setErr(ex instanceof Error ? ex.message : String(ex));
       }
-    }
-  };
-
-  const handleExportEqApo = async (channelId?: string) => {
-    setErr(null);
-    setExportMsg(null);
-    try {
-      const res = await exportEqualizerApoFile(session.session_id, channelId);
-      if (res.cancelled) {
-        setExportMsg("Export cancelled.");
-      } else if (res.savedPath) {
-        setExportMsg(`Exported Equalizer APO config to: ${res.savedPath}`);
-      } else {
-        setExportMsg("Exported Equalizer APO config.");
-      }
-    } catch (ex) {
-      setErr(ex instanceof Error ? ex.message : String(ex));
-    }
-  };
-
-  const handleCopyEqApo = async () => {
-    setErr(null);
-    setExportMsg(null);
-    try {
-      const content = await api.getEqualizerApoText(session.session_id);
-      await navigator.clipboard.writeText(content);
-      setExportMsg("Copied combined Equalizer APO config to clipboard.");
-    } catch (ex) {
-      setErr(ex instanceof Error ? ex.message : String(ex));
     }
   };
 
@@ -850,7 +943,6 @@ export function EqOnlyWorkflow({
     >
       {bannerOffline}
       {err && <div className="banner danger">{err}</div>}
-      {exportMsg && <div className="banner ok">{exportMsg}</div>}
       {cutOnlyNotice && <div className="banner info">{cutOnlyNotice}</div>}
       {statusMsg && <div className="banner info">{statusMsg}</div>}
       <SweepLevelBanner warning={sweepAlert?.warning} action={sweepAlert?.action} busy={measuringId !== null} />
@@ -859,18 +951,34 @@ export function EqOnlyWorkflow({
         {session.channels.map((ch) => {
           const count = mmmTraces.filter((t) => t.channel_id === ch.id).length;
           const bands = session.peq_bands_by_channel?.[ch.id] || [];
+          const resCh = resultsByCh[ch.id];
+          const isPass2Ch = Boolean(
+            resCh?.is_pass2_refinement ||
+              resCh?.refined_in_place ||
+              (session.peq_applied_during_trace_by_channel?.[ch.id]?.length ?? 0) > 0 ||
+              session.protective_hpf_applied_during_trace_by_channel?.[ch.id]
+          );
+          const solveLabel =
+            solvingId === ch.id
+              ? "Solving..."
+              : bands.length === 0
+              ? "Solve EQ"
+              : isPass2Ch
+              ? "Re-solve Pass 2 (Refine)"
+              : "Re-solve EQ";
           return (
             <div key={ch.id} className="ch-row">
               <div className="row" style={{ gap: "0.45rem", flexWrap: "wrap" }}>
                 <strong>{ch.label}</strong>
                 {count > 0 && <span className="badge ok">{count} measured</span>}
                 {bands.length > 0 && <span className="badge info">{bands.length} PEQ bands</span>}
+                {isPass2Ch && <span className="badge warn">Pass 2 — Refinement</span>}
               </div>
               <div className="row" style={{ gap: "0.45rem" }}>
                 <button
                   type="button"
                   className={`btn ${count > 0 ? "" : "primary"}`}
-                  disabled={measuringId !== null}
+                  disabled={measuringId !== null || removingId !== null || removingAll}
                   onClick={() => handleMeasureChannel(ch.id)}
                 >
                   {measuringId === ch.id ? "Measuring..." : count > 0 ? "Measure Again" : "Measure"}
@@ -878,14 +986,22 @@ export function EqOnlyWorkflow({
                 <button
                   type="button"
                   className="btn primary"
-                  disabled={count === 0 || solvingId !== null}
+                  disabled={count === 0 || solvingId !== null || removingId !== null || removingAll}
                   onClick={() => handleSolveChannel(ch.id)}
                 >
-                  {solvingId === ch.id ? "Solving..." : "Solve EQ"}
+                  {solveLabel}
                 </button>
-                <button type="button" className="btn sm" onClick={() => handleExportEqApo(ch.id)}>
-                  {ch.id}_EQAPO.txt
-                </button>
+                {(count > 0 || bands.length > 0) && (
+                  <button
+                    type="button"
+                    className="btn sm"
+                    disabled={measuringId !== null || solvingId !== null || removingId !== null || removingAll}
+                    title="Remove saved measurements and PEQ for this speaker to start fresh"
+                    onClick={() => handleRemoveChannelMeasurements(ch.id)}
+                  >
+                    {removingId === ch.id ? "Removing..." : "Remove"}
+                  </button>
+                )}
               </div>
             </div>
           );
@@ -894,6 +1010,14 @@ export function EqOnlyWorkflow({
 
       {(() => {
         const focusedEq = (focusedChartCh && resultsByCh[focusedChartCh]) || activeEq;
+        const detLf =
+          focusedEq?.detected_lf_rolloff_hz ??
+          (focusedChartCh ? session.detected_lf_rolloff_by_channel?.[focusedChartCh] : undefined) ??
+          null;
+        const detHf =
+          focusedEq?.detected_hf_rolloff_hz ??
+          (focusedChartCh ? session.detected_hf_rolloff_by_channel?.[focusedChartCh] : undefined) ??
+          null;
         return (
           <MaxBandsControl
             budget={maxBands}
@@ -906,6 +1030,12 @@ export function EqOnlyWorkflow({
             busy={solvingId !== null}
             targetLevelOffsetDb={targetLevelOffsetDb}
             cutOnly={cutOnly}
+            rolloffProtection={rolloffProtection}
+            detectedLfRolloffHz={detLf}
+            detectedHfRolloffHz={detHf}
+            protectiveHpfEnabled={protectiveHpfEnabled}
+            protectiveHpfHz={protectiveHpfHz}
+            protectiveHpfSlopeDb={protectiveHpfSlopeDb}
             onSelectBudget={(nextBudget) => {
               void requestEqSolve({ maxBands: nextBudget });
             }}
@@ -918,6 +1048,16 @@ export function EqOnlyWorkflow({
             onToggleCutOnly={(nextCutOnly) => {
               setCutOnlyNotice(null);
               void requestEqSolve({ cutOnly: nextCutOnly });
+            }}
+            onToggleRolloffProtection={(nextEnabled) => {
+              void requestEqSolve({ rolloffProtection: nextEnabled });
+            }}
+            onChangeProtectiveHpf={(patch) => {
+              void requestEqSolve({
+                protectiveHpfEnabled: patch.enabled,
+                protectiveHpfHz: patch.hz,
+                protectiveHpfSlopeDb: patch.slopeDb,
+              });
             }}
             extraSettings={
               <>
@@ -961,47 +1101,43 @@ export function EqOnlyWorkflow({
             ? minChannelGain
             : null;
         const hasSolved = Object.keys(resultsByCh).length > 0 || activeEq !== null;
+        const anyPass2 = Object.values(resultsByCh).some((r) => r.is_pass2_refinement || r.refined_in_place);
         return (
           <div style={{ display: "flex", flexDirection: "column", gap: "0.45rem" }}>
             <div className="row" style={{ justifyContent: "space-between", flexWrap: "wrap", gap: "0.5rem" }}>
               <div className="row" style={{ gap: "0.45rem", flexWrap: "wrap", alignItems: "center" }}>
-                <button type="button" className="btn primary" onClick={() => handleExportEqApo()}>
-                  Export Equalizer APO (.txt)
-                </button>
-                <button type="button" className="btn" onClick={handleCopyEqApo}>
-                  Copy to Clipboard
-                </button>
                 {hasSolved && eqApoPreampTrim !== null && (
-                  <>
-                    <span className="badge warn" title="Included automatically in Equalizer APO Preamp: export line">
-                      Preamp / Trim: {eqApoPreampTrim.toFixed(1)} dB
-                    </span>
-                    <button
-                      type="button"
-                      className="btn sm"
-                      onClick={() => setShowExportPreampInfo((v) => !v)}
-                    >
-                      What is this?
-                    </button>
-                    <button
-                      type="button"
-                      className="btn sm"
-                      onClick={() => {
-                        setCutOnlyNotice(
-                          "Switched to Cut-Only Mode (<= 0 dB) and re-solved all speakers so no Preamp / Level Trim is required."
-                        );
-                        void requestEqSolve({ cutOnly: true });
-                      }}
-                    >
-                      I don&apos;t see this
-                    </button>
-                  </>
+                  <PreampTrimBadge
+                    preampDb={eqApoPreampTrim}
+                    peqPeakDb={maxPeqPeak}
+                    onSwitchToCutOnly={() => {
+                      setCutOnlyNotice(
+                        "Switched to Cut-Only Mode (<= 0 dB) and re-solved all speakers so no Preamp / Level Trim is required."
+                      );
+                      void requestEqSolve({ cutOnly: true });
+                    }}
+                  />
                 )}
                 {hasSolved && eqApoPreampTrim === null && cutOnly && (
                   <span className="badge ok">Preamp: 0.0 dB (Cut-Only)</span>
                 )}
-                {activeEq?.refined_in_place && (
-                  <span className="badge ok">Refined In-Place</span>
+                {(() => {
+                  const protEntries = Object.values(session.protective_hpf_by_channel || {}).filter(
+                    (p) => p && p.enabled !== false && p.freq_hz > 0
+                  );
+                  if (protEntries.length === 0) return null;
+                  const first = protEntries[0];
+                  return (
+                    <span
+                      className="badge info"
+                      title="Subsonic Protective HPF applied to chart, headroom check, and all exports"
+                    >
+                      Protective HPF: {Math.round(first.freq_hz)} Hz @ {first.slope_db || 12} dB/oct
+                    </span>
+                  );
+                })()}
+                {(anyPass2 || activeEq?.is_pass2_refinement || activeEq?.refined_in_place) && (
+                  <span className="badge warn">Pass 2 — Refinement</span>
                 )}
                 {(() => {
                   const maxPass = Object.values(session.peq_bands_by_channel || {}).reduce((mx, bs) => {
@@ -1014,25 +1150,27 @@ export function EqOnlyWorkflow({
                 })()}
               </div>
               <div className="row" style={{ gap: "0.5rem", flexWrap: "wrap" }}>
+                {(mmmTraces.length > 0 || hasSolved) && (
+                  <button
+                    type="button"
+                    className="btn"
+                    disabled={measuringId !== null || solvingId !== null || removingId !== null || removingAll}
+                    title="Clear all saved speaker measurements and PEQ bands to start fresh"
+                    onClick={handleRemoveAllMeasurements}
+                  >
+                    {removingAll ? "Removing..." : "Remove All Measurements"}
+                  </button>
+                )}
                 <button
                   type="button"
                   className="btn primary"
-                  disabled={measuringId !== null || solvingId !== null}
+                  disabled={measuringId !== null || solvingId !== null || removingId !== null || removingAll}
                   onClick={handleRemeasureAndRefine}
                 >
                   Re-measure &amp; Refine EQ
                 </button>
               </div>
             </div>
-            {showExportPreampInfo && eqApoPreampTrim !== null && (
-              <div className="banner info" style={{ fontSize: "0.8rem" }}>
-                Boosting EQ up to <code className="mono">+{maxPeqPeak.toFixed(1)} dB</code> can clip above{" "}
-                <strong>0 dBFS</strong>. Equalizer APO exports automatically include{" "}
-                <code className="mono">Preamp: {eqApoPreampTrim.toFixed(1)} dB</code>, and manual EQs should set Preamp
-                or Level Trim to <code className="mono">{eqApoPreampTrim.toFixed(1)} dB</code> (or click{" "}
-                <strong>I don&apos;t see this</strong> for Cut-Only).
-              </div>
-            )}
           </div>
         );
       })()}
@@ -1164,7 +1302,16 @@ export function EqOnlyWorkflow({
               .map((c): AcousticChartPeqOverlay | null => {
                 const r = resultsByCh[c.id];
                 const activeBands = (r?.bands || []).filter((b) => b.change_status !== "removed");
-                if (!r || !activeBands.length) return null;
+                const protHpf =
+                  r?.protective_hpf_active && r?.protective_hpf_hz
+                    ? {
+                        enabled: true,
+                        freq_hz: r.protective_hpf_hz,
+                        slope_db: r.protective_hpf_slope_db || 24,
+                      }
+                    : session.protective_hpf_by_channel?.[c.id] || null;
+                const hasProt = Boolean(protHpf && protHpf.enabled !== false && protHpf.freq_hz > 0);
+                if (!r || (!activeBands.length && !hasProt)) return null;
                 const refCurve = r.pair_target_db?.length ? r.pair_target_db : r.target_db;
                 if (!refCurve?.length) return null;
                 const fam = familyById[c.id] || getSpeakerColorFamily(0);
@@ -1175,6 +1322,7 @@ export function EqOnlyWorkflow({
                   bands: activeBands,
                   frequencies_hz: r.frequencies_hz,
                   reference_db: refCurve,
+                  protectiveHpf: protHpf,
                 };
               })
               .filter((x): x is AcousticChartPeqOverlay => x !== null)
@@ -1332,27 +1480,22 @@ export function EqOnlyWorkflow({
               headroom={headroom}
               onHeadroomUpdate={setHeadroom}
               onSessionUpdate={onSessionUpdate}
+              onSwitchToCutOnly={() => {
+                setCutOnlyNotice(
+                  "Switched to Cut-Only Mode (<= 0 dB) and re-solved all speakers so no Preamp / Level Trim is required."
+                );
+                void requestEqSolve({ cutOnly: true });
+              }}
             />
 
             {cardEq && (() => {
-              const hrCh = headroom?.channels.find((c) => c.channel_id === cardEq.channel_id);
-              const chPeqPeak = hrCh?.peq_peak_db ?? cardEq.bands.reduce((mx, b) => Math.max(mx, b.gain_db), 0);
-              const reqPreamp =
-                headroom && !headroom.safe && headroom.recommended_uniform_trim_db < -0.1
-                  ? Math.round(((hrCh?.channel_gain_db ?? 0) + headroom.recommended_uniform_trim_db) * 10) / 10
-                  : hrCh && hrCh.net_peak_db > 0.1
-                  ? -Math.ceil(hrCh.net_peak_db * 10) / 10
-                  : hrCh && hrCh.channel_gain_db < -0.05 && chPeqPeak > 0.1
-                  ? hrCh.channel_gain_db
-                  : null;
+              const activeBandCount = cardEq.bands.filter((b) => b.change_status !== "removed").length;
               return (
                 <ManualDspCard
                   card={cardEq.dsp_card}
                   channelTabs={solvedDspTabs}
                   activeChannelId={cardEq.channel_id}
                   onSelectChannel={(cid) => setFocusedChartCh(cid)}
-                  requiredPreampDb={reqPreamp}
-                  peqPeakDb={chPeqPeak}
                   cutOnly={cutOnly}
                   onSwitchToCutOnly={() => {
                     setCutOnlyNotice(
@@ -1360,6 +1503,9 @@ export function EqOnlyWorkflow({
                     );
                     void requestEqSolve({ cutOnly: true });
                   }}
+                  collapsible
+                  defaultOpen={false}
+                  collapsedSummary={`Manual DSP: PEQ Filters (${activeBandCount} bands)`}
                 />
               );
             })()}

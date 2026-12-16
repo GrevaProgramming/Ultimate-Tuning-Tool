@@ -1192,4 +1192,204 @@ def test_k_weighted_spl_and_numerical_crossover_with_ambient_mask_and_cleaned_av
     assert abs(avg_m[len(avg_m) // 2] - 75.0) < 0.1
 
 
+def test_natural_rolloff_detection_blocks_sub_knee_boost_and_ignores_recoverable_sbir_null() -> None:
+    from backend.acoustic.eq_engine import detect_natural_rolloff_limits, run_unsmoothed_eq_engine
+
+    freqs = np.geomspace(25.0, 19000.0, 320)
+    # 1. Synthetic laptop-speaker trace: flat ~80 dB (400 Hz-12 kHz), 22 dB/oct LF roll-off below ~130 Hz,
+    #    plus steep 24 dB/oct HF cliff above 13.0 kHz.
+    lf_drop = -22.0 * np.maximum(0.0, np.log2(135.0 / np.maximum(freqs, 20.0)))
+    hf_drop = -24.0 * np.maximum(0.0, np.log2(np.maximum(freqs, 20.0) / 13000.0))
+    laptop_mags = 80.0 + lf_drop + hf_drop
+
+    res_prot = run_unsmoothed_eq_engine(
+        frequencies_hz=freqs.tolist(),
+        magnitude_db=laptop_mags.tolist(),
+        target_curve_id="flat_studio",
+        hpf_hz=20.0,
+        lpf_hz=None,
+        max_boost_db=4.5,
+        max_bands=10,
+        rolloff_protection=True,
+        protective_hpf_enabled=False,
+        driver_type="full_range",
+    )
+    assert res_prot.detected_lf_rolloff_hz is not None
+    assert 85.0 <= res_prot.detected_lf_rolloff_hz <= 140.0
+    assert res_prot.detected_hf_rolloff_hz is not None
+    assert 12000.0 <= res_prot.detected_hf_rolloff_hz <= 17000.0
+
+    g_arr = np.asarray(res_prot.frequencies_hz)
+    net_eq = np.asarray(res_prot.predicted_db) - np.asarray(res_prot.raw_db)
+    sub_knee_mask = g_arr <= float(res_prot.detected_lf_rolloff_hz)
+    assert float(np.max(net_eq[sub_knee_mask])) <= 0.1
+
+    # 2. Local -10 dB SBIR null around 200 Hz that recovers cleanly at 120 Hz must NOT trigger LF roll-off.
+    sbir_mags = 80.0 - 10.5 * np.exp(-0.5 * ((np.log2(freqs / 200.0)) / 0.14) ** 2)
+    sbir_lf, _sbir_hf = detect_natural_rolloff_limits(
+        freqs,
+        sbir_mags,
+        [],
+        hpf_hz=20.0,
+        lpf_hz=None,
+        driver_type="full_range",
+    )
+    assert sbir_lf is None
+
+    # 3. Default conservative Auto HPF (12 dB/oct) places HPF below the -6 dB knee and still attenuates sub-bass;
+    #    explicit 24 dB/oct increases slope attenuation cleanly.
+    res_hpf_default = run_unsmoothed_eq_engine(
+        frequencies_hz=freqs.tolist(),
+        magnitude_db=laptop_mags.tolist(),
+        target_curve_id="flat_studio",
+        hpf_hz=20.0,
+        lpf_hz=None,
+        max_boost_db=4.5,
+        max_bands=10,
+        rolloff_protection=True,
+        driver_type="full_range",
+    )
+    assert res_hpf_default.protective_hpf_active is True
+    assert res_hpf_default.protective_hpf_slope_db == 12
+    assert res_hpf_default.protective_hpf_hz is not None
+    assert res_hpf_default.detected_lf_rolloff_hz is not None
+    assert res_hpf_default.protective_hpf_hz <= res_hpf_default.detected_lf_rolloff_hz * 0.85
+
+    res_hpf = run_unsmoothed_eq_engine(
+        frequencies_hz=freqs.tolist(),
+        magnitude_db=laptop_mags.tolist(),
+        target_curve_id="flat_studio",
+        hpf_hz=20.0,
+        lpf_hz=None,
+        max_boost_db=4.5,
+        max_bands=10,
+        rolloff_protection=True,
+        protective_hpf_enabled=True,
+        protective_hpf_slope_db=24,
+        driver_type="full_range",
+    )
+    assert res_hpf.protective_hpf_active is True
+    assert res_hpf.protective_hpf_slope_db == 24
+    idx_35 = int(np.argmin(np.abs(np.asarray(res_hpf.frequencies_hz) - 35.0)))
+    assert res_hpf.predicted_db[idx_35] <= res_prot.predicted_db[idx_35] - 18.0
+
+
+def test_default_protective_hpf_stereo_matching_and_pass2_preservation(
+    monkeypatch, tmp_path: Path
+) -> None:
+    from backend.acoustic.eq_engine import PeqBand, apply_peq_cascade, rbj_hpf_mag_db
+    from backend.rew_bridge.models import FrequencyResponseData, MeasurementBundle, MeasurementSummary
+    from backend.session.models import TraceStage
+    from backend.session.store import SessionStore
+
+    monkeypatch.setenv("REW_CAR_TUNER_DATA_DIR", str(tmp_path / "RewCarTuner"))
+    store = SessionStore(
+        db_path=tmp_path / "RewCarTuner" / "sessions.db",
+        projects_dir=tmp_path / "RewCarTuner" / "projects",
+    )
+    app = create_app(AppConfig())
+    app.state.store = store
+    with TestClient(app) as client:
+        sess = client.post(
+            "/api/sessions",
+            json={
+                "name": "StereoAutoHpfPass2",
+                "topology_preset": "stereo_2_0",
+                "tuning_mode": "eq_only",
+                "eq_only_submode": "fresh",
+            },
+        ).json()
+        assert sess["protective_hpf_enabled"] is True
+        assert sess["protective_hpf_slope_db"] == 12
+        sid = sess["session_id"]
+
+        freqs = np.geomspace(25.0, 18000.0, 320)
+        # FL rolls off higher (~155 Hz) than FR (~100 Hz)
+        fl_mags = 78.0 - 20.0 * np.maximum(0.0, np.log2(155.0 / np.maximum(freqs, 20.0))) + 4.0 * np.exp(
+            -0.5 * ((np.log2(freqs / 900.0)) / 0.28) ** 2
+        )
+        fr_mags = 78.0 - 20.0 * np.maximum(0.0, np.log2(100.0 / np.maximum(freqs, 20.0))) + 3.5 * np.exp(
+            -0.5 * ((np.log2(freqs / 1100.0)) / 0.28) ** 2
+        )
+
+        for ch_id, mags in (("FL_Main", fl_mags), ("FR_Main", fr_mags)):
+            store.save_trace(
+                session_id=sid,
+                channel_id=ch_id,
+                stage=TraceStage.MMM_EQ,
+                bundle=MeasurementBundle(
+                    summary=MeasurementSummary(id=f"p1_{ch_id}", title=ch_id),
+                    frequency_response=FrequencyResponseData(
+                        frequencies_hz=freqs.tolist(),
+                        magnitude_db=mags.tolist(),
+                        phase_deg=[0.0] * len(freqs),
+                        start_freq_hz=25.0,
+                    ),
+                ),
+            )
+
+        p1 = client.post(
+            f"/api/sessions/{sid}/solve/eq-all",
+            json={"target_curve_id": "flat_studio", "max_bands": 10, "refine_in_place": False},
+        )
+        assert p1.status_code == 200
+        p1_data = p1.json()
+        fl_p1 = next(r for r in p1_data["results"] if r["channel_id"] == "FL_Main")
+        fr_p1 = next(r for r in p1_data["results"] if r["channel_id"] == "FR_Main")
+        assert fl_p1["is_pass2_refinement"] is False
+        assert fl_p1["protective_hpf_active"] is True
+        assert fr_p1["protective_hpf_active"] is True
+        assert fl_p1["protective_hpf_slope_db"] == 12
+        # Conservative Auto HPF below FL's -6 dB knee and stereo-matched to same Hz on L & R
+        assert fl_p1["detected_lf_rolloff_hz"] is not None
+        assert fl_p1["protective_hpf_hz"] < fl_p1["detected_lf_rolloff_hz"]
+        assert fl_p1["protective_hpf_hz"] == fr_p1["protective_hpf_hz"]
+        shared_p1_hpf = fl_p1["protective_hpf_hz"]
+
+        # Simulate Pass 2: clear MMM_EQ with preserve_peq=True, save post-EQ + post-HPF measurements
+        for ch_id, raw_base, ch_res in (("FL_Main", fl_mags, fl_p1), ("FR_Main", fr_mags, fr_p1)):
+            del_resp = client.delete(f"/api/sessions/{sid}/channels/{ch_id}/mmm-traces?preserve_peq=true")
+            assert del_resp.status_code == 200
+            applied_bands = [
+                PeqBand(freq_hz=b["freq_hz"], gain_db=b["gain_db"], q=b["q"], role=b["role"])
+                for b in ch_res["bands"]
+            ]
+            post_mags = apply_peq_cascade(freqs, raw_base, applied_bands) + rbj_hpf_mag_db(
+                freqs, shared_p1_hpf, slope_db=12
+            )
+            store.save_trace(
+                session_id=sid,
+                channel_id=ch_id,
+                stage=TraceStage.MMM_EQ,
+                bundle=MeasurementBundle(
+                    summary=MeasurementSummary(id=f"p2_{ch_id}", title=ch_id),
+                    frequency_response=FrequencyResponseData(
+                        frequencies_hz=freqs.tolist(),
+                        magnitude_db=post_mags.tolist(),
+                        phase_deg=[0.0] * len(freqs),
+                        start_freq_hz=25.0,
+                    ),
+                ),
+                pass_number=2,
+            )
+
+        p2 = client.post(
+            f"/api/sessions/{sid}/solve/eq-all",
+            json={"target_curve_id": "flat_studio", "max_bands": 10, "refine_in_place": True},
+        )
+        assert p2.status_code == 200
+        p2_data = p2.json()
+        fl_p2 = next(r for r in p2_data["results"] if r["channel_id"] == "FL_Main")
+        fr_p2 = next(r for r in p2_data["results"] if r["channel_id"] == "FR_Main")
+        assert fl_p2["is_pass2_refinement"] is True
+        assert fl_p2["refined_in_place"] is True
+        assert fl_p2["protective_hpf_active"] is True
+        assert fr_p2["protective_hpf_active"] is True
+        assert fl_p2["protective_hpf_hz"] == shared_p1_hpf
+        assert fr_p2["protective_hpf_hz"] == shared_p1_hpf
+        assert p2_data["session"]["detected_lf_rolloff_by_channel"]["FL_Main"] == fl_p1["detected_lf_rolloff_hz"]
+
+
+
+
 

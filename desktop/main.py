@@ -54,31 +54,61 @@ class DesktopJsApi:
     def __init__(self) -> None:
         self._window: webview.Window | None = None
 
+    @staticmethod
+    def _resolve_default_save_dir(default_dir: Optional[str], target_hint: Optional[str]) -> Path:
+        candidates: list[Path] = []
+        if default_dir:
+            candidates.append(Path(default_dir))
+        hint = (target_hint or "").strip().lower()
+        eqapo_dir = Path("C:/Program Files/EqualizerAPO/config")
+        if hint == "fletcher":
+            appdata = os.environ.get("APPDATA", "")
+            if appdata:
+                fletcher_presets = Path(appdata) / "Fletcher" / "presets"
+                if fletcher_presets.is_dir() or fletcher_presets.parent.is_dir():
+                    try:
+                        fletcher_presets.mkdir(parents=True, exist_ok=True)
+                    except OSError:
+                        pass
+                if fletcher_presets.is_dir() and _is_dir_writable(fletcher_presets):
+                    candidates.append(fletcher_presets)
+        elif hint in ("eqapo", "peace") or (not hint and not default_dir):
+            if os.name == "nt" and _is_dir_writable(eqapo_dir):
+                candidates.append(eqapo_dir)
+        downloads = Path.home() / "Downloads"
+        if downloads.is_dir():
+            candidates.append(downloads)
+        return next((p for p in candidates if p.is_dir()), Path.home())
+
+    @staticmethod
+    def _file_types_for_filename(default_filename: str) -> tuple[str, ...]:
+        ext = Path(default_filename).suffix.lower()
+        if ext == ".peace":
+            return ("Peace preset (*.peace)", "All files (*.*)")
+        if ext == ".csv":
+            return ("CSV table (*.csv)", "All files (*.*)")
+        if ext == ".txt":
+            return ("Text / Preset file (*.txt)", "All files (*.*)")
+        return ("All files (*.*)",)
+
     def save_text_file(
         self,
         default_filename: str = "EqualizerAPO_UTT.txt",
         content: str = "",
         default_dir: Optional[str] = None,
+        target_hint: Optional[str] = None,
     ) -> dict[str, Any]:
         if self._window is None:
             return {"saved": False, "cancelled": False, "error": "Desktop window handle is unavailable."}
-        candidates: list[Path] = []
-        if default_dir:
-            candidates.append(Path(default_dir))
-        eqapo_dir = Path("C:/Program Files/EqualizerAPO/config")
-        if os.name == "nt" and _is_dir_writable(eqapo_dir):
-            candidates.append(eqapo_dir)
-        downloads = Path.home() / "Downloads"
-        if downloads.is_dir():
-            candidates.append(downloads)
-        resolved_dir = str(next((p for p in candidates if p.is_dir()), Path.home()))
+        resolved_dir = str(self._resolve_default_save_dir(default_dir, target_hint))
+        file_types = self._file_types_for_filename(default_filename or "EqualizerAPO_UTT.txt")
         dialog_type = getattr(getattr(webview, "FileDialog", None), "SAVE", getattr(webview, "SAVE_DIALOG", 30))
         try:
             selected = self._window.create_file_dialog(
                 dialog_type,
                 directory=resolved_dir,
                 save_filename=default_filename or "EqualizerAPO_UTT.txt",
-                file_types=("Equalizer APO config (*.txt)", "All files (*.*)"),
+                file_types=file_types,
             )
         except Exception as exc:
             return {"saved": False, "cancelled": False, "error": str(exc)}
