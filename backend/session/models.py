@@ -281,6 +281,9 @@ class TuningSession(BaseModel):
     ear_checks: list[EarCheckResult] = Field(default_factory=list)
     selected_target_curve_id: str = "audiofrog_wehmeyer"
     max_boost_db: float = 4.5
+    target_level_offset_db: Optional[float] = None
+    cut_only: bool = False
+    applied_headroom_trim_db: float = 0.0
     max_peq_bands_per_channel: Optional[int] = Field(default=None, ge=1, le=31)
     peq_bands_by_channel: dict[str, list[dict[str, Any]]] = Field(default_factory=dict)
     peq_solved_trace_sig_by_channel: dict[str, str] = Field(default_factory=dict)

@@ -949,3 +949,140 @@ def test_consecutive_max_bands_changes_update_bands_and_predicted_curve_determin
         assert fl_repeat_5["predicted_db"] == snapshots[5][1]
 
 
+def test_eq_only_mid_anchored_target_headroom_preamp_and_cut_only_toggle(
+    monkeypatch, tmp_path: Path
+) -> None:
+    from backend.acoustic.eq_engine import evaluate_channel_electrical_peak
+    from backend.rew_bridge.models import FrequencyResponseData, MeasurementBundle, MeasurementSummary
+    from backend.session.models import TraceStage
+    from backend.session.store import SessionStore
+
+    monkeypatch.setenv("REW_CAR_TUNER_DATA_DIR", str(tmp_path / "RewCarTuner"))
+    store = SessionStore(
+        db_path=tmp_path / "RewCarTuner" / "sessions.db",
+        projects_dir=tmp_path / "RewCarTuner" / "projects",
+    )
+    app = create_app(AppConfig())
+    app.state.store = store
+    sess = store.create_session("EqOnlyMidAnchor", "Desk", topology_preset="stereo_2_0")
+    sid = sess.session_id
+    # Ensure eq_only mode
+    sess.tuning_mode = sess.tuning_mode.__class__("eq_only")
+    sess.selected_target_curve_id = "flat_studio"
+    store.save_session(sess)
+
+    freqs = np.geomspace(30.0, 18000.0, 320)
+    # Full-range speaker rolling off steeply below 70 Hz down to ~50 dB, flat ~75 dB midband,
+    # with a broad -5 dB dip centered at 260 Hz and a +5 dB peak at 1400 Hz.
+    rolloff = -22.0 * np.maximum(0.0, np.log2(75.0 / np.maximum(freqs, 20.0)))
+    mags = (
+        75.0
+        + rolloff
+        - 5.0 * np.exp(-0.5 * ((np.log2(freqs / 260.0)) / 0.40) ** 2)
+        + 5.0 * np.exp(-0.5 * ((np.log2(freqs / 1400.0)) / 0.35) ** 2)
+    )
+    for ch_id in ("FL_Main", "FR_Main"):
+        store.save_trace(
+            session_id=sid,
+            channel_id=ch_id,
+            stage=TraceStage.MMM_EQ,
+            bundle=MeasurementBundle(
+                summary=MeasurementSummary(id=f"m_{ch_id}", title=ch_id),
+                frequency_response=FrequencyResponseData(
+                    frequencies_hz=freqs.tolist(),
+                    magnitude_db=mags.tolist(),
+                    phase_deg=[0.0] * len(freqs),
+                    start_freq_hz=30.0,
+                ),
+            ),
+        )
+
+    with TestClient(app) as client:
+        # 1. Default Auto (cut_only=False): target stays mid-anchored near 74-76 dB (not dragged to 50 dB)
+        res_auto = client.post(
+            f"/api/sessions/{sid}/solve/eq-all",
+            json={"target_curve_id": "flat_studio", "max_bands": 12, "refine_in_place": False},
+        )
+        assert res_auto.status_code == 200
+        auto_data = res_auto.json()
+        assert auto_data["session"]["cut_only"] is False
+        fl_auto = next(r for r in auto_data["results"] if r["channel_id"] == "FL_Main")
+        idx_1k = int(np.argmin(np.abs(np.asarray(fl_auto["frequencies_hz"]) - 1000.0)))
+        assert 72.5 <= fl_auto["target_db"][idx_1k] <= 77.5
+        assert any(b["gain_db"] > 0.5 for b in fl_auto["bands"])
+        assert auto_data["headroom"]["safe"] is False
+        exp_trim = auto_data["headroom"]["recommended_uniform_trim_db"]
+        assert exp_trim < -0.1
+
+        # Equalizer APO export automatically includes Preamp trim to keep max(PEQ + Preamp) <= 0 dBFS
+        apo_txt = client.get(f"/api/sessions/{sid}/export/equalizer-apo").text
+        assert f"Preamp: {exp_trim:+.2f} dB" in apo_txt
+
+        # 2. Manual Target Level offset (-2.0 dB) shifts target downward by ~2 dB
+        res_shift = client.post(
+            f"/api/sessions/{sid}/solve/eq-all",
+            json={
+                "target_curve_id": "flat_studio",
+                "max_bands": 12,
+                "target_level_offset_db": -2.0,
+                "refine_in_place": False,
+            },
+        )
+        assert res_shift.status_code == 200
+        fl_shift = next(r for r in res_shift.json()["results"] if r["channel_id"] == "FL_Main")
+        assert abs((fl_shift["target_db"][idx_1k] - fl_auto["target_db"][idx_1k]) + 2.0) < 0.25
+
+        # 3. Switching to Cut-Only Mode keeps net PEQ <= 0 dB with 0.0 dB preamp needed
+        res_cut = client.post(
+            f"/api/sessions/{sid}/solve/eq-all",
+            json={
+                "target_curve_id": "flat_studio",
+                "max_bands": 12,
+                "target_level_offset_db": None,
+                "cut_only": True,
+                "refine_in_place": False,
+            },
+        )
+        assert res_cut.status_code == 200
+        cut_data = res_cut.json()
+        assert cut_data["session"]["cut_only"] is True
+        assert cut_data["session"]["max_boost_db"] > 0.0
+        assert cut_data["headroom"]["safe"] is True
+        assert cut_data["headroom"]["recommended_uniform_trim_db"] == 0.0
+        for item in cut_data["results"]:
+            assert all(b["gain_db"] <= 0.0 for b in item["bands"])
+            peq_pk, net_pk, _ = evaluate_channel_electrical_peak(item["bands"], channel_gain_db=0.0)
+            assert peq_pk <= 0.05
+            assert net_pk <= 0.05
+        apo_cut = client.get(f"/api/sessions/{sid}/export/equalizer-apo").text
+        assert "Preamp: +0.00 dB" in apo_cut
+
+
+def test_spare_bands_tame_prominent_25db_peak_instead_of_stopping_early() -> None:
+    from backend.acoustic.eq_engine import HARD_MAX_CUT_DB
+
+    freqs = np.geomspace(40.0, 16000.0, 320)
+    # Prominent +25 dB broad/moderate-Q peak centered around 750 Hz on an otherwise 75 dB response
+    mags = 75.0 + 25.0 * np.exp(-0.5 * ((np.log2(freqs / 750.0)) / 0.25) ** 2)
+
+    res = run_unsmoothed_eq_engine(
+        frequencies_hz=freqs.tolist(),
+        magnitude_db=mags.tolist(),
+        target_curve_id="flat_studio",
+        hpf_hz=80.0,
+        lpf_hz=12000.0,
+        max_boost_db=4.5,
+        max_bands=20,
+    )
+
+    assert len(res.bands) <= 20
+    assert all(b.gain_db >= -HARD_MAX_CUT_DB - 0.05 for b in res.bands)
+    cuts_near_750 = [b for b in res.bands if b.gain_db < 0 and 450.0 <= b.freq_hz <= 1250.0]
+    assert len(cuts_near_750) >= 2
+    assert sum(abs(b.gain_db) for b in cuts_near_750) >= 18.0
+    idx_750 = int(np.argmin(np.abs(np.asarray(res.frequencies_hz) - 750.0)))
+    residual_at_peak = res.predicted_db[idx_750] - res.target_db[idx_750]
+    assert residual_at_peak <= 3.5
+
+
+

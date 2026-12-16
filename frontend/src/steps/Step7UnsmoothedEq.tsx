@@ -11,7 +11,6 @@ import {
   TuningSession,
 } from "../api/client";
 import { AcousticChart, AcousticChartPeqOverlay, AcousticChartSeries } from "../components/AcousticChart";
-import { AdvancedSettingsCog } from "../components/AdvancedSettingsCog";
 import { AllHiddenChartPlaceholder, ChannelLegendBar } from "../components/ChannelLegendBar";
 import { ChannelMutePrompt, isFastModeEnabled, MutePromptTarget } from "../components/ChannelMutePrompt";
 import { DetailFlap } from "../components/Disclosure";
@@ -75,6 +74,11 @@ export function Step7UnsmoothedEq({ session, useMock, onSessionUpdate, onNext }:
   const [channelId, setChannelId] = useState(session.channels[0]?.id || "");
   const [maxBoost, setMaxBoost] = useState(session.max_boost_db || 4.5);
   const [maxBands, setMaxBands] = useState<number>(() => defaultMaxPeqBandsForSession(session));
+  const [targetLevelOffsetDb, setTargetLevelOffsetDb] = useState<number | null>(
+    () => session.target_level_offset_db ?? null
+  );
+  const [cutOnly, setCutOnly] = useState<boolean>(() => Boolean(session.cut_only));
+  const [cutOnlyNotice, setCutOnlyNotice] = useState<string | null>(null);
   const [powerAverages, setPowerAverages] = useState<number | "auto">("auto");
   const [eqPassNum, setEqPassNum] = useState<number>(1);
   const [showOppositeDelta, setShowOppositeDelta] = useState(true);
@@ -114,7 +118,11 @@ export function Step7UnsmoothedEq({ session, useMock, onSessionUpdate, onNext }:
   const peqFileRef = useRef<HTMLInputElement | null>(null);
   const solveSeqRef = useRef(0);
   const solvingRef = useRef(false);
-  const queuedBudgetRef = useRef<number | null>(null);
+  const queuedSolveRef = useRef<{
+    maxBands: number;
+    targetLevelOffsetDb: number | null;
+    cutOnly: boolean;
+  } | null>(null);
 
   const loadWorkspaceData = useCallback(async () => {
     try {
@@ -164,7 +172,7 @@ export function Step7UnsmoothedEq({ session, useMock, onSessionUpdate, onNext }:
 
   useEffect(() => {
     solveSeqRef.current += 1;
-    queuedBudgetRef.current = null;
+    queuedSolveRef.current = null;
     setResultsByCh({});
     setPlotsByCh({});
     setMmmCountsByCh({});
@@ -174,7 +182,10 @@ export function Step7UnsmoothedEq({ session, useMock, onSessionUpdate, onNext }:
     setAmbientPlot(null);
     setShowAmbientFloor(false);
     setExportNotice(null);
+    setCutOnlyNotice(null);
     setMaxBands(defaultMaxPeqBandsForSession(session));
+    setTargetLevelOffsetDb(session.target_level_offset_db ?? null);
+    setCutOnly(Boolean(session.cut_only));
     setChannelId((prev) => (session.channels.some((c) => c.id === prev) ? prev : session.channels[0]?.id || ""));
   }, [session.session_id, session.tuning_mode, channelSig]);
 
@@ -342,6 +353,8 @@ export function Step7UnsmoothedEq({ session, useMock, onSessionUpdate, onNext }:
         target_curve_id: session.selected_target_curve_id,
         max_boost_db: maxBoost,
         max_bands: effBudget,
+        target_level_offset_db: targetLevelOffsetDb,
+        cut_only: cutOnly,
         higher_accuracy: powerAverages === "auto" || powerAverages >= 2,
         power_averages: powerAverages === "auto" ? undefined : powerAverages,
         use_weakest_speaker_leveling: true,
@@ -367,10 +380,10 @@ export function Step7UnsmoothedEq({ session, useMock, onSessionUpdate, onNext }:
       }
     } finally {
       solvingRef.current = false;
-      const pending = queuedBudgetRef.current;
+      const pending = queuedSolveRef.current;
       if (pending !== null) {
-        queuedBudgetRef.current = null;
-        void requestBudgetSolve(pending);
+        queuedSolveRef.current = null;
+        void requestEqSolve(pending);
       } else {
         setBusy(false);
       }
@@ -416,8 +429,15 @@ export function Step7UnsmoothedEq({ session, useMock, onSessionUpdate, onNext }:
     api.getPairTargets(session.session_id).then(setPairTargets).catch(() => {});
   };
 
-  const handleSolveAll = async (budgetOverride?: number, refineInPlace = true) => {
+  const handleSolveAll = async (
+    budgetOverride?: number,
+    refineInPlace = true,
+    targetOverride?: number | null,
+    cutOnlyOverride?: boolean
+  ) => {
     const effBudget = budgetOverride ?? maxBands;
+    const effTarget = targetOverride !== undefined ? targetOverride : targetLevelOffsetDb;
+    const effCutOnly = cutOnlyOverride !== undefined ? cutOnlyOverride : cutOnly;
     const seq = ++solveSeqRef.current;
     solvingRef.current = true;
     setBusy(true);
@@ -427,6 +447,8 @@ export function Step7UnsmoothedEq({ session, useMock, onSessionUpdate, onNext }:
         target_curve_id: session.selected_target_curve_id,
         max_boost_db: maxBoost,
         max_bands: effBudget,
+        target_level_offset_db: effTarget,
+        cut_only: effCutOnly,
         higher_accuracy: powerAverages === "auto" || powerAverages >= 2,
         power_averages: powerAverages === "auto" ? undefined : powerAverages,
         use_weakest_speaker_leveling: true,
@@ -440,22 +462,38 @@ export function Step7UnsmoothedEq({ session, useMock, onSessionUpdate, onNext }:
       }
     } finally {
       solvingRef.current = false;
-      const pending = queuedBudgetRef.current;
+      const pending = queuedSolveRef.current;
       if (pending !== null) {
-        queuedBudgetRef.current = null;
-        void requestBudgetSolve(pending);
+        queuedSolveRef.current = null;
+        void requestEqSolve(pending);
       } else {
         setBusy(false);
       }
     }
   };
 
-  const requestBudgetSolve = async (nextBudget: number) => {
-    setMaxBands(nextBudget);
+  const requestEqSolve = async (overrides: {
+    maxBands?: number;
+    targetLevelOffsetDb?: number | null;
+    cutOnly?: boolean;
+  }) => {
+    const nextMaxBands = overrides.maxBands ?? maxBands;
+    const nextTargetOffset =
+      overrides.targetLevelOffsetDb !== undefined ? overrides.targetLevelOffsetDb : targetLevelOffsetDb;
+    const nextCutOnly = overrides.cutOnly !== undefined ? overrides.cutOnly : cutOnly;
+
+    setMaxBands(nextMaxBands);
+    setTargetLevelOffsetDb(nextTargetOffset);
+    setCutOnly(nextCutOnly);
+
     const hasMeasured = session.channels.some((c) => Boolean(plotsByCh[c.id])) || Object.keys(resultsByCh).length > 0;
     if (!hasMeasured) {
       try {
-        const upd = await api.updateSession(session.session_id, { max_peq_bands_per_channel: nextBudget });
+        const upd = await api.updateSession(session.session_id, {
+          max_peq_bands_per_channel: nextMaxBands,
+          target_level_offset_db: nextTargetOffset,
+          cut_only: nextCutOnly,
+        });
         onSessionUpdate(upd);
       } catch {
         // ignore background pref save failure
@@ -463,10 +501,14 @@ export function Step7UnsmoothedEq({ session, useMock, onSessionUpdate, onNext }:
       return;
     }
     if (solvingRef.current) {
-      queuedBudgetRef.current = nextBudget;
+      queuedSolveRef.current = {
+        maxBands: nextMaxBands,
+        targetLevelOffsetDb: nextTargetOffset,
+        cutOnly: nextCutOnly,
+      };
       return;
     }
-    await handleSolveAll(nextBudget, false);
+    await handleSolveAll(nextMaxBands, false, nextTargetOffset, nextCutOnly);
   };
 
   const applyMirrorUpdateToChannel = (res: Awaited<ReturnType<typeof api.applyMirrorDip>>) => {
@@ -660,38 +702,6 @@ export function Step7UnsmoothedEq({ session, useMock, onSessionUpdate, onNext }:
         title={`Unsmoothed-Aware EQ Engine (Pass ${eqPassNum})`}
         subtitle="Keep HPF & LPF ON, click any speaker to inspect its target/measured curve, capture MMM, and solve EQ below."
         stepTitle="Unsmoothed EQ"
-        headerRight={
-          <AdvancedSettingsCog label="Advanced EQ Settings">
-            <label className="field">
-              <span>Max Boost Ceiling (+{maxBoost.toFixed(1)} dB)</span>
-              <input
-                type="range"
-                min="0"
-                max="6"
-                step="0.5"
-                value={maxBoost}
-                onChange={(e) => setMaxBoost(Number(e.target.value))}
-              />
-            </label>
-
-            <label className="field">
-              Measurement Power Averages
-              <select
-                aria-label="Number of measurement power averages"
-                value={powerAverages}
-                onChange={(e) =>
-                  setPowerAverages(e.target.value === "auto" ? "auto" : Number(e.target.value))
-                }
-              >
-                <option value="auto">Auto (Average All Captures · 2+ Recommended)</option>
-                <option value={1}>1 Trace (Single Capture)</option>
-                <option value={2}>2 Traces (Cap at 2)</option>
-                <option value={3}>3 Traces (Cap at 3)</option>
-                <option value={4}>4 Traces (Cap at 4)</option>
-              </select>
-            </label>
-          </AdvancedSettingsCog>
-        }
         tags={[
           {
             label: "Ear-Swirl MMM",
@@ -969,6 +979,7 @@ export function Step7UnsmoothedEq({ session, useMock, onSessionUpdate, onNext }:
         </div>
 
         {/* Solve & Max Bands bar placed BELOW the measurement checklist */}
+        {cutOnlyNotice && <div className="banner info">{cutOnlyNotice}</div>}
         {(() => {
           const activeBudgetRes = (activeCh && resultsByCh[activeCh.id]) || result;
           return (
@@ -983,12 +994,53 @@ export function Step7UnsmoothedEq({ session, useMock, onSessionUpdate, onNext }:
               rmsAfterDb={activeBudgetRes?.rms_after_db ?? null}
               canSimplify={Object.keys(resultsByCh).length > 0 || measuredCount > 0}
               busy={busy}
+              targetLevelOffsetDb={targetLevelOffsetDb}
+              cutOnly={cutOnly}
               onSelectBudget={(nextBudget) => {
-                void requestBudgetSolve(nextBudget);
+                void requestEqSolve({ maxBands: nextBudget });
               }}
               onSimplify={(nextBudget) => {
-                void requestBudgetSolve(nextBudget);
+                void requestEqSolve({ maxBands: nextBudget });
               }}
+              onChangeTargetLevel={(nextOffset) => {
+                void requestEqSolve({ targetLevelOffsetDb: nextOffset });
+              }}
+              onToggleCutOnly={(nextCutOnly) => {
+                setCutOnlyNotice(null);
+                void requestEqSolve({ cutOnly: nextCutOnly });
+              }}
+              extraSettings={
+                <>
+                  <label className="field">
+                    <span>Max Boost Ceiling (+{maxBoost.toFixed(1)} dB)</span>
+                    <input
+                      type="range"
+                      min="0"
+                      max="6"
+                      step="0.5"
+                      value={maxBoost}
+                      disabled={cutOnly}
+                      onChange={(e) => setMaxBoost(Number(e.target.value))}
+                    />
+                  </label>
+                  <label className="field">
+                    Measurement Power Averages
+                    <select
+                      aria-label="Number of measurement power averages"
+                      value={powerAverages}
+                      onChange={(e) =>
+                        setPowerAverages(e.target.value === "auto" ? "auto" : Number(e.target.value))
+                      }
+                    >
+                      <option value="auto">Auto (Average All Captures · 2+ Recommended)</option>
+                      <option value={1}>1 Trace (Single Capture)</option>
+                      <option value={2}>2 Traces (Cap at 2)</option>
+                      <option value={3}>3 Traces (Cap at 3)</option>
+                      <option value={4}>4 Traces (Cap at 4)</option>
+                    </select>
+                  </label>
+                </>
+              }
             />
           );
         })()}
@@ -1043,13 +1095,6 @@ export function Step7UnsmoothedEq({ session, useMock, onSessionUpdate, onNext }:
             </button>
           </div>
         ))}
-
-        <HeadroomBar
-          sessionId={session.session_id}
-          headroom={headroom}
-          onHeadroomUpdate={setHeadroom}
-          onSessionUpdate={onSessionUpdate}
-        />
 
         {/* Interactive Multi-Speaker / Per-Speaker Graph */}
         {(result || preSolveChart || Object.keys(plotsByCh).length > 0) && activeCh && (() => {
@@ -1363,6 +1408,13 @@ export function Step7UnsmoothedEq({ session, useMock, onSessionUpdate, onNext }:
                 />
               ) : null}
 
+              <HeadroomBar
+                sessionId={session.session_id}
+                headroom={headroom}
+                onHeadroomUpdate={setHeadroom}
+                onSessionUpdate={onSessionUpdate}
+              />
+
               {cardResult && (
                 <>
                   <DetailFlap
@@ -1400,17 +1452,50 @@ export function Step7UnsmoothedEq({ session, useMock, onSessionUpdate, onNext }:
                     </div>
                   </DetailFlap>
 
-                  <ManualDspCard
-                    card={cardResult.dsp_card}
-                    channelTabs={solvedDspTabs}
-                    activeChannelId={cardResult.channel_id}
-                    onSelectChannel={(cid) => setChannelId(cid)}
-                  />
+                  {(() => {
+                    const hrCh = headroom?.channels.find((c) => c.channel_id === cardResult.channel_id);
+                    const chPeqPeak =
+                      hrCh?.peq_peak_db ?? cardResult.bands.reduce((mx, b) => Math.max(mx, b.gain_db), 0);
+                    const reqPreamp =
+                      headroom && !headroom.safe && headroom.recommended_uniform_trim_db < -0.1
+                        ? Math.round(((hrCh?.channel_gain_db ?? 0) + headroom.recommended_uniform_trim_db) * 10) / 10
+                        : hrCh && hrCh.net_peak_db > 0.1
+                        ? -Math.ceil(hrCh.net_peak_db * 10) / 10
+                        : hrCh && hrCh.channel_gain_db < -0.05 && chPeqPeak > 0.1
+                        ? hrCh.channel_gain_db
+                        : null;
+                    return (
+                      <ManualDspCard
+                        card={cardResult.dsp_card}
+                        channelTabs={solvedDspTabs}
+                        activeChannelId={cardResult.channel_id}
+                        onSelectChannel={(cid) => setChannelId(cid)}
+                        requiredPreampDb={reqPreamp}
+                        peqPeakDb={chPeqPeak}
+                        cutOnly={cutOnly}
+                        onSwitchToCutOnly={() => {
+                          setCutOnlyNotice(
+                            "Switched to Cut-Only Mode (<= 0 dB) and re-solved all speakers so no preamp or level trim is required."
+                          );
+                          void requestEqSolve({ cutOnly: true });
+                        }}
+                      />
+                    );
+                  })()}
                 </>
               )}
             </div>
           );
         })()}
+
+        {!(result || preSolveChart || Object.keys(plotsByCh).length > 0) && (
+          <HeadroomBar
+            sessionId={session.session_id}
+            headroom={headroom}
+            onHeadroomUpdate={setHeadroom}
+            onSessionUpdate={onSessionUpdate}
+          />
+        )}
 
         <div className="step-footer">
           <div className="step-footer-actions">

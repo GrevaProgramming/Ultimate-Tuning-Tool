@@ -949,6 +949,9 @@ async def apply_system_headroom_trim(request: Request, session_id: str) -> Apply
     if trim < 0.0:
         for ch in session.channels:
             ch.dsp_state.gain_db = max(-24.0, round(ch.dsp_state.gain_db + trim, 2))
+        session.applied_headroom_trim_db = round(
+            float(getattr(session, "applied_headroom_trim_db", 0.0)) + trim, 2
+        )
         session.change_log.append(
             {
                 "timestamp": datetime.now(timezone.utc).isoformat(),
@@ -964,9 +967,9 @@ async def apply_system_headroom_trim(request: Request, session_id: str) -> Apply
             id=f"trim_{ch.id}",
             channel_id=ch.id,
             channel_label=ch.label,
-            setting="Output Gain Trim",
+            setting="Total Channel Gain",
             value=f"{ch.dsp_state.gain_db:+.1f} dB",
-            notes="Uniformly shifted to keep PEQ+gain <= 0.0 dBFS" if trim < 0.0 else "Already <= 0.0 dBFS",
+            notes="Total DSP gain (includes level-matching & uniform trim)" if trim < 0.0 else "Already <= 0.0 dBFS",
         )
         for ch in session.channels
     ]
@@ -974,8 +977,8 @@ async def apply_system_headroom_trim(request: Request, session_id: str) -> Apply
         f"{r.channel_label}\t{r.setting}\t{r.value}\t{r.notes}" for r in rows
     ]
     card = DspInstructionCard(
-        title="Manual DSP: Zero-Clip Output Gain Trims (0 dBFS Safe)",
-        subtitle="Enter these uniform channel gain trims in your DSP so basslines & sine peaks never clip.",
+        title="Manual DSP: Total Channel Output Gains (0 dBFS Safe)",
+        subtitle="Set each channel's total output gain in your DSP to these exact values (includes level-matching & any uniform headroom trim — do not subtract again).",
         mode=session.dsp_mode.value,
         warning_banner=(
             f"Applied {trim:+.1f} dB uniformly to all {len(session.channels)} channels (L/R balance preserved)."

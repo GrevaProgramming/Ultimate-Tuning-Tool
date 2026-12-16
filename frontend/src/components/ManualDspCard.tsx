@@ -13,12 +13,26 @@ interface Props {
   channelTabs?: ManualDspChannelTab[];
   activeChannelId?: string;
   onSelectChannel?: (channelId: string) => void;
+  requiredPreampDb?: number | null;
+  peqPeakDb?: number | null;
+  cutOnly?: boolean;
+  onSwitchToCutOnly?: () => void;
 }
 
-export function ManualDspCard({ card, channelTabs, activeChannelId, onSelectChannel }: Props) {
+export function ManualDspCard({
+  card,
+  channelTabs,
+  activeChannelId,
+  onSelectChannel,
+  requiredPreampDb,
+  peqPeakDb,
+  cutOnly = false,
+  onSwitchToCutOnly,
+}: Props) {
   const captionId = useId();
   const [checked, setChecked] = useState<Record<string, boolean>>({});
   const [copied, setCopied] = useState(false);
+  const [showPreampInfo, setShowPreampInfo] = useState(false);
 
   const handleCopy = async () => {
     try {
@@ -126,6 +140,11 @@ export function ManualDspCard({ card, channelTabs, activeChannelId, onSelectChan
                 {card.budget_summary}
               </span>
             )}
+            {cutOnly && (requiredPreampDb == null || requiredPreampDb >= -0.1) && (
+              <span className="badge ok" style={{ fontSize: "0.72rem" }}>
+                0.0 dB Preamp Required
+              </span>
+            )}
           </div>
           <div className="muted" style={{ fontSize: "0.82rem" }}>
             {card.subtitle}
@@ -135,6 +154,54 @@ export function ManualDspCard({ card, channelTabs, activeChannelId, onSelectChan
           {copied ? "Copied" : "Copy Table"}
         </button>
       </div>
+
+      {requiredPreampDb != null && requiredPreampDb < -0.1 && (
+        <div
+          className="banner warn"
+          style={{ marginTop: "0.6rem", flexDirection: "column", alignItems: "stretch", gap: "0.4rem" }}
+        >
+          <div className="row" style={{ justifyContent: "space-between", flexWrap: "wrap", gap: "0.45rem" }}>
+            <span>
+              <strong>Preamp / Level Trim:</strong>{" "}
+              <code className="mono">{requiredPreampDb.toFixed(1)} dB</code>{" "}
+              <span className="muted" style={{ fontSize: "0.8rem" }}>
+                (set Preamp, Master Gain, or Channel Trim to prevent 0 dBFS clipping)
+              </span>
+            </span>
+            <div className="row" style={{ gap: "0.35rem", flexWrap: "wrap" }}>
+              <button
+                type="button"
+                className="btn sm"
+                aria-expanded={showPreampInfo}
+                onClick={() => setShowPreampInfo((v) => !v)}
+              >
+                What is this?
+              </button>
+              {onSwitchToCutOnly && (
+                <button
+                  type="button"
+                  className="btn sm"
+                  title="No preamp or level trim control in your EQ app? Switch to Cut-Only Mode (<= 0 dB) so 0 dB trim is needed."
+                  onClick={onSwitchToCutOnly}
+                >
+                  I don&apos;t see this
+                </button>
+              )}
+            </div>
+          </div>
+          {showPreampInfo && (
+            <div style={{ fontSize: "0.8rem", color: "#e5ebf5", lineHeight: 1.4 }}>
+              Positive EQ boosts (up to{" "}
+              <code className="mono">+{(peqPeakDb ?? Math.abs(requiredPreampDb)).toFixed(1)} dB</code>) can drive loud
+              musical peaks past <strong>0 dBFS</strong> (digital clipping). Lowering your EQ{" "}
+              <strong>Preamp</strong>, DSP Master Gain, or Channel Level by{" "}
+              <code className="mono">{requiredPreampDb.toFixed(1)} dB</code> keeps full loudness without clipping. If
+              your EQ has no preamp/trim control, click <strong>I don&apos;t see this</strong> to switch to{" "}
+              <strong>Cut-Only Mode (&le; 0 dB)</strong>.
+            </div>
+          )}
+        </div>
+      )}
 
       {card.warning_banner && (
         <div className="banner warn" style={{ marginTop: "0.65rem" }}>

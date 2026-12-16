@@ -217,7 +217,7 @@ class RewAutoInstaller:
                 timeout=300.0,
                 follow_redirects=True,
                 transport=transport,
-                headers={"User-Agent": "UTT/1.6.0"},
+                headers={"User-Agent": "UTT/1.6.1"},
             ) as client:
                 async with client.stream("GET", VERIFIED_REW_INSTALLER_URL) as resp:
                     resp.raise_for_status()

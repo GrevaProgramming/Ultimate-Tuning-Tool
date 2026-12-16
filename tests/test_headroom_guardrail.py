@@ -10,8 +10,13 @@ import pytest
 from backend.acoustic.eq_engine import compute_system_headroom_plan, evaluate_channel_electrical_peak
 from backend.app import create_app
 from backend.config import AppConfig
-from backend.dsp_targets.exporter import format_full_car_tuning_sheet, format_rew_generic_peq_txt
-from backend.session.models import ChannelConfig, DriverType, DspChannelState, SpeakerSide
+from backend.dsp_targets.exporter import (
+    format_equalizer_apo_session_txt,
+    format_equalizer_apo_txt,
+    format_full_car_tuning_sheet,
+    format_rew_generic_peq_txt,
+)
+from backend.session.models import ChannelConfig, DriverType, DspChannelState, SpeakerSide, TraceStage, TuningMode
 
 
 def test_overlapping_peq_boosts_detected_and_system_plan_computes_trim() -> None:
@@ -108,3 +113,227 @@ def test_exporter_includes_channel_gain_and_headroom_risk_in_sheet() -> None:
     )
     txt = format_rew_generic_peq_txt(ch, [{"freq_hz": 45.0, "gain_db": -3.0, "q": 2.0}], session_name="Sub Test")
     assert "Channel Gain: -2.5 dB" in txt
+
+
+def test_equalizer_apo_no_double_trim_and_eq_only_resets_stale_trim(monkeypatch, tmp_path: Path) -> None:
+    import numpy as np
+
+    from backend.rew_bridge.models import FrequencyResponseData, MeasurementBundle, MeasurementSummary
+    from backend.session.store import SessionStore
+
+    monkeypatch.setenv("REW_CAR_TUNER_DATA_DIR", str(tmp_path / "RewCarTuner"))
+    store = SessionStore(
+        db_path=tmp_path / "RewCarTuner" / "sessions.db",
+        projects_dir=tmp_path / "RewCarTuner" / "projects",
+    )
+    app = create_app(AppConfig())
+    app.state.store = store
+    sess = store.create_session("EqOnlyTrimReset", "Desk", topology_preset="stereo_2_0")
+    sid = sess.session_id
+    sess.tuning_mode = TuningMode.EQ_ONLY
+    sess.selected_target_curve_id = "flat_studio"
+    store.save_session(sess)
+
+    freqs = np.geomspace(30.0, 18000.0, 320)
+    mags = (
+        75.0
+        - 5.0 * np.exp(-0.5 * ((np.log2(freqs / 260.0)) / 0.40) ** 2)
+        + 5.0 * np.exp(-0.5 * ((np.log2(freqs / 1400.0)) / 0.35) ** 2)
+    )
+    for ch_id in ("FL_Main", "FR_Main"):
+        store.save_trace(
+            session_id=sid,
+            channel_id=ch_id,
+            stage=TraceStage.MMM_EQ,
+            bundle=MeasurementBundle(
+                summary=MeasurementSummary(id=f"m_{ch_id}", title=ch_id),
+                frequency_response=FrequencyResponseData(
+                    frequencies_hz=freqs.tolist(),
+                    magnitude_db=mags.tolist(),
+                    phase_deg=[0.0] * len(freqs),
+                    start_freq_hz=30.0,
+                ),
+            ),
+        )
+
+    with TestClient(app) as client:
+        # 1. Solve boost + cut EQ and apply uniform trim -> persisted channel gain_db offsets peak
+        res_solve = client.post(
+            f"/api/sessions/{sid}/solve/eq-all",
+            json={"target_curve_id": "flat_studio", "max_bands": 12, "refine_in_place": False},
+        )
+        assert res_solve.status_code == 200
+        pre_hr = res_solve.json()["headroom"]
+        assert pre_hr["safe"] is False
+
+        applied = client.post(f"/api/sessions/{sid}/headroom/apply-trim").json()
+        expected_trim = applied["applied_trim_db"]
+        assert expected_trim < -0.5
+        assert applied["headroom"]["safe"] is True
+        assert applied["dsp_card"]["title"] == "Manual DSP: Total Channel Output Gains (0 dBFS Safe)"
+        assert all(r["setting"] == "Total Channel Gain" for r in applied["dsp_card"]["rows"])
+
+        # Simulate persisted -4.9 dB gain check + Equalizer APO export never double-applies trim
+        reloaded = store.get_session(sid)
+        assert reloaded is not None
+        single_apo = format_equalizer_apo_txt(
+            reloaded.channels[0],
+            reloaded.peq_bands_by_channel["FL_Main"],
+            session_name=reloaded.name,
+        )
+        combined_apo = format_equalizer_apo_session_txt(reloaded)
+        assert f"Preamp: {expected_trim:+.2f} dB" in single_apo
+        assert f"Preamp: {expected_trim:+.2f} dB" in combined_apo
+        assert f"Preamp: {(expected_trim * 2):+.2f} dB" not in combined_apo
+
+        # 2. Switching to cut_only=True in EQ Only Mode resets stale gain_db back to 0.0 dB
+        res_cut = client.post(
+            f"/api/sessions/{sid}/solve/eq-all",
+            json={
+                "target_curve_id": "flat_studio",
+                "max_bands": 12,
+                "cut_only": True,
+                "refine_in_place": False,
+            },
+        )
+        assert res_cut.status_code == 200
+        cut_body = res_cut.json()
+        assert cut_body["headroom"]["safe"] is True
+        for ch_dto in cut_body["session"]["channels"]:
+            assert ch_dto["dsp_state"]["gain_db"] == pytest.approx(0.0, abs=0.01)
+        assert cut_body["session"]["applied_headroom_trim_db"] == pytest.approx(0.0, abs=0.01)
+
+        cut_apo = client.get(f"/api/sessions/{sid}/export/equalizer-apo").text
+        assert "Preamp: +0.00 dB" in cut_apo
+
+
+def test_normal_mode_cut_only_unwinds_uniform_trim_preserving_level_match(
+    monkeypatch, tmp_path: Path
+) -> None:
+    import numpy as np
+
+    from backend.rew_bridge.models import FrequencyResponseData, MeasurementBundle, MeasurementSummary
+    from backend.session.store import SessionStore
+
+    monkeypatch.setenv("REW_CAR_TUNER_DATA_DIR", str(tmp_path / "RewCarTuner"))
+    store = SessionStore(
+        db_path=tmp_path / "RewCarTuner" / "sessions.db",
+        projects_dir=tmp_path / "RewCarTuner" / "projects",
+    )
+    app = create_app(AppConfig())
+    app.state.store = store
+    sess = store.create_session("NormalTrimUnwind", "Car", topology_preset="2way_front")
+    sid = sess.session_id
+
+    freqs = np.geomspace(40.0, 18000.0, 320)
+    mags = (
+        75.0
+        - 5.0 * np.exp(-0.5 * ((np.log2(freqs / 400.0)) / 0.40) ** 2)
+        + 4.0 * np.exp(-0.5 * ((np.log2(freqs / 2500.0)) / 0.35) ** 2)
+    )
+    for ch in sess.channels:
+        store.save_trace(
+            session_id=sid,
+            channel_id=ch.id,
+            stage=TraceStage.MMM_EQ,
+            bundle=MeasurementBundle(
+                summary=MeasurementSummary(id=f"m_{ch.id}", title=ch.id),
+                frequency_response=FrequencyResponseData(
+                    frequencies_hz=freqs.tolist(),
+                    magnitude_db=mags.tolist(),
+                    phase_deg=[0.0] * len(freqs),
+                    start_freq_hz=40.0,
+                ),
+            ),
+        )
+
+    with TestClient(app) as client:
+        # Simulate Step 4 relative level matching (FL=0.0 dB, FR=-1.5 dB)
+        client.patch(f"/api/sessions/{sid}/channels/FL_Midbass/dsp", json={"gain_db": 0.0})
+        client.patch(f"/api/sessions/{sid}/channels/FR_Midbass/dsp", json={"gain_db": -1.5})
+
+        res_eq = client.post(
+            f"/api/sessions/{sid}/solve/eq-all",
+            json={"target_curve_id": "flat_studio", "max_bands": 10, "refine_in_place": False},
+        )
+        assert res_eq.status_code == 200
+        applied = client.post(f"/api/sessions/{sid}/headroom/apply-trim").json()
+        uniform_trim = applied["applied_trim_db"]
+        assert uniform_trim < -0.5
+
+        # Enabling cut_only=True unwinds ONLY the uniform trim, keeping FL=0.0 and FR=-1.5 dB
+        res_cut = client.post(
+            f"/api/sessions/{sid}/solve/eq-all",
+            json={
+                "target_curve_id": "flat_studio",
+                "max_bands": 10,
+                "cut_only": True,
+                "refine_in_place": False,
+            },
+        )
+        assert res_cut.status_code == 200
+        chs = {c["id"]: c["dsp_state"]["gain_db"] for c in res_cut.json()["session"]["channels"]}
+        assert chs["FL_Midbass"] == pytest.approx(0.0, abs=0.05)
+        assert chs["FR_Midbass"] == pytest.approx(-1.5, abs=0.05)
+        assert res_cut.json()["session"]["applied_headroom_trim_db"] == pytest.approx(0.0, abs=0.01)
+
+
+def test_mode_snapshots_isolate_applied_headroom_trim_across_modes(
+    monkeypatch, tmp_path: Path
+) -> None:
+    import numpy as np
+
+    from backend.rew_bridge.models import FrequencyResponseData, MeasurementBundle, MeasurementSummary
+    from backend.session.store import SessionStore
+
+    monkeypatch.setenv("REW_CAR_TUNER_DATA_DIR", str(tmp_path / "RewCarTuner"))
+    store = SessionStore(
+        db_path=tmp_path / "RewCarTuner" / "sessions.db",
+        projects_dir=tmp_path / "RewCarTuner" / "projects",
+    )
+    app = create_app(AppConfig())
+    app.state.store = store
+    sess = store.create_session("SnapshotTrimTest", "Car", topology_preset="2way_front")
+    sid = sess.session_id
+
+    freqs = np.geomspace(40.0, 18000.0, 200)
+    mags = 75.0 - 4.0 * np.exp(-0.5 * ((np.log2(freqs / 400.0)) / 0.40) ** 2)
+    for ch in sess.channels:
+        store.save_trace(
+            session_id=sid,
+            channel_id=ch.id,
+            stage=TraceStage.MMM_EQ,
+            bundle=MeasurementBundle(
+                summary=MeasurementSummary(id=f"m_{ch.id}", title=ch.id),
+                frequency_response=FrequencyResponseData(
+                    frequencies_hz=freqs.tolist(),
+                    magnitude_db=mags.tolist(),
+                    phase_deg=[0.0] * len(freqs),
+                    start_freq_hz=40.0,
+                ),
+            ),
+        )
+
+    with TestClient(app) as client:
+        client.patch(f"/api/sessions/{sid}/channels/FL_Midbass/dsp", json={"gain_db": 0.0})
+        client.patch(f"/api/sessions/{sid}/channels/FR_Midbass/dsp", json={"gain_db": -1.0})
+        res_eq = client.post(
+            f"/api/sessions/{sid}/solve/eq-all",
+            json={"target_curve_id": "flat_studio", "max_bands": 10, "refine_in_place": False},
+        )
+        assert res_eq.status_code == 200
+        applied = client.post(f"/api/sessions/{sid}/headroom/apply-trim").json()
+        trim_val = applied["applied_trim_db"]
+        assert trim_val < -0.5
+
+        # Switch Normal -> EQ Only: resets applied_headroom_trim_db cleanly without leaking Normal's trim
+        to_eq = client.patch(f"/api/sessions/{sid}", json={"tuning_mode": "eq_only"}).json()
+        assert to_eq["applied_headroom_trim_db"] == pytest.approx(0.0, abs=0.01)
+        assert all(c["dsp_state"]["gain_db"] == pytest.approx(0.0, abs=0.01) for c in to_eq["channels"])
+
+        # Switch EQ Only -> Normal (fresh): restores Normal's applied_headroom_trim_db and channel gains
+        back_normal = client.patch(f"/api/sessions/{sid}", json={"tuning_mode": "fresh"}).json()
+        assert back_normal["applied_headroom_trim_db"] == pytest.approx(trim_val, abs=0.01)
+        chs = {c["id"]: c["dsp_state"]["gain_db"] for c in back_normal["channels"]}
+        assert chs["FL_Midbass"] == pytest.approx(trim_val, abs=0.05)
+        assert chs["FR_Midbass"] == pytest.approx(-1.0 + trim_val, abs=0.05)

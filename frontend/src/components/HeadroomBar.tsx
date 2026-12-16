@@ -1,7 +1,72 @@
 import { useState } from "react";
-import { api, DspInstructionCard, SystemHeadroomPlan, TuningSession } from "../api/client";
+import { api, DspInstructionCard, DspInstructionRow, SystemHeadroomPlan, TuningSession } from "../api/client";
 import { InfoTip } from "./Disclosure";
 import { ManualDspCard } from "./ManualDspCard";
+
+function formatSignedDb(val: number): string {
+  const fixed = Math.abs(val) < 0.05 ? 0 : val;
+  return `${fixed >= 0 ? "+" : ""}${fixed.toFixed(1)} dB`;
+}
+
+function buildTrimCardFromHeadroom(headroom: SystemHeadroomPlan): DspInstructionCard | null {
+  if (!headroom.channels || headroom.channels.length === 0) return null;
+  const hasNonZeroGain = headroom.channels.some((c) => Math.abs(c.channel_gain_db) >= 0.05);
+  const needsTrim = !headroom.safe && headroom.recommended_uniform_trim_db < -0.05;
+  if (!hasNonZeroGain && !needsTrim) return null;
+
+  let rows: DspInstructionRow[];
+  let title: string;
+  let subtitle: string;
+
+  if (needsTrim) {
+    title = "Manual DSP: Recommended Total Channel Gains (0 dBFS Protection)";
+    subtitle =
+      "Set each channel's total output gain in your DSP to these exact values (includes level-matching & uniform headroom trim — do not subtract again).";
+    rows = headroom.channels.map((ch) => {
+      const targetGain = Math.max(-24, Math.round((ch.channel_gain_db + headroom.recommended_uniform_trim_db) * 10) / 10);
+      const notes =
+        Math.abs(ch.channel_gain_db) >= 0.05
+          ? `Was ${formatSignedDb(ch.channel_gain_db)} -> set total to ${formatSignedDb(targetGain)} (${headroom.recommended_uniform_trim_db.toFixed(1)} dB uniform trim; PEQ peak ${formatSignedDb(ch.peq_peak_db)})`
+          : `Set total gain to ${formatSignedDb(targetGain)} (PEQ peak ${formatSignedDb(ch.peq_peak_db)})`;
+      return {
+        id: `trim_${ch.channel_id}`,
+        channel_id: ch.channel_id,
+        channel_label: ch.channel_label,
+        setting: "Total Channel Gain",
+        value: formatSignedDb(targetGain),
+        notes,
+        confirmed: false,
+      };
+    });
+  } else {
+    title = "Manual DSP: Total Channel Output Gains (0 dBFS Safe)";
+    subtitle =
+      "Set each channel's total output gain in your DSP to these exact values (includes level-matching & any uniform headroom trim — do not subtract again).";
+    rows = headroom.channels.map((ch) => ({
+      id: `trim_${ch.channel_id}`,
+      channel_id: ch.channel_id,
+      channel_label: ch.channel_label,
+      setting: "Total Channel Gain",
+      value: formatSignedDb(ch.channel_gain_db),
+      notes: `Total DSP gain · PEQ peak ${formatSignedDb(ch.peq_peak_db)} · Net ${ch.net_peak_db >= 0 ? "+" : ""}${ch.net_peak_db.toFixed(1)} dBFS`,
+      confirmed: false,
+    }));
+  }
+
+  const copyLines = [
+    "Channel\tSetting\tValue\tNotes",
+    ...rows.map((r) => `${r.channel_label}\t${r.setting}\t${r.value}\t${r.notes}`),
+  ];
+
+  return {
+    title,
+    subtitle,
+    mode: "manual",
+    warning_banner: null,
+    rows,
+    copy_text: copyLines.join("\n"),
+  };
+}
 
 interface Props {
   sessionId: string;
@@ -16,6 +81,10 @@ export function HeadroomBar({ sessionId, headroom, onHeadroomUpdate, onSessionUp
   const [err, setErr] = useState<string | null>(null);
 
   if (!headroom) return null;
+
+  const effectiveTrimCard = headroom.safe
+    ? trimCard ?? buildTrimCardFromHeadroom(headroom)
+    : buildTrimCardFromHeadroom(headroom);
 
   const handleApplyTrim = async () => {
     setBusy(true);
@@ -77,7 +146,7 @@ export function HeadroomBar({ sessionId, headroom, onHeadroomUpdate, onSessionUp
       )}
 
       {err && <div className="banner danger">{err}</div>}
-      {trimCard && <ManualDspCard card={trimCard} />}
+      {effectiveTrimCard && <ManualDspCard card={effectiveTrimCard} />}
     </div>
   );
 }

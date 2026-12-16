@@ -124,6 +124,8 @@ class UpdateSessionRequest(BaseModel):
     eq_only_submode: Optional[str] = None
     iterate_eq_strategy: Optional[str] = None
     max_peq_bands_per_channel: Optional[int] = Field(default=None, ge=1, le=31)
+    target_level_offset_db: Optional[float] = Field(default=None, ge=-15.0, le=15.0)
+    cut_only: Optional[bool] = None
     notes: Optional[str] = None
 
 
@@ -1122,6 +1124,9 @@ async def update_session(
                     k: list(v) for k, v in session.peq_applied_during_trace_by_channel.items()
                 },
                 "max_peq_bands_per_channel": session.max_peq_bands_per_channel,
+                "applied_headroom_trim_db": session.applied_headroom_trim_db,
+                "cut_only": session.cut_only,
+                "target_level_offset_db": session.target_level_offset_db,
                 "selected_target_curve_id": session.selected_target_curve_id,
                 "current_step": session.current_step,
                 "completed_steps": list(session.completed_steps),
@@ -1141,6 +1146,9 @@ async def update_session(
                     str(k): list(v) for k, v in (restored.get("peq_applied_during_trace_by_channel") or {}).items()
                 }
                 session.max_peq_bands_per_channel = restored.get("max_peq_bands_per_channel")
+                session.applied_headroom_trim_db = float(restored.get("applied_headroom_trim_db") or 0.0)
+                session.cut_only = bool(restored.get("cut_only", False))
+                session.target_level_offset_db = restored.get("target_level_offset_db")
                 if restored.get("selected_target_curve_id"):
                     session.selected_target_curve_id = str(restored["selected_target_curve_id"])
                 if payload.current_step is None and restored.get("current_step") is not None:
@@ -1153,6 +1161,9 @@ async def update_session(
                 session.topology_preset = "stereo_2_0"
                 session.channels = build_topology_channels("stereo_2_0")
                 session.peq_bands_by_channel = {}
+                session.applied_headroom_trim_db = 0.0
+                session.cut_only = False
+                session.target_level_offset_db = None
                 session.selected_target_curve_id = "flat_studio"
                 if payload.current_step is None:
                     session.current_step = 0
@@ -1163,6 +1174,9 @@ async def update_session(
                 session.topology_preset = "2way_front_sub"
                 session.channels = build_topology_channels("2way_front_sub")
                 session.peq_bands_by_channel = {}
+                session.applied_headroom_trim_db = 0.0
+                session.cut_only = False
+                session.target_level_offset_db = None
                 session.selected_target_curve_id = "audiofrog_wehmeyer"
                 if payload.current_step is None:
                     session.current_step = 0
@@ -1208,6 +1222,14 @@ async def update_session(
         session.notes = payload.notes
     if payload.max_peq_bands_per_channel is not None:
         session.max_peq_bands_per_channel = int(payload.max_peq_bands_per_channel)
+    if "target_level_offset_db" in payload.model_fields_set:
+        session.target_level_offset_db = (
+            None
+            if payload.target_level_offset_db is None
+            else round(float(payload.target_level_offset_db), 2)
+        )
+    if payload.cut_only is not None:
+        session.cut_only = bool(payload.cut_only)
     return store.save_session(session)
 
 

@@ -15,6 +15,7 @@ if TYPE_CHECKING:
     from backend.session.models import ChannelConfig
 
 HARD_MAX_BOOST_DB = 6.0
+HARD_MAX_CUT_DB = 12.0
 
 
 @dataclass(slots=True)
@@ -206,8 +207,9 @@ def compute_weakest_speaker_target_shift(
     target_curve_id: str,
     max_boost_db: float = 4.5,
     custom_target_curve: Optional[dict[str, Any]] = None,
+    center_anchor: bool = False,
 ) -> Optional[WeakestSpeakerTargetPlan]:
-    """Shift system target level downward to anchor on the weakest channel (avoiding boost clipping)."""
+    """Shift system target level downward to anchor on the weakest channel (or mid-anchor in EQ Only)."""
     if not channel_specs:
         return None
 
@@ -226,6 +228,12 @@ def compute_weakest_speaker_target_shift(
         hi = min(20000.0, float(rf[-1]), float(lpf_hz or 16000.0))
         if hi <= lo * 1.15:
             lo, hi = max(20.0, float(rf[0])), min(20000.0, float(rf[-1]))
+        # For full-range channels (e.g. EQ Only 2.0 mains), anchor around usable mid/passband
+        # [80 Hz, 12 kHz] so sub-bass or extreme-HF roll-off doesn't drag the target down.
+        is_full_range = (hpf_hz is None or hpf_hz <= 40.0) and (lpf_hz is None or lpf_hz >= 14000.0)
+        if is_full_range and hi > 200.0 and lo < 8000.0:
+            lo = max(lo, 80.0)
+            hi = min(hi, 12000.0)
         grid = np.geomspace(lo, hi, 96)
         raw_interp = np.interp(grid, rf, rm)
         smooth = fractional_octave_smooth(grid, raw_interp, 1.0 / 3.0)
@@ -233,7 +241,7 @@ def compute_weakest_speaker_target_shift(
             evaluate_target_curve(target_curve_id, grid.tolist(), custom_curve=custom_target_curve),
             dtype=np.float64,
         )
-        # Exclude narrow cancellation notches so single-driver nulls don't drag the car's target anchor down
+        # Exclude narrow cancellation notches so single-driver nulls don't drag the target anchor down
         valid_mask = (raw_interp - smooth) > -4.5
         if int(np.sum(valid_mask)) < 16:
             valid_mask = np.ones_like(grid, dtype=bool)
@@ -241,16 +249,22 @@ def compute_weakest_speaker_target_shift(
         med_offset = float(np.median(diff))
         p30_offset = float(np.percentile(diff, 30)) + min(float(max_boost_db), 3.0) * 0.35
         per_channel_median[ch_id] = round(med_offset, 2)
-        per_channel_ceiling[ch_id] = round(min(med_offset, p30_offset), 2)
+        per_channel_ceiling[ch_id] = round(med_offset if center_anchor else min(med_offset, p30_offset), 2)
         labels[ch_id] = ch_label
 
     if not per_channel_median:
         return None
 
     limiting_id = min(per_channel_ceiling, key=lambda k: per_channel_ceiling[k])
-    system_offset = per_channel_median[limiting_id]
     median_offset = float(np.median(list(per_channel_median.values())))
-    shift_down = max(0.0, median_offset - system_offset)
+    if center_anchor:
+        # In EQ Only Mode, keep stereo/multi-speaker targets mid-anchored in the usable passband
+        # (assuming boost+cut with Preamp/Trim compensation or user Cut-Only toggle).
+        system_offset = median_offset
+        shift_down = 0.0
+    else:
+        system_offset = per_channel_median[limiting_id]
+        shift_down = max(0.0, median_offset - system_offset)
 
     return WeakestSpeakerTargetPlan(
         limiting_channel_id=limiting_id,
@@ -385,7 +399,7 @@ def _detect_nulls_and_spikes(
                 right_idx += 1
             bw_oct = max(0.08, float(np.log2(grid[right_idx] / max(grid[left_idx], 1.0))))
             q_val = float(np.clip(round(1.414 / bw_oct, 1), 4.0, 10.0))
-            cut_db = round(-min(10.0, prom * 0.85), 1)
+            cut_db = round(-min(HARD_MAX_CUT_DB, prom * 0.85), 1)
             spikes.append(
                 ReflectionSpikeMarker(
                     freq_hz=round(f, 1),
@@ -547,8 +561,11 @@ def _merge_nearby_bands(
                 tot_w = max(w1 + w2, 1e-6)
                 new_fc = round((prev.freq_hz * w1 + cur.freq_hz * w2) / tot_w, 1)
                 skirt = _crossover_skirt_scale(new_fc, lo_band, hi_band) or 1.0
+                # Never collapse two stacked deep cuts into one clipped filter
+                if prev.gain_db < 0 and (prev.gain_db + cur.gain_db) < (-HARD_MAX_CUT_DB * skirt - 0.1):
+                    continue
                 max_b = _max_boost_for_freq(new_fc, capped_boost) * skirt
-                new_gain = round(float(np.clip(prev.gain_db + cur.gain_db, -10.0 * skirt, max_b)), 1)
+                new_gain = round(float(np.clip(prev.gain_db + cur.gain_db, -HARD_MAX_CUT_DB * skirt, max_b)), 1)
                 new_q = round(float(np.clip(min(prev.q, cur.q) * 0.9, 0.5, _max_q_for_freq(new_fc))), 2)
                 kept_idx = prev.band_index if prev.band_index is not None else cur.band_index
                 merged[i] = PeqBand(
@@ -779,11 +796,11 @@ def _refine_bands_jointly(
                 if skirt <= 0.05:
                     continue
                 max_b = _max_boost_for_freq(fc_t, capped_boost) * skirt
-                max_c = 10.0 * skirt
+                max_c = HARD_MAX_CUT_DB * skirt
                 max_q = _max_q_for_freq(fc_t)
                 if b.role == "tonal_shape":
-                    max_q = min(max_q, 2.5 if b.gain_db > 0 else 3.0)
-                    if any(
+                    max_q = min(max_q, 2.5 if b.gain_db > 0 else 4.5)
+                    if b.gain_db > 0 and any(
                         j != i
                         and working[j].role == "tonal_shape"
                         and abs(math.log2(fc_t / max(working[j].freq_hz, 1.0))) < 0.20
@@ -930,7 +947,12 @@ def _greedy_fill_peq_slots(
             eff_err = err if abs(err) >= abs(raw_err) * 0.65 else raw_err
             if abs(eff_err) < err_floor:
                 continue
-            if any(abs(math.log2(fc_f / max(b.freq_hz, 1.0))) < 0.22 for b in working if b.role == "tonal_shape"):
+            # Allow spare bands to stack cuts when a prominent peak (> +3 dB above target) still remains;
+            # keep 0.22-oct separation strict for boosts and smaller adjustments.
+            allow_stacked_cut = eff_err <= -3.0
+            if not allow_stacked_cut and any(
+                abs(math.log2(fc_f / max(b.freq_hz, 1.0))) < 0.22 for b in working if b.role == "tonal_shape"
+            ):
                 continue
 
             skirt = _crossover_skirt_scale(fc_f, lo_band, hi_band)
@@ -942,22 +964,26 @@ def _greedy_fill_peq_slots(
                 continue
 
             local_max_boost = _max_boost_for_freq(fc_f, capped_boost) * skirt
-            local_max_cut = 9.5 * skirt
-            max_q = min(_max_q_for_freq(fc_f), 2.5 if eff_err > 0 else 3.0)
+            local_max_cut = HARD_MAX_CUT_DB * skirt
+            cut_max_q = 4.5 if eff_err <= -6.0 else 3.0
+            max_q = min(_max_q_for_freq(fc_f), 2.5 if eff_err > 0 else cut_max_q)
             if low_band_mode:
                 q_choices = [0.5, 0.75, 1.1, 1.6] if eff_err > 0 else [0.5, 0.8, 1.3, 2.2, 3.0]
+            elif eff_err <= -6.0:
+                q_choices = [0.9, 1.6, 2.6, 4.0]
             else:
                 q_choices = [0.9, 1.4, 2.2] if eff_err > 0 else [0.9, 1.6, 2.6]
+            cand_gain_scales = (0.78, 1.0) if (low_band_mode or eff_err <= -3.0) else gain_scales
 
             for q_try in q_choices:
                 q_val = round(min(q_try, max_q), 2)
                 if q_val < 0.5:
                     continue
-                for g_scale in gain_scales:
+                for g_scale in cand_gain_scales:
                     gain = float(np.clip(eff_err * g_scale * skirt, -local_max_cut, local_max_boost))
                     if abs(gain) < 0.6:
                         continue
-                    if gain > 0 and in_null:
+                    if gain > 0 and (in_null or capped_boost <= 0.0):
                         continue
 
                     h_try = rbj_peaking_eq_mag_db(grid, fc_f, gain, q_val)
@@ -1127,6 +1153,7 @@ def run_unsmoothed_eq_engine(
     ambient_freqs_hz: Optional[list[float]] = None,
     ambient_mag_db: Optional[list[float]] = None,
     min_snr_db: float = 6.0,
+    target_level_offset_db: Optional[float] = None,
 ) -> EqEngineResult:
     """Analyze raw unsmoothed FR, mask cancellations, cut reflection spikes, and shape/refine under max_bands."""
     if not frequencies_hz or not magnitude_db or len(frequencies_hz) != len(magnitude_db):
@@ -1220,11 +1247,17 @@ def run_unsmoothed_eq_engine(
     if not np.any(pass_mask):
         pass_mask = (grid >= lo_band) & (grid <= hi_band)
 
-    level_offset = (
+    is_full_range = (hpf_hz is None or hpf_hz <= 40.0) and (lpf_hz is None or lpf_hz >= 14000.0)
+    anchor_mask = pass_mask & (grid >= 80.0) & (grid <= 12000.0) if is_full_range else pass_mask
+    if not np.any(anchor_mask):
+        anchor_mask = pass_mask
+
+    base_level_offset = (
         float(forced_target_offset_db)
         if forced_target_offset_db is not None
-        else float(np.median(smooth_db[pass_mask] - rel_target[pass_mask]))
+        else float(np.median(smooth_db[anchor_mask] - rel_target[anchor_mask]))
     )
+    level_offset = base_level_offset + (float(target_level_offset_db) if target_level_offset_db is not None else 0.0)
     target_db = rel_target + level_offset
     weights = _passband_weights(grid, lo_band, hi_band, nulls, low_snr_mask=active_low_snr_mask)
 
@@ -1333,7 +1366,7 @@ def run_unsmoothed_eq_engine(
                 idx_sp = int(np.argmin(np.abs(grid - sp.freq_hz)))
                 raw_excess = float(raw_db[idx_sp] - target_db[idx_sp])
                 if raw_excess > sp.prominence_db + 2.0:
-                    cut_db = round(-min(10.0, max(abs(sp.cut_db), raw_excess * 0.55)), 1)
+                    cut_db = round(-min(HARD_MAX_CUT_DB, max(abs(sp.cut_db), raw_excess * 0.55)), 1)
             bands.append(
                 PeqBand(
                     freq_hz=sp.freq_hz,
@@ -1415,8 +1448,13 @@ def run_unsmoothed_eq_engine(
         )
         bands, _ = _enforce_budget_with_priority(grid, raw_db, target_db, bands, weights, budget, spikes)
         bands = sorted([b for b in bands if abs(b.gain_db) >= 0.3], key=lambda b: b.freq_hz)
+        if capped_boost <= 0.0:
+            bands = [b for b in bands if b.gain_db <= 0.0]
         for idx, b in enumerate(bands, start=1):
             b.band_index = idx
+
+    if capped_boost <= 0.0:
+        bands = [b for b in bands if b.gain_db <= 0.0]
 
     predicted_db = apply_peq_cascade(grid, raw_db, bands)
 
@@ -1770,6 +1808,8 @@ def evaluate_channel_electrical_peak(
     h_peq = np.zeros_like(grid)
     for b in bands:
         if isinstance(b, dict):
+            if b.get("change_status") == "removed":
+                continue
             fc = float(b.get("freq_hz", 1000.0))
             gain = float(b.get("gain_db", 0.0))
             q_val = float(b.get("q", 1.0))

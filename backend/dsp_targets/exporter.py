@@ -7,7 +7,7 @@ import math
 from typing import Any, Optional
 import zipfile
 
-from backend.acoustic.eq_engine import compute_system_headroom_plan
+from backend.acoustic.eq_engine import compute_system_headroom_plan, evaluate_channel_electrical_peak
 from backend.session.models import ChannelConfig, TuningSession
 
 
@@ -321,15 +321,25 @@ def format_equalizer_apo_txt(
     bands: list[dict[str, Any]],
     apf_recommendations: Optional[list[dict[str, Any]]] = None,
     session_name: str = "",
+    extra_preamp_db: Optional[float] = None,
 ) -> str:
     """Format channel gain, crossovers, PEQ, and Step 9 APF filters in Equalizer APO syntax."""
     st = channel.dsp_state
+    active_bands = [b for b in bands if b.get("change_status") != "removed" and abs(float(b.get("gain_db", 0.0))) >= 0.05]
+    if extra_preamp_db is None:
+        _pk, net_peak_db, _pk_f = evaluate_channel_electrical_peak(active_bands, channel_gain_db=float(st.gain_db))
+        auto_trim_db = -math.ceil(net_peak_db * 10.0) / 10.0 if net_peak_db > 0.05 else 0.0
+    else:
+        auto_trim_db = min(0.0, float(extra_preamp_db))
+    effective_preamp_db = round(float(st.gain_db) + auto_trim_db, 2)
     lines = [
         f"# Ultimate Tuning Tool (UTT) Equalizer APO Config — {channel.label} ({channel.id})",
     ]
     if session_name:
         lines.append(f"# Session: {session_name}")
-    lines.append(f"Preamp: {st.gain_db:+.2f} dB")
+    if auto_trim_db < -0.01:
+        lines.append(f"# Auto headroom preamp trim ({auto_trim_db:+.2f} dB) applied for 0 dBFS safety")
+    lines.append(f"Preamp: {effective_preamp_db:+.2f} dB")
 
     if st.hpf_hz is not None and st.hpf_hz > 0.0:
         for q_val in _crossover_section_qs(int(st.hpf_slope_db or 24), st.hpf_type):
@@ -345,7 +355,6 @@ def format_equalizer_apo_txt(
             else:
                 lines.append(f"Filter: ON LPQ Fc {st.lpf_hz:.1f} Hz Q {q_val:.4f}")
 
-    active_bands = [b for b in bands if b.get("change_status") != "removed" and abs(float(b.get("gain_db", 0.0))) >= 0.05]
     distinct_passes = sorted({int(b.get("pass_number") or 1) for b in active_bands}) if active_bands else []
     if len(distinct_passes) > 1:
         for pass_num in distinct_passes:
@@ -393,6 +402,8 @@ def _equalizer_apo_channel_name(channel: ChannelConfig) -> str:
 
 def format_equalizer_apo_session_txt(session: TuningSession) -> str:
     """Format a combined Equalizer APO configuration covering every active channel in the session."""
+    hr = compute_system_headroom_plan(session.channels, session.peq_bands_by_channel)
+    uniform_trim_db = hr.recommended_uniform_trim_db if (not hr.safe and hr.recommended_uniform_trim_db < 0) else 0.0
     sections = [
         f"# Ultimate Tuning Tool (UTT) Equalizer APO Combined Config — {session.name}",
         f"# Target: {session.selected_target_curve_id} · Mode: {session.tuning_mode.value}",
@@ -406,6 +417,7 @@ def format_equalizer_apo_session_txt(session: TuningSession) -> str:
                 session.peq_bands_by_channel.get(ch.id, []),
                 apf_recommendations=session.apf_recommendations,
                 session_name=session.name,
+                extra_preamp_db=uniform_trim_db,
             ).rstrip()
         )
         sections.append("")

@@ -5,6 +5,13 @@ All notable changes to **Ultimate Tuning Tool (UTT)** are documented in this fil
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [1.6.1] - 2026-12-15
+
+### Mid-Anchored EQ Only Target, Total Channel Gain Trims & Spare-Band Peak Taming
+- **Mid-Anchored EQ Only Target & Spare-Band Peak Taming (`eq_engine.py`, `routes_phase3.py`):** Anchored EQ Only auto targets cleanly near the middle of each usable passband (with boost + cut enabled by default and `target_level_offset_db` manual shifting), and relaxed redundant-cut suppression for remaining `> +3 dB` peaks (`HARD_MAX_CUT_DB = 12.0`) so unused band budget finishes taming large resonant peaks.
+- **0 dBFS Preamp / Cut-Only Mode & Queued Re-Solving (`exporter.py`, `MaxBandsControl.tsx`, `ManualDspCard.tsx`, `Step7UnsmoothedEq.tsx`, `EqOnlyWorkflow.tsx`):** Added **`Target Level`** stepper + `⚙` **EQ Settings** cog (`Cut-Only Mode <= 0 dB` + `Append Additive Pass`), **`What is this?`** / **`I don't see this`** Preamp / Level Trim helpers on `ManualDspCard` and the Equalizer APO bar, automatic Equalizer APO headroom `Preamp:` export trimming without double-counting, and latest-wins queued `Max Bands` re-solving across all measured channels.
+- **Persisted Total Channel Gains Table & Cross-Mode Isolation (`HeadroomBar.tsx`, `routes_phase2.py`, `routes_phase3.py`, `routes_phase4.py`, `models.py`):** Moved `<HeadroomBar />` directly below the EQ graph and above the PEQ table, derived persisted per-channel **Total Channel Gain** instructions from `headroom.channels` across restarts, cleared/unwound stale uniform headroom trims on Cut-Only or EQ Only re-solve while preserving Normal Mode Step 4 level-matching gains, and isolated `applied_headroom_trim_db`, `cut_only`, and `target_level_offset_db` inside `mode_snapshots`.
+
 ## [1.6.0] - 2026-12-15
 
 ### Max Bands / Ch, In-Place PEQ Refinement, Graph Inspector & Ambient Masking

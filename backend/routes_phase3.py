@@ -137,6 +137,8 @@ class SolveEqRequest(BaseModel):
     target_curve_id: Optional[str] = None
     max_boost_db: Optional[float] = None
     max_bands: Optional[int] = Field(default=None, ge=1, le=31)
+    target_level_offset_db: Optional[float] = Field(default=None, ge=-15.0, le=15.0)
+    cut_only: Optional[bool] = None
     higher_accuracy: Optional[bool] = None
     power_averages: Optional[int] = Field(default=None, ge=1, le=12)
     use_weakest_speaker_leveling: bool = True
@@ -840,6 +842,20 @@ def _current_pair_trace_sig(store: Any, session: TuningSession, pair_key: str) -
     return ""
 
 
+def _reset_stale_headroom_trim(session: TuningSession, eff_cut_only: bool) -> None:
+    """Clear or unwind stale uniform headroom trims when re-solving or enabling Cut-Only Mode."""
+    if session.tuning_mode == TuningMode.EQ_ONLY:
+        for ch in session.channels:
+            ch.dsp_state.gain_db = 0.0
+        session.applied_headroom_trim_db = 0.0
+        return
+    applied_trim = float(getattr(session, "applied_headroom_trim_db", 0.0))
+    if eff_cut_only and applied_trim < -0.01:
+        for ch in session.channels:
+            ch.dsp_state.gain_db = round(min(0.0, ch.dsp_state.gain_db - applied_trim), 2)
+        session.applied_headroom_trim_db = 0.0
+
+
 def _build_headroom_dto(session: TuningSession) -> SystemHeadroomDto:
     hr_plan = compute_system_headroom_plan(session.channels, session.peq_bands_by_channel)
     return SystemHeadroomDto(
@@ -958,6 +974,20 @@ async def solve_unsmoothed_eq(
 
     curve_id = payload.target_curve_id or session.selected_target_curve_id
     max_boost = payload.max_boost_db if payload.max_boost_db is not None else session.max_boost_db
+    if "target_level_offset_db" in payload.model_fields_set:
+        eff_target_offset_db: Optional[float] = (
+            None
+            if payload.target_level_offset_db is None
+            else round(float(payload.target_level_offset_db), 2)
+        )
+    else:
+        eff_target_offset_db = getattr(session, "target_level_offset_db", None)
+    eff_cut_only = (
+        bool(payload.cut_only)
+        if payload.cut_only is not None
+        else bool(getattr(session, "cut_only", False))
+    )
+    eff_max_boost = 0.0 if eff_cut_only else max_boost
 
     # System-wide weakest-speaker target curve leveling
     limiting_id: Optional[str] = None
@@ -993,8 +1023,9 @@ async def solve_unsmoothed_eq(
             plan = compute_weakest_speaker_target_shift(
                 specs,
                 target_curve_id=curve_id,
-                max_boost_db=max_boost,
+                max_boost_db=eff_max_boost,
                 custom_target_curve=session.custom_target_curve,
+                center_anchor=(session.tuning_mode == TuningMode.EQ_ONLY),
             )
             if plan is not None:
                 forced_offset = plan.system_offset_db
@@ -1040,7 +1071,7 @@ async def solve_unsmoothed_eq(
         phase_deg=phase,
         hpf_hz=channel.dsp_state.hpf_hz or channel.min_safe_hz,
         lpf_hz=channel.dsp_state.lpf_hz,
-        max_boost_db=max_boost,
+        max_boost_db=eff_max_boost,
         max_bands=resolved_max_bands,
         forced_target_offset_db=forced_offset,
         custom_target_curve=session.custom_target_curve,
@@ -1049,6 +1080,7 @@ async def solve_unsmoothed_eq(
         refine_in_place=use_in_place,
         ambient_freqs_hz=amb_freqs,
         ambient_mag_db=amb_mags,
+        target_level_offset_db=eff_target_offset_db,
     )
 
     lr_div_warn: Optional[str] = None
@@ -1180,7 +1212,10 @@ async def solve_unsmoothed_eq(
         payload.append_refinement,
     )
     session.selected_target_curve_id = curve_id
-    session.max_boost_db = eq_res.max_boost_db
+    if not eff_cut_only:
+        session.max_boost_db = eq_res.max_boost_db
+    session.target_level_offset_db = eff_target_offset_db
+    session.cut_only = eff_cut_only
     if payload.max_bands is not None:
         session.max_peq_bands_per_channel = resolved_max_bands
     session.peq_bands_by_channel[channel.id] = band_dicts
@@ -1188,6 +1223,8 @@ async def solve_unsmoothed_eq(
     session.peq_applied_during_trace_by_channel[channel.id] = applied_during_trace
     if 7 not in session.completed_steps:
         session.completed_steps.append(7)
+    if eff_cut_only or session.tuning_mode == TuningMode.EQ_ONLY:
+        _reset_stale_headroom_trim(session, eff_cut_only)
     record_change_and_flag_downstream(session, "eq", detail=channel.id)
     session.current_step = max(session.current_step, 7)
     store.save_session(session)
@@ -1339,6 +1376,8 @@ class SolveAllEqRequest(BaseModel):
     target_curve_id: Optional[str] = None
     max_boost_db: Optional[float] = None
     max_bands: Optional[int] = Field(default=None, ge=1, le=31)
+    target_level_offset_db: Optional[float] = Field(default=None, ge=-15.0, le=15.0)
+    cut_only: Optional[bool] = None
     higher_accuracy: Optional[bool] = None
     power_averages: Optional[int] = Field(default=None, ge=1, le=12)
     use_weakest_speaker_leveling: bool = True
@@ -1373,6 +1412,20 @@ async def solve_all_eq(
 
     curve_id = payload.target_curve_id or session.selected_target_curve_id
     max_boost = payload.max_boost_db if payload.max_boost_db is not None else session.max_boost_db
+    if "target_level_offset_db" in payload.model_fields_set:
+        eff_target_offset_db: Optional[float] = (
+            None
+            if payload.target_level_offset_db is None
+            else round(float(payload.target_level_offset_db), 2)
+        )
+    else:
+        eff_target_offset_db = getattr(session, "target_level_offset_db", None)
+    eff_cut_only = (
+        bool(payload.cut_only)
+        if payload.cut_only is not None
+        else bool(getattr(session, "cut_only", False))
+    )
+    eff_max_boost = 0.0 if eff_cut_only else max_boost
 
     per_channel_data: dict[str, tuple[list[float], list[float], Optional[list[float]], int, list[TraceRecord]]] = {}
     skipped: list[str] = []
@@ -1433,8 +1486,9 @@ async def solve_all_eq(
         plan = compute_weakest_speaker_target_shift(
             specs,
             target_curve_id=curve_id,
-            max_boost_db=max_boost,
+            max_boost_db=eff_max_boost,
             custom_target_curve=session.custom_target_curve,
+            center_anchor=(session.tuning_mode == TuningMode.EQ_ONLY),
         )
         if plan is not None:
             forced_offset = plan.system_offset_db
@@ -1492,7 +1546,7 @@ async def solve_all_eq(
             phase_deg=phase,
             hpf_hz=ch.dsp_state.hpf_hz or ch.min_safe_hz,
             lpf_hz=ch.dsp_state.lpf_hz,
-            max_boost_db=max_boost,
+            max_boost_db=eff_max_boost,
             max_bands=resolved_max_bands,
             forced_target_offset_db=forced_offset,
             custom_target_curve=session.custom_target_curve,
@@ -1501,9 +1555,13 @@ async def solve_all_eq(
             refine_in_place=use_in_place,
             ambient_freqs_hz=amb_freqs,
             ambient_mag_db=amb_mags,
+            target_level_offset_db=eff_target_offset_db,
         )
         eq_results_by_id[ch.id] = eq_res
-        session.max_boost_db = eq_res.max_boost_db
+        if not eff_cut_only:
+            session.max_boost_db = eq_res.max_boost_db
+        session.target_level_offset_db = eff_target_offset_db
+        session.cut_only = eff_cut_only
         if payload.max_bands is not None:
             session.max_peq_bands_per_channel = resolved_max_bands
         raw_band_dicts = [_peq_band_to_dict(b) for b in eq_res.bands]
@@ -1681,6 +1739,7 @@ async def solve_all_eq(
 
     if 7 not in session.completed_steps:
         session.completed_steps.append(7)
+    _reset_stale_headroom_trim(session, eff_cut_only)
     record_change_and_flag_downstream(session, "eq", detail=f"Batch solved {len(solved_ids)} channels")
     session.current_step = max(session.current_step, 7)
     store.save_session(session)

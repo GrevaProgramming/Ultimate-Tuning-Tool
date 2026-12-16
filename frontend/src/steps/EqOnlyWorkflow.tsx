@@ -5,6 +5,7 @@ import {
   isRewNotRunningError,
   RewDetectionStatus,
   SolveEqResponse,
+  SystemHeadroomPlan,
   TargetCurveSpec,
   TracePlotData,
   TraceRecord,
@@ -13,6 +14,7 @@ import {
 import { AcousticChart, AcousticChartPeqOverlay, AcousticChartSeries } from "../components/AcousticChart";
 import { AllHiddenChartPlaceholder, ChannelLegendBar } from "../components/ChannelLegendBar";
 import { DetailFlap } from "../components/Disclosure";
+import { HeadroomBar } from "../components/HeadroomBar";
 import { ManualDspCard, ManualDspChannelTab } from "../components/ManualDspCard";
 import { MaxBandsControl } from "../components/MaxBandsControl";
 import { RewOfflineBanner } from "../components/RewOfflineBanner";
@@ -75,6 +77,13 @@ export function EqOnlyWorkflow({
   const [showAnnotations, setShowAnnotations] = useState<boolean>(false);
   const [showAmbientFloor, setShowAmbientFloor] = useState<boolean>(false);
   const [maxBands, setMaxBands] = useState<number>(() => defaultMaxPeqBandsForSession(session));
+  const [targetLevelOffsetDb, setTargetLevelOffsetDb] = useState<number | null>(
+    () => session.target_level_offset_db ?? null
+  );
+  const [cutOnly, setCutOnly] = useState<boolean>(() => Boolean(session.cut_only));
+  const [cutOnlyNotice, setCutOnlyNotice] = useState<string | null>(null);
+  const [showExportPreampInfo, setShowExportPreampInfo] = useState<boolean>(false);
+  const [headroom, setHeadroom] = useState<SystemHeadroomPlan | null>(null);
   const [appendRefinement, setAppendRefinement] = useState<boolean>(false);
   const [exportMsg, setExportMsg] = useState<string | null>(null);
   const [measuringId, setMeasuringId] = useState<string | null>(null);
@@ -86,7 +95,11 @@ export function EqOnlyWorkflow({
   const peqUploadRef = useRef<HTMLInputElement | null>(null);
   const solveSeqRef = useRef(0);
   const solvingRef = useRef(false);
-  const queuedBudgetRef = useRef<number | null>(null);
+  const queuedSolveRef = useRef<{
+    maxBands: number;
+    targetLevelOffsetDb: number | null;
+    cutOnly: boolean;
+  } | null>(null);
   const [peqUploadChId, setPeqUploadChId] = useState<string>(session.channels[0]?.id || "");
 
   const channelSig = session.channels.map((c) => c.id).join(",");
@@ -132,18 +145,24 @@ export function EqOnlyWorkflow({
 
   useEffect(() => {
     solveSeqRef.current += 1;
-    queuedBudgetRef.current = null;
+    queuedSolveRef.current = null;
     setResultsByCh({});
     setPlotsByCh({});
     setActiveEq(null);
+    setHeadroom(null);
     setExportMsg(null);
+    setCutOnlyNotice(null);
+    setShowExportPreampInfo(false);
     setHiddenChartChannels(new Set());
     setMaxBands(defaultMaxPeqBandsForSession(session));
+    setTargetLevelOffsetDb(session.target_level_offset_db ?? null);
+    setCutOnly(Boolean(session.cut_only));
     setFocusedChartCh((prev) =>
       session.channels.some((c) => c.id === prev) ? prev : session.channels[0]?.id || ""
     );
     void loadTraces();
     api.getTargets().then(setTargets).catch(() => {});
+    api.getHeadroom(session.session_id).then(setHeadroom).catch(() => {});
   }, [session.session_id, session.tuning_mode, channelSig]);
 
   useEffect(() => {
@@ -302,12 +321,28 @@ export function EqOnlyWorkflow({
     }
   };
 
-  const requestBudgetSolve = async (nextBudget: number) => {
-    setMaxBands(nextBudget);
+  const requestEqSolve = async (overrides: {
+    maxBands?: number;
+    targetLevelOffsetDb?: number | null;
+    cutOnly?: boolean;
+  }) => {
+    const nextMaxBands = overrides.maxBands ?? maxBands;
+    const nextTargetOffset =
+      overrides.targetLevelOffsetDb !== undefined ? overrides.targetLevelOffsetDb : targetLevelOffsetDb;
+    const nextCutOnly = overrides.cutOnly !== undefined ? overrides.cutOnly : cutOnly;
+
+    setMaxBands(nextMaxBands);
+    setTargetLevelOffsetDb(nextTargetOffset);
+    setCutOnly(nextCutOnly);
+
     const hasTraces = mmmTraces.length > 0 || Object.keys(resultsByCh).length > 0;
     if (!hasTraces) {
       try {
-        const upd = await api.updateSession(session.session_id, { max_peq_bands_per_channel: nextBudget });
+        const upd = await api.updateSession(session.session_id, {
+          max_peq_bands_per_channel: nextMaxBands,
+          target_level_offset_db: nextTargetOffset,
+          cut_only: nextCutOnly,
+        });
         onSessionUpdate(upd);
       } catch {
         // ignore background pref save failure
@@ -315,7 +350,11 @@ export function EqOnlyWorkflow({
       return;
     }
     if (solvingRef.current) {
-      queuedBudgetRef.current = nextBudget;
+      queuedSolveRef.current = {
+        maxBands: nextMaxBands,
+        targetLevelOffsetDb: nextTargetOffset,
+        cutOnly: nextCutOnly,
+      };
       return;
     }
     const seq = ++solveSeqRef.current;
@@ -327,11 +366,14 @@ export function EqOnlyWorkflow({
       const allRes = await api.solveAllEq(session.session_id, {
         target_curve_id: selectedCurveId,
         max_boost_db: maxBoostDb,
-        max_bands: nextBudget,
+        max_bands: nextMaxBands,
+        target_level_offset_db: nextTargetOffset,
+        cut_only: nextCutOnly,
         refine_in_place: false,
       });
       if (seq !== solveSeqRef.current) return;
       onSessionUpdate(allRes.session);
+      if (allRes.headroom) setHeadroom(allRes.headroom);
       setResultsByCh((prev) => {
         const nextMap: Record<string, SolveEqResponse> = { ...prev };
         for (const item of allRes.results) nextMap[item.channel_id] = item;
@@ -347,10 +389,10 @@ export function EqOnlyWorkflow({
       }
     } finally {
       solvingRef.current = false;
-      const pending = queuedBudgetRef.current;
+      const pending = queuedSolveRef.current;
       if (pending !== null) {
-        queuedBudgetRef.current = null;
-        void requestBudgetSolve(pending);
+        queuedSolveRef.current = null;
+        void requestEqSolve(pending);
       } else {
         setSolvingId(null);
       }
@@ -370,6 +412,8 @@ export function EqOnlyWorkflow({
         target_curve_id: selectedCurveId,
         max_boost_db: maxBoostDb,
         max_bands: effBudget,
+        target_level_offset_db: targetLevelOffsetDb,
+        cut_only: cutOnly,
         refine_in_place: refineInPlace,
       });
       if (seq !== solveSeqRef.current) return;
@@ -381,6 +425,7 @@ export function EqOnlyWorkflow({
         next.delete(channelId);
         return next;
       });
+      if (res.headroom) setHeadroom(res.headroom);
       setActiveEq(res);
       onSessionUpdate(res.session);
     } catch (ex) {
@@ -389,10 +434,10 @@ export function EqOnlyWorkflow({
       }
     } finally {
       solvingRef.current = false;
-      const pending = queuedBudgetRef.current;
+      const pending = queuedSolveRef.current;
       if (pending !== null) {
-        queuedBudgetRef.current = null;
-        void requestBudgetSolve(pending);
+        queuedSolveRef.current = null;
+        void requestEqSolve(pending);
       } else {
         setSolvingId(null);
       }
@@ -424,10 +469,13 @@ export function EqOnlyWorkflow({
         target_curve_id: selectedCurveId,
         max_boost_db: maxBoostDb,
         max_bands: maxBands,
+        target_level_offset_db: targetLevelOffsetDb,
+        cut_only: cutOnly,
         refine_in_place: hasExistingBands && !appendRefinement,
         append_refinement: hasExistingBands && appendRefinement,
       });
       onSessionUpdate(allRes.session);
+      if (allRes.headroom) setHeadroom(allRes.headroom);
       const nextResults: Record<string, SolveEqResponse> = {};
       for (const item of allRes.results) {
         nextResults[item.channel_id] = item;
@@ -769,6 +817,7 @@ export function EqOnlyWorkflow({
       {bannerOffline}
       {err && <div className="banner danger">{err}</div>}
       {exportMsg && <div className="banner ok">{exportMsg}</div>}
+      {cutOnlyNotice && <div className="banner info">{cutOnlyNotice}</div>}
       {statusMsg && <div className="banner info">{statusMsg}</div>}
       <SweepLevelBanner warning={sweepAlert?.warning} action={sweepAlert?.action} busy={measuringId !== null} />
 
@@ -821,60 +870,138 @@ export function EqOnlyWorkflow({
             rmsAfterDb={focusedEq?.rms_after_db ?? null}
             canSimplify={mmmTraces.length > 0 || Object.keys(resultsByCh).length > 0}
             busy={solvingId !== null}
+            targetLevelOffsetDb={targetLevelOffsetDb}
+            cutOnly={cutOnly}
             onSelectBudget={(nextBudget) => {
-              void requestBudgetSolve(nextBudget);
+              void requestEqSolve({ maxBands: nextBudget });
             }}
             onSimplify={(nextBudget) => {
-              void requestBudgetSolve(nextBudget);
+              void requestEqSolve({ maxBands: nextBudget });
             }}
+            onChangeTargetLevel={(nextOffset) => {
+              void requestEqSolve({ targetLevelOffsetDb: nextOffset });
+            }}
+            onToggleCutOnly={(nextCutOnly) => {
+              setCutOnlyNotice(null);
+              void requestEqSolve({ cutOnly: nextCutOnly });
+            }}
+            extraSettings={
+              <>
+                <label className="field">
+                  <span>Max Boost Ceiling (+{maxBoostDb.toFixed(1)} dB)</span>
+                  <input
+                    type="range"
+                    min="0"
+                    max="6"
+                    step="0.5"
+                    value={maxBoostDb}
+                    disabled={cutOnly}
+                    onChange={(e) => setMaxBoostDb(Number(e.target.value))}
+                  />
+                </label>
+                <label
+                  className="row"
+                  style={{ gap: "0.35rem", fontSize: "0.78rem", color: "var(--text-muted)", cursor: "pointer" }}
+                  title="By default, Re-measure & Refine updates your existing PEQ slots in place. Check this to stack a separate additive pass block for Equalizer APO instead."
+                >
+                  <input
+                    type="checkbox"
+                    checked={appendRefinement}
+                    onChange={(e) => setAppendRefinement(e.target.checked)}
+                  />
+                  <span>Append Additive Pass</span>
+                </label>
+              </>
+            }
           />
         );
       })()}
 
-      <div className="row" style={{ justifyContent: "space-between", flexWrap: "wrap", gap: "0.5rem" }}>
-        <div className="row" style={{ gap: "0.45rem", flexWrap: "wrap" }}>
-          <button type="button" className="btn primary" onClick={() => handleExportEqApo()}>
-            Export Equalizer APO (.txt)
-          </button>
-          <button type="button" className="btn" onClick={handleCopyEqApo}>
-            Copy to Clipboard
-          </button>
-          {activeEq?.refined_in_place && (
-            <span className="badge ok">Refined In-Place</span>
-          )}
-          {(() => {
-            const maxPass = Object.values(session.peq_bands_by_channel || {}).reduce((mx, bs) => {
-              for (const b of bs || []) {
-                mx = Math.max(mx, b.pass_number || 1);
-              }
-              return mx;
-            }, 0);
-            return maxPass > 1 ? <span className="badge ok">{maxPass} Passes Stacked</span> : null;
-          })()}
-        </div>
-        <div className="row" style={{ gap: "0.5rem", flexWrap: "wrap" }}>
-          <label
-            className="row"
-            style={{ gap: "0.25rem", fontSize: "0.76rem", color: "var(--text-muted)", cursor: "pointer" }}
-            title="By default, Re-measure & Refine updates your existing PEQ slots in place. Check this to stack a separate additive pass block for Equalizer APO instead."
-          >
-            <input
-              type="checkbox"
-              checked={appendRefinement}
-              onChange={(e) => setAppendRefinement(e.target.checked)}
-            />
-            <span>Append Additive Pass</span>
-          </label>
-          <button
-            type="button"
-            className="btn primary"
-            disabled={measuringId !== null || solvingId !== null}
-            onClick={handleRemeasureAndRefine}
-          >
-            Re-measure &amp; Refine EQ
-          </button>
-        </div>
-      </div>
+      {(() => {
+        const maxPeqPeak = headroom?.channels.reduce((mx, c) => Math.max(mx, c.peq_peak_db), 0) ?? 0;
+        const minChannelGain = headroom?.channels.reduce((mn, c) => Math.min(mn, c.channel_gain_db), 0) ?? 0;
+        const eqApoPreampTrim =
+          headroom && !headroom.safe && headroom.recommended_uniform_trim_db < -0.1
+            ? headroom.recommended_uniform_trim_db
+            : minChannelGain < -0.05 && maxPeqPeak > 0.1
+            ? minChannelGain
+            : null;
+        const hasSolved = Object.keys(resultsByCh).length > 0 || activeEq !== null;
+        return (
+          <div style={{ display: "flex", flexDirection: "column", gap: "0.45rem" }}>
+            <div className="row" style={{ justifyContent: "space-between", flexWrap: "wrap", gap: "0.5rem" }}>
+              <div className="row" style={{ gap: "0.45rem", flexWrap: "wrap", alignItems: "center" }}>
+                <button type="button" className="btn primary" onClick={() => handleExportEqApo()}>
+                  Export Equalizer APO (.txt)
+                </button>
+                <button type="button" className="btn" onClick={handleCopyEqApo}>
+                  Copy to Clipboard
+                </button>
+                {hasSolved && eqApoPreampTrim !== null && (
+                  <>
+                    <span className="badge warn" title="Included automatically in Equalizer APO Preamp: export line">
+                      Preamp / Trim: {eqApoPreampTrim.toFixed(1)} dB
+                    </span>
+                    <button
+                      type="button"
+                      className="btn sm"
+                      onClick={() => setShowExportPreampInfo((v) => !v)}
+                    >
+                      What is this?
+                    </button>
+                    <button
+                      type="button"
+                      className="btn sm"
+                      onClick={() => {
+                        setCutOnlyNotice(
+                          "Switched to Cut-Only Mode (<= 0 dB) and re-solved all speakers so no Preamp / Level Trim is required."
+                        );
+                        void requestEqSolve({ cutOnly: true });
+                      }}
+                    >
+                      I don&apos;t see this
+                    </button>
+                  </>
+                )}
+                {hasSolved && eqApoPreampTrim === null && cutOnly && (
+                  <span className="badge ok">Preamp: 0.0 dB (Cut-Only)</span>
+                )}
+                {activeEq?.refined_in_place && (
+                  <span className="badge ok">Refined In-Place</span>
+                )}
+                {(() => {
+                  const maxPass = Object.values(session.peq_bands_by_channel || {}).reduce((mx, bs) => {
+                    for (const b of bs || []) {
+                      mx = Math.max(mx, b.pass_number || 1);
+                    }
+                    return mx;
+                  }, 0);
+                  return maxPass > 1 ? <span className="badge ok">{maxPass} Passes Stacked</span> : null;
+                })()}
+              </div>
+              <div className="row" style={{ gap: "0.5rem", flexWrap: "wrap" }}>
+                <button
+                  type="button"
+                  className="btn primary"
+                  disabled={measuringId !== null || solvingId !== null}
+                  onClick={handleRemeasureAndRefine}
+                >
+                  Re-measure &amp; Refine EQ
+                </button>
+              </div>
+            </div>
+            {showExportPreampInfo && eqApoPreampTrim !== null && (
+              <div className="banner info" style={{ fontSize: "0.8rem" }}>
+                Boosting EQ up to <code className="mono">+{maxPeqPeak.toFixed(1)} dB</code> can clip above{" "}
+                <strong>0 dBFS</strong>. Equalizer APO exports automatically include{" "}
+                <code className="mono">Preamp: {eqApoPreampTrim.toFixed(1)} dB</code>, and manual EQs should set Preamp
+                or Level Trim to <code className="mono">{eqApoPreampTrim.toFixed(1)} dB</code> (or click{" "}
+                <strong>I don&apos;t see this</strong> for Cut-Only).
+              </div>
+            )}
+          </div>
+        );
+      })()}
 
       {session.eq_only_submode === "iterate" && (
         <DetailFlap summary="Optional: Import Existing PEQ (.txt) Before Refining" defaultOpen={false}>
@@ -905,7 +1032,16 @@ export function EqOnlyWorkflow({
           session.channels.map((c, idx) => [c.id, getSpeakerColorFamily(idx)])
         );
         const chWithData = session.channels.filter((c) => Boolean(resultsByCh[c.id] || plotsByCh[c.id]?.fr));
-        if (chWithData.length === 0 && !activeEq) return null;
+        if (chWithData.length === 0 && !activeEq) {
+          return (
+            <HeadroomBar
+              sessionId={session.session_id}
+              headroom={headroom}
+              onHeadroomUpdate={setHeadroom}
+              onSessionUpdate={onSessionUpdate}
+            />
+          );
+        }
         const chWithDataIds = chWithData.map((c) => c.id);
         const legendItems = chWithData.map((c) => ({
           id: c.id,
@@ -1097,69 +1233,49 @@ export function EqOnlyWorkflow({
                 onShowAll={() => setHiddenChartChannels(new Set())}
               />
             ) : isMultiCompare && compareSeries.length > 0 ? (
-              <>
-                <AcousticChart
-                  plot={null}
-                  mode="fr"
-                  series={compareSeries}
-                  freqsOverrideHz={refEq?.frequencies_hz}
-                  targetDb={refEq?.target_db}
-                  ambientPlot={ambientPlot}
-                  passbandHz={multiPassbandHz}
-                  showRaw={showRaw}
-                  showPredicted={showPredicted}
-                  showTarget={showTarget}
-                  showPeqFilters={showPeqFilters}
-                  showAnnotations={showAnnotations}
-                  showAmbient={showAmbientFloor}
-                  peqOverlays={peqOverlays}
-                  enableInspector
-                  inspectorControls={chartControls}
-                />
-                {cardEq && (
-                  <ManualDspCard
-                    card={cardEq.dsp_card}
-                    channelTabs={solvedDspTabs}
-                    activeChannelId={cardEq.channel_id}
-                    onSelectChannel={(cid) => setFocusedChartCh(cid)}
-                  />
-                )}
-              </>
+              <AcousticChart
+                plot={null}
+                mode="fr"
+                series={compareSeries}
+                freqsOverrideHz={refEq?.frequencies_hz}
+                targetDb={refEq?.target_db}
+                ambientPlot={ambientPlot}
+                passbandHz={multiPassbandHz}
+                showRaw={showRaw}
+                showPredicted={showPredicted}
+                showTarget={showTarget}
+                showPeqFilters={showPeqFilters}
+                showAnnotations={showAnnotations}
+                showAmbient={showAmbientFloor}
+                peqOverlays={peqOverlays}
+                enableInspector
+                inspectorControls={chartControls}
+              />
             ) : selEq ? (
-              <>
-                <AcousticChart
-                  plot={null}
-                  mode="fr"
-                  freqsOverrideHz={selEq.frequencies_hz}
-                  rawOverrideDb={selEq.raw_db}
-                  targetDb={selEq.target_db}
-                  predictedDb={selEq.predicted_db}
-                  nullMasks={selEq.null_masks}
-                  reflectionSpikes={selEq.reflection_spikes}
-                  ambientPlot={ambientPlot}
-                  passbandHz={[selChannel?.dsp_state.hpf_hz ?? null, selChannel?.dsp_state.lpf_hz ?? null]}
-                  rawColor={selFam.raw}
-                  predictedColor={selFam.afterEq}
-                  showRaw={showRaw}
-                  showPredicted={showPredicted}
-                  showTarget={showTarget}
-                  showPeqFilters={showPeqFilters}
-                  showAnnotations={showAnnotations}
-                  showAmbient={showAmbientFloor}
-                  peqOverlays={peqOverlays}
-                  titleOverride={`${selChannel?.label || selEq.channel_id} — Solve EQ`}
-                  enableInspector
-                  inspectorControls={chartControls}
-                />
-                {cardEq && (
-                  <ManualDspCard
-                    card={cardEq.dsp_card}
-                    channelTabs={solvedDspTabs}
-                    activeChannelId={cardEq.channel_id}
-                    onSelectChannel={(cid) => setFocusedChartCh(cid)}
-                  />
-                )}
-              </>
+              <AcousticChart
+                plot={null}
+                mode="fr"
+                freqsOverrideHz={selEq.frequencies_hz}
+                rawOverrideDb={selEq.raw_db}
+                targetDb={selEq.target_db}
+                predictedDb={selEq.predicted_db}
+                nullMasks={selEq.null_masks}
+                reflectionSpikes={selEq.reflection_spikes}
+                ambientPlot={ambientPlot}
+                passbandHz={[selChannel?.dsp_state.hpf_hz ?? null, selChannel?.dsp_state.lpf_hz ?? null]}
+                rawColor={selFam.raw}
+                predictedColor={selFam.afterEq}
+                showRaw={showRaw}
+                showPredicted={showPredicted}
+                showTarget={showTarget}
+                showPeqFilters={showPeqFilters}
+                showAnnotations={showAnnotations}
+                showAmbient={showAmbientFloor}
+                peqOverlays={peqOverlays}
+                titleOverride={`${selChannel?.label || selEq.channel_id} — Solve EQ`}
+                enableInspector
+                inspectorControls={chartControls}
+              />
             ) : selPlot?.fr ? (
               <AcousticChart
                 plot={selPlot}
@@ -1176,6 +1292,43 @@ export function EqOnlyWorkflow({
                 inspectorControls={chartControls}
               />
             ) : null}
+
+            <HeadroomBar
+              sessionId={session.session_id}
+              headroom={headroom}
+              onHeadroomUpdate={setHeadroom}
+              onSessionUpdate={onSessionUpdate}
+            />
+
+            {cardEq && (() => {
+              const hrCh = headroom?.channels.find((c) => c.channel_id === cardEq.channel_id);
+              const chPeqPeak = hrCh?.peq_peak_db ?? cardEq.bands.reduce((mx, b) => Math.max(mx, b.gain_db), 0);
+              const reqPreamp =
+                headroom && !headroom.safe && headroom.recommended_uniform_trim_db < -0.1
+                  ? Math.round(((hrCh?.channel_gain_db ?? 0) + headroom.recommended_uniform_trim_db) * 10) / 10
+                  : hrCh && hrCh.net_peak_db > 0.1
+                  ? -Math.ceil(hrCh.net_peak_db * 10) / 10
+                  : hrCh && hrCh.channel_gain_db < -0.05 && chPeqPeak > 0.1
+                  ? hrCh.channel_gain_db
+                  : null;
+              return (
+                <ManualDspCard
+                  card={cardEq.dsp_card}
+                  channelTabs={solvedDspTabs}
+                  activeChannelId={cardEq.channel_id}
+                  onSelectChannel={(cid) => setFocusedChartCh(cid)}
+                  requiredPreampDb={reqPreamp}
+                  peqPeakDb={chPeqPeak}
+                  cutOnly={cutOnly}
+                  onSwitchToCutOnly={() => {
+                    setCutOnlyNotice(
+                      "Switched to Cut-Only Mode (<= 0 dB) and re-solved all speakers so no Preamp / Level Trim is required."
+                    );
+                    void requestEqSolve({ cutOnly: true });
+                  }}
+                />
+              );
+            })()}
           </div>
         );
       })()}

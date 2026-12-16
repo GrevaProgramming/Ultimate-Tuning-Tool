@@ -106,6 +106,8 @@ export interface TuningSession {
   ear_checks: EarCheckResult[];
   selected_target_curve_id: string;
   max_boost_db: number;
+  target_level_offset_db?: number | null;
+  cut_only?: boolean;
   max_peq_bands_per_channel?: number | null;
   peq_bands_by_channel?: Record<string, PeqBand[]>;
   last_ta_solve_sig?: Record<string, string>;
@@ -1214,6 +1216,8 @@ export const api = {
       target_curve_id?: string;
       max_boost_db?: number;
       max_bands?: number;
+      target_level_offset_db?: number | null;
+      cut_only?: boolean;
       higher_accuracy?: boolean;
       power_averages?: number;
       use_weakest_speaker_leveling?: boolean;
@@ -1231,6 +1235,8 @@ export const api = {
       target_curve_id?: string;
       max_boost_db?: number;
       max_bands?: number;
+      target_level_offset_db?: number | null;
+      cut_only?: boolean;
       higher_accuracy?: boolean;
       power_averages?: number;
       use_weakest_speaker_leveling?: boolean;
