@@ -2904,10 +2904,15 @@ async def get_trace_plot(request: Request, session_id: str, trace_id: str) -> di
                 fr_obj["phase_deg"] = np.round(interp_phase, 1).tolist()
             result["fr"] = fr_obj
     if "dist_freqs" in arrays and "dist_thd_pct" in arrays:
-        result["distortion"] = {
+        dist_obj: dict[str, Any] = {
             "frequencies_hz": np.round(arrays["dist_freqs"], 2).tolist(),
             "thd_percent": np.round(arrays["dist_thd_pct"], 3).tolist(),
         }
+        n_dist = len(arrays["dist_freqs"])
+        for arr_key, out_key in (("dist_h2_pct", "h2_pct"), ("dist_h3_pct", "h3_pct"), ("dist_h5_pct", "h5_pct")):
+            if arr_key in arrays and len(arrays[arr_key]) == n_dist:
+                dist_obj[out_key] = np.round(arrays[arr_key], 3).tolist()
+        result["distortion"] = dist_obj
     if "ir_samples" in arrays:
         samples = np.asarray(arrays["ir_samples"], dtype=np.float64)
         meta = arrays.get("ir_meta", np.array([1.0 / 48000.0, 0.0, 0.0, 0.0]))

@@ -7,6 +7,7 @@ import {
   isRewNotRunningError,
   RewDetectionStatus,
   SnrCheckResult,
+  TracePlotData,
   TraceRecord,
   TuningSession,
 } from "../api/client";
@@ -69,6 +70,8 @@ export function Step3NearfieldCrossover({
   onNext,
 }: Props) {
   const [traces, setTraces] = useState<TraceRecord[]>([]);
+  const [distPlotByCh, setDistPlotByCh] = useState<Record<string, TracePlotData>>({});
+  const [showHarmonics, setShowHarmonics] = useState<boolean>(true);
   const [activeChartChId, setActiveChartChId] = useState<string>("");
   const [measuringId, setMeasuringId] = useState<string | null>(null);
   const [currentHpfByChannel, setCurrentHpfByChannel] = useState<Record<string, number>>({});
@@ -139,6 +142,25 @@ export function Step3NearfieldCrossover({
       }
       return next;
     });
+    const latestByCh = new Map<string, TraceRecord>();
+    for (const t of nf) {
+      latestByCh.set(t.channel_id, t);
+    }
+    const entries = await Promise.all(
+      Array.from(latestByCh.entries()).map(async ([cid, tr]) => {
+        try {
+          const plt = await api.getTracePlot(session.session_id, tr.trace_id);
+          return [cid, plt] as const;
+        } catch {
+          return null;
+        }
+      })
+    );
+    const nextPlots: Record<string, TracePlotData> = {};
+    for (const entry of entries) {
+      if (entry) nextPlots[entry[0]] = entry[1];
+    }
+    setDistPlotByCh(nextPlots);
   };
 
   useEffect(() => {
@@ -565,6 +587,60 @@ export function Step3NearfieldCrossover({
                 points={pts}
                 minFloorHz={hardFloor}
                 currentHpfHz={currentHpfByChannel[chartCh.id]}
+              />
+            </div>
+          );
+        })()}
+
+        {(() => {
+          const distReps = pairReps.filter((c) => Boolean(distPlotByCh[c.id]?.distortion));
+          const distCh = distReps.find((c) => c.id === activeChartChId) || distReps[0] || null;
+          const distPlot = distCh ? distPlotByCh[distCh.id] : null;
+          if (!distCh || !distPlot?.distortion) return null;
+          const hasHarmonicCols = Boolean(
+            distPlot.distortion.h2_pct?.length ||
+              distPlot.distortion.h3_pct?.length ||
+              distPlot.distortion.h5_pct?.length
+          );
+          return (
+            <div className="card sub" style={{ display: "flex", flexDirection: "column", gap: "0.45rem" }}>
+              <div className="row" style={{ justifyContent: "space-between", flexWrap: "wrap", gap: "0.4rem" }}>
+                <div className="row" style={{ gap: "0.4rem", flexWrap: "wrap" }}>
+                  <strong style={{ fontSize: "0.86rem" }}>Harmonic Distortion Breakdown</strong>
+                  {distReps.length > 1 && (
+                    <div className="row" style={{ gap: "0.25rem", flexWrap: "wrap" }}>
+                      {distReps.map((c) => (
+                        <button
+                          key={`hd-tab-${c.id}`}
+                          type="button"
+                          className={`btn sm ${c.id === distCh.id ? "primary" : ""}`}
+                          onClick={() => setActiveChartChId(c.id)}
+                        >
+                          {c.label}
+                        </button>
+                      ))}
+                    </div>
+                  )}
+                </div>
+                {hasHarmonicCols && (
+                  <label className="row" style={{ gap: "0.3rem", fontSize: "0.76rem", cursor: "pointer" }}>
+                    <input
+                      type="checkbox"
+                      checked={showHarmonics}
+                      onChange={(e) => setShowHarmonics(e.target.checked)}
+                    />
+                    <span>H2 / H3 / H5 Harmonics</span>
+                  </label>
+                )}
+              </div>
+              <AcousticChart
+                plot={distPlot}
+                mode="distortion"
+                markerHz={currentHpfByChannel[distCh.id]}
+                showHarmonics={showHarmonics}
+                titleOverride={`${distCh.label} — ${
+                  hasHarmonicCols && showHarmonics ? "THD + Harmonics (H2/H3/H5)" : "Near-Field THD %"
+                }`}
               />
             </div>
           );

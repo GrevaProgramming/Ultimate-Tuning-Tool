@@ -20,9 +20,9 @@ import { MaxBandsControl } from "../components/MaxBandsControl";
 import { StepShell } from "../components/StepShell";
 import { VisualGuide } from "../components/VisualGuide";
 import { soloChannelInHiddenSet, toggleChannelInHiddenSet } from "../utils/channelVisibility";
-import { defaultMaxPeqBandsForSession, getSpeakerColorFamily, SpeakerColorFamily } from "../utils/peqCurves";
+import { defaultMaxPeqBandsForSession, getSpeakerColorFamily, OKABE_ITO_COLORS, SpeakerColorFamily } from "../utils/peqCurves";
 
-const COMPARE_PALETTE = ["#34d399", "#f59e0b", "#38bdf8", "#a78bfa", "#ff8ca0", "#fb7185", "#2dd4bf"];
+const COMPARE_PALETTE = OKABE_ITO_COLORS;
 
 interface Props {
   session: TuningSession;
@@ -1407,6 +1407,20 @@ export function Step7UnsmoothedEq({ session, useMock, onSessionUpdate, onNext }:
             </div>
           );
 
+          const isCarMode = session.tuning_mode !== "eq_only";
+          const soloProt = session.protective_hpf_by_channel?.[soloCh.id];
+          const soloRollHz =
+            (soloProt?.enabled !== false ? soloProt?.freq_hz : null) ??
+            soloRes?.detected_lf_rolloff_hz ??
+            session.detected_lf_rolloff_by_channel?.[soloCh.id] ??
+            null;
+          const soloRollLabel =
+            soloProt?.enabled !== false && soloProt?.freq_hz
+              ? `HPF ${Math.round(soloProt.freq_hz)} Hz`
+              : soloRollHz
+              ? `LF ${Math.round(soloRollHz)} Hz`
+              : undefined;
+
           return (
             <div style={{ display: "flex", flexDirection: "column", gap: "0.75rem" }}>
               {chartControls}
@@ -1437,6 +1451,7 @@ export function Step7UnsmoothedEq({ session, useMock, onSessionUpdate, onNext }:
                   showPeqFilters={showPeqFilters}
                   showAnnotations={showAnnotations}
                   showAmbient={showAmbientFloor}
+                  showCabinModalGuide={isCarMode}
                   peqOverlays={peqOverlays}
                   enableInspector
                   inspectorControls={chartControls}
@@ -1471,6 +1486,9 @@ export function Step7UnsmoothedEq({ session, useMock, onSessionUpdate, onNext }:
                   showPeqFilters={showPeqFilters}
                   showAnnotations={showAnnotations}
                   showAmbient={showAmbientFloor}
+                  showCabinModalGuide={isCarMode}
+                  rolloffMarkerHz={soloRollHz}
+                  rolloffMarkerLabel={soloRollLabel}
                   peqOverlays={peqOverlays}
                   titleOverride={`${soloCh.label} — Solve EQ`}
                   enableInspector
@@ -1487,6 +1505,9 @@ export function Step7UnsmoothedEq({ session, useMock, onSessionUpdate, onNext }:
                   showPredicted={false}
                   showTarget={false}
                   showAmbient={showAmbientFloor}
+                  showCabinModalGuide={isCarMode}
+                  rolloffMarkerHz={soloRollHz}
+                  rolloffMarkerLabel={soloRollLabel}
                   titleOverride={`${soloCh.label} — Measured MMM`}
                   enableInspector
                   inspectorControls={chartControls}
@@ -1514,6 +1535,7 @@ export function Step7UnsmoothedEq({ session, useMock, onSessionUpdate, onNext }:
                   showPredicted={showAfterCurve}
                   showTarget={showTargetCurve}
                   showAmbient={showAmbientFloor}
+                  showCabinModalGuide={isCarMode}
                   titleOverride={`${activeCh.label} — Solve EQ`}
                   enableInspector
                   inspectorControls={chartControls}

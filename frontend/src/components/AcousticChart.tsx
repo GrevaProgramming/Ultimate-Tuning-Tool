@@ -8,8 +8,9 @@ import {
   TargetCurveSpec,
   TracePlotData,
 } from "../api/client";
-import { rbjHpfMagDb, rbjPeakingEqMagDb } from "../utils/peqCurves";
+import { OKABE_ITO_COLORS, rbjHpfMagDb, rbjPeakingEqMagDb } from "../utils/peqCurves";
 import { DISPLAY_SMOOTHING_OPTIONS, DisplaySmoothingDenom, smoothFrCurve } from "../utils/smoothing";
+import { useVisualGuide } from "../utils/visualGuidePref";
 import { computePassbandEqYAxis } from "./eqChartUtils";
 
 export interface AcousticChartSeries {
@@ -60,7 +61,8 @@ interface Props {
     | "crossover"
     | "target_compare"
     | "phase_sum"
-    | "pair_targets";
+    | "pair_targets"
+    | "group_delay";
   series?: AcousticChartSeries[];
   etcSeries?: AcousticChartEtcSeries[];
   phaseSeries?: AcousticChartPhaseSeries[];
@@ -87,7 +89,22 @@ interface Props {
     crossoverHz: number;
     gainDb: number;
     label: string;
+    driverADb?: number[];
+    driverBDb?: number[];
+    driverALabel?: string;
+    driverBLabel?: string;
   } | null;
+  groupDelaySeries?: {
+    freqsHz: number[];
+    groupDelayMs: number[];
+    ceilingMs: number[];
+    peakMs?: number;
+    label?: string;
+  } | null;
+  rolloffMarkerHz?: number | null;
+  rolloffMarkerLabel?: string;
+  showCabinModalGuide?: boolean;
+  showHarmonics?: boolean;
   passbandHz?: [number | null, number | null];
   rawColor?: string;
   predictedColor?: string;
@@ -153,7 +170,7 @@ function buildDynamicFreqTicks(
   return chosen.length > 0 ? chosen : [Math.round(xLo), Math.round(xHi)];
 }
 
-const PAIR_COLORS = ["#f59e0b", "#34d399", "#38bdf8", "#a78bfa", "#ff8ca0"];
+const PAIR_COLORS = OKABE_ITO_COLORS;
 
 function buildWrappedPhaseSegments(
   freqs: number[],
@@ -240,6 +257,30 @@ function computeAutoYAxis(values: number[]): {
     ticks.push(t);
   }
   return { minDb, maxDb, spanDb, ticks };
+}
+
+function computeRewScaleBounds(values: number[]): {
+  minDb: number;
+  maxDb: number;
+  spanDb: number;
+  ticks: number[];
+} {
+  const finite = values.filter((v) => Number.isFinite(v));
+  let med = 65;
+  if (finite.length > 0) {
+    const s = [...finite].sort((a, b) => a - b);
+    const m = s.length >> 1;
+    med = s.length % 2 === 0 ? (s[m - 1] + s[m]) / 2 : s[m];
+  }
+  const midRaw = Math.round(med / 5) * 5;
+  const mid = Number.isFinite(midRaw) ? midRaw : 65;
+  const minDb = mid - 25;
+  const maxDb = mid + 25;
+  const ticks: number[] = [];
+  for (let db = minDb; db <= maxDb; db += 5) {
+    ticks.push(db);
+  }
+  return { minDb, maxDb, spanDb: 50, ticks };
 }
 
 function interpLogFreq(freqs: number[], values: number[], targetHz: number): number {
@@ -351,6 +392,11 @@ export function AcousticChart({
   selectedCurveId,
   pairTargets,
   sumSeries,
+  groupDelaySeries,
+  rolloffMarkerHz = null,
+  rolloffMarkerLabel,
+  showCabinModalGuide = false,
+  showHarmonics = true,
   passbandHz,
   rawColor,
   predictedColor,
@@ -367,14 +413,17 @@ export function AcousticChart({
 }: Props) {
   const baseChartUid = useId().replace(/[^a-zA-Z0-9_-]/g, "");
   const clipId = `eq-plot-clip-${baseChartUid}`;
+  const [visualGuideEnabled, setVisualGuideEnabled] = useVisualGuide();
   const [isInspectorOpen, setIsInspectorOpen] = useState(false);
   const [xRangeHz, setXRangeHz] = useState<[number, number]>([20, 20000]);
   const [xMinDraft, setXMinDraft] = useState<string>("20");
   const [xMaxDraft, setXMaxDraft] = useState<string>("20000");
   const [manualYRange, setManualYRange] = useState<[number | null, number | null]>([null, null]);
+  const [rewScaleMode, setRewScaleMode] = useState(false);
   const [yMinDraft, setYMinDraft] = useState<string>("");
   const [yMaxDraft, setYMaxDraft] = useState<string>("");
   const [smoothingDenom, setSmoothingDenom] = useState<DisplaySmoothingDenom>(0);
+  const [hoverFreqHz, setHoverFreqHz] = useState<number | null>(null);
   const [dragZoom, setDragZoom] = useState<{
     startX: number;
     currentX: number;
@@ -413,9 +462,13 @@ export function AcousticChart({
     freq_hz: number;
     before_db: number;
     after_db: number;
+    driver_a_db?: number;
+    driver_b_db?: number;
     x: number;
     yBefore: number;
     yAfter: number;
+    yDriverA?: number;
+    yDriverB?: number;
   } | null>(null);
 
   const applyXDomain = (lo: number, hi: number) => {
@@ -434,10 +487,16 @@ export function AcousticChart({
   const resetXDomain = () => applyXDomain(20, 20000);
 
   const resetYDomain = () => {
+    setRewScaleMode(false);
     setManualYRange([null, null]);
     setYMinDraft("");
     setYMaxDraft("");
   };
+
+  useEffect(() => {
+    setDragZoom(null);
+    setHoverFreqHz(null);
+  }, [isInspectorOpen]);
 
   useEffect(() => {
     if (!isInspectorOpen) return;
@@ -485,7 +544,8 @@ export function AcousticChart({
     (mode === "snr" && Boolean(series.length > 0 || plot?.fr || ambientPlot?.fr)) ||
     (mode === "fr" && series.length > 0) ||
     (mode === "impulse" && Boolean(etcSeries.length > 0)) ||
-    (mode === "phase" && Boolean(phaseSeries.length > 0));
+    (mode === "phase" && Boolean(phaseSeries.length > 0)) ||
+    (mode === "group_delay" && Boolean(groupDelaySeries?.freqsHz?.length));
 
   if (!plot && !hasEqOverlay && !hasTargetOnly && !hasPhaseDelta && !hasSpecial) {
     return (
@@ -496,7 +556,7 @@ export function AcousticChart({
   }
 
   const W = 700;
-  const H = 225;
+  const H = 260;
   const PAD = 38;
   const xOf = (f: number) =>
     PAD + ((Math.log10(Math.max(20, Math.min(20000, f))) - Math.log10(20)) / 3) * (W - 2 * PAD);
@@ -507,7 +567,7 @@ export function AcousticChart({
       <text
         x={xOf(hz)}
         y={H - 12}
-        fill="#6c7480"
+        fill="#8b94a3"
         fontSize="10"
         fontFamily="Cascadia Mono, Consolas, monospace"
         textAnchor="middle"
@@ -529,7 +589,7 @@ export function AcousticChart({
       <text
         x={xOfWide(hz)}
         y={H - 9}
-        fill="#6c7480"
+        fill="#8b94a3"
         fontSize="10"
         fontFamily="Cascadia Mono, Consolas, monospace"
         textAnchor="middle"
@@ -538,6 +598,140 @@ export function AcousticChart({
       </text>
     </g>
   ));
+  const svgCoordsFromEvent = (
+    e: React.MouseEvent<SVGSVGElement>,
+    chartW: number,
+    chartH: number
+  ): { sx: number; sy: number } | null => {
+    const svg = e.currentTarget;
+    const ctm = svg.getScreenCTM?.();
+    if (ctm) {
+      try {
+        const inv = ctm.inverse();
+        const pt = new DOMPoint(e.clientX, e.clientY).matrixTransform(inv);
+        if (Number.isFinite(pt.x) && Number.isFinite(pt.y)) {
+          return { sx: pt.x, sy: pt.y };
+        }
+      } catch {
+        // fallback to client rect scaling
+      }
+    }
+    const rect = svg.getBoundingClientRect();
+    if (rect.width <= 0 || rect.height <= 0) return null;
+    return {
+      sx: ((e.clientX - rect.left) / rect.width) * chartW,
+      sy: ((e.clientY - rect.top) / rect.height) * chartH,
+    };
+  };
+  const freqFromEventX = (
+    e: React.MouseEvent<SVGSVGElement>,
+    chartW: number,
+    loHz = 20,
+    hiHz = 20000,
+    chartH = H
+  ): number | null => {
+    const coords = svgCoordsFromEvent(e, chartW, chartH);
+    if (!coords) return null;
+    if (coords.sx < PAD_LEFT - 4 || coords.sx > chartW - PAD_RIGHT + 4) return null;
+    const clampedX = Math.max(PAD_LEFT, Math.min(chartW - PAD_RIGHT, coords.sx));
+    const innerW = Math.max(1, chartW - PAD_LEFT - PAD_RIGHT);
+    const logLo = Math.log10(Math.max(10, loHz));
+    const logSpan = Math.max(0.05, Math.log10(Math.max(loHz + 1, hiHz)) - logLo);
+    return Math.pow(10, logLo + ((clampedX - PAD_LEFT) / innerW) * logSpan);
+  };
+  const renderFreqCrosshairOverlay = (
+    x: number,
+    chartW: number,
+    chartH: number,
+    headerText: string,
+    rows: Array<{ text: string; color: string }>,
+    dots?: Array<{ y: number; color: string }>
+  ) => {
+    const rowH = rows.length > 6 && chartH <= 280 ? 11.5 : 13;
+    const availH = Math.max(40, chartH - PAD_TOP - PAD_BOTTOM - 4);
+    const maxRows = Math.max(1, Math.floor((availH - 22) / rowH));
+    const displayRows =
+      rows.length > maxRows
+        ? maxRows === 1
+          ? rows.slice(0, 1)
+          : [...rows.slice(0, maxRows - 1), { text: `+${rows.length - (maxRows - 1)} more…`, color: "#94a3b8" }]
+        : rows;
+    const boxW = 228;
+    const boxH = 22 + displayRows.length * rowH;
+    const rawBoxX = x > chartW - boxW - 24 ? x - boxW - 8 : x + 8;
+    const boxX = Math.max(PAD_LEFT + 4, Math.min(chartW - PAD_RIGHT - boxW - 4, rawBoxX));
+    const boxY = Math.max(PAD_TOP + 2, Math.min(chartH - PAD_BOTTOM - boxH - 2, PAD_TOP + 6));
+    return (
+      <g pointerEvents="none">
+        <line
+          x1={x}
+          y1={PAD_TOP}
+          x2={x}
+          y2={chartH - PAD_BOTTOM}
+          stroke="rgba(255,255,255,0.28)"
+          strokeDasharray="2 2"
+        />
+        {dots?.map((d, idx) =>
+          Number.isFinite(d.y) ? (
+            <circle
+              key={`xh-dot-${idx}`}
+              cx={x}
+              cy={Math.max(PAD_TOP, Math.min(chartH - PAD_BOTTOM, d.y))}
+              r={3.5}
+              fill={d.color}
+              stroke="#090a0c"
+              strokeWidth="1.1"
+            />
+          ) : null
+        )}
+        <rect
+          x={boxX}
+          y={boxY}
+          width={boxW}
+          height={boxH}
+          rx={4}
+          fill="rgba(12, 15, 22, 0.94)"
+          stroke="rgba(255, 255, 255, 0.22)"
+        />
+        <text
+          x={boxX + 8}
+          y={boxY + 14}
+          fill="#f1f5f9"
+          fontSize="9.5"
+          fontFamily="Cascadia Mono, Consolas, monospace"
+        >
+          {headerText}
+        </text>
+        {displayRows.map((r, idx) => (
+          <text
+            key={`xh-row-${idx}`}
+            x={boxX + 8}
+            y={boxY + 14 + rowH + idx * rowH}
+            fill={r.color}
+            fontSize="8.8"
+            fontFamily="Cascadia Mono, Consolas, monospace"
+          >
+            {r.text}
+          </text>
+        ))}
+      </g>
+    );
+  };
+  const renderVisualGuideToggle = (extraTitle?: string) => (
+    <button
+      type="button"
+      className={`btn sm ${visualGuideEnabled ? "primary" : ""}`}
+      onClick={() => setVisualGuideEnabled(!visualGuideEnabled)}
+      style={{ fontSize: "0.68rem", padding: "0.14rem 0.45rem" }}
+      title={
+        extraTitle ||
+        "Toggle psychoacoustic Visual Guide overlays ON/OFF (persists across charts for bare REW-style inspection)"
+      }
+    >
+      Visual Guide: {visualGuideEnabled ? "ON" : "OFF"}
+    </button>
+  );
+
   const renderDbAxis = (ticks: number[], yOfWide: (db: number) => number) => (
     <>
       {ticks.map((db) => (
@@ -566,15 +760,22 @@ export function AcousticChart({
     </>
   );
 
-  if ((mode === "fr" || mode === "delta") && (hasEqOverlay || hasTargetOnly || plot?.fr || series.length > 0)) {
+  if (
+    (mode === "fr" || mode === "delta" || mode === "snr") &&
+    (hasEqOverlay ||
+      hasTargetOnly ||
+      plot?.fr ||
+      series.length > 0 ||
+      (mode === "snr" && Boolean(ambientPlot?.fr)))
+  ) {
     const xLo = xRangeHz[0];
     const xHi = xRangeHz[1];
     const isZoomed = xLo > 20 || xHi < 20000;
     const isModifiedView =
-      isZoomed || manualYRange[0] !== null || manualYRange[1] !== null || smoothingDenom !== 0;
+      isZoomed || manualYRange[0] !== null || manualYRange[1] !== null || rewScaleMode || smoothingDenom !== 0;
 
     const ambientAudible =
-      showAmbient && ambientPlot?.fr?.frequencies_hz?.length && ambientPlot?.fr?.magnitude_db?.length
+      (showAmbient || mode === "snr") && ambientPlot?.fr?.frequencies_hz?.length && ambientPlot?.fr?.magnitude_db?.length
         ? filterAudiblePoints(ambientPlot.fr.frequencies_hz, ambientPlot.fr.magnitude_db)
         : null;
     const ambientFreqs = ambientAudible ? ambientAudible.map((p) => p.f) : null;
@@ -806,7 +1007,7 @@ export function AcousticChart({
           <text
             x={xOfView(hz)}
             y={chartH - 9}
-            fill="#6c7480"
+            fill="#8b94a3"
             fontSize="10"
             fontFamily="Cascadia Mono, Consolas, monospace"
             textAnchor="middle"
@@ -860,15 +1061,14 @@ export function AcousticChart({
           ? xHi
           : effAxisLpf;
 
-      const svgDragHandlers =
-        expanded || enableInspector
+      const svgDragHandlers = {
+        ...(expanded || enableInspector
           ? {
               onMouseDown: (e: React.MouseEvent<SVGSVGElement>) => {
                 if (e.button !== 0) return;
-                const rect = e.currentTarget.getBoundingClientRect();
-                if (rect.width <= 0 || rect.height <= 0) return;
-                const sx = ((e.clientX - rect.left) / rect.width) * chartW;
-                const sy = ((e.clientY - rect.top) / rect.height) * chartH;
+                const coords = svgCoordsFromEvent(e, chartW, chartH);
+                if (!coords) return;
+                const { sx, sy } = coords;
                 if (sx < PAD_LEFT || sx > chartW - PAD_RIGHT || sy < PAD_TOP || sy > chartH - PAD_BOTTOM) return;
                 setDragZoom({
                   startX: sx,
@@ -880,22 +1080,25 @@ export function AcousticChart({
                   padRight: PAD_RIGHT,
                 });
               },
-              onMouseMove: (e: React.MouseEvent<SVGSVGElement>) => {
-                if (!dragZoom) return;
-                const rect = e.currentTarget.getBoundingClientRect();
-                if (rect.width <= 0) return;
-                const sx = Math.max(
-                  PAD_LEFT,
-                  Math.min(chartW - PAD_RIGHT, ((e.clientX - rect.left) / rect.width) * chartW)
-                );
-                if (Math.abs(sx - dragZoom.startX) > 4) {
-                  setHoveredEqOverlay(null);
-                  setHoveredPeqBand(null);
-                }
-                setDragZoom((prev) => (prev ? { ...prev, currentX: sx } : null));
-              },
             }
-          : {};
+          : {}),
+        onMouseMove: (e: React.MouseEvent<SVGSVGElement>) => {
+          const fHz = freqFromEventX(e, chartW, xLo, xHi, chartH);
+          setHoverFreqHz(fHz);
+          if (!dragZoom) return;
+          const coords = svgCoordsFromEvent(e, chartW, chartH);
+          if (!coords) return;
+          const sx = Math.max(PAD_LEFT, Math.min(chartW - PAD_RIGHT, coords.sx));
+          if (Math.abs(sx - dragZoom.startX) > 4) {
+            setHoveredEqOverlay(null);
+            setHoveredPeqBand(null);
+          }
+          setDragZoom((prev) => (prev ? { ...prev, currentX: sx } : null));
+        },
+        onMouseLeave: () => {
+          setHoverFreqHz(null);
+        },
+      };
 
       const renderDragMarquee = () => {
         if (!dragZoom || Math.abs(dragZoom.currentX - dragZoom.startX) < 6) return null;
@@ -916,7 +1119,7 @@ export function AcousticChart({
       };
 
       const renderTopRightControls = () => {
-        if (expanded || !enableInspector) return null;
+        if (expanded) return null;
         return (
           <div
             className="row"
@@ -928,13 +1131,14 @@ export function AcousticChart({
               gap: "0.3rem",
             }}
           >
-            {isModifiedView && (
+            {enableInspector && isModifiedView && (
               <button
                 type="button"
                 className="btn sm"
                 onClick={() => {
                   resetXDomain();
                   resetYDomain();
+                  setRewScaleMode(false);
                   setSmoothingDenom(0);
                 }}
                 style={{ fontSize: "0.68rem", padding: "0.14rem 0.42rem" }}
@@ -943,22 +1147,149 @@ export function AcousticChart({
                 Reset View
               </button>
             )}
-            <button
-              type="button"
-              className="btn sm"
-              onClick={() => setIsInspectorOpen(true)}
-              style={{ fontSize: "0.7rem", padding: "0.16rem 0.5rem" }}
-              title="Open fullscreen Graph Inspector (X/Y zoom, presets, display smoothing)"
-            >
-              Expand / Inspect
-            </button>
+            {renderVisualGuideToggle()}
+            {enableInspector && (
+              <button
+                type="button"
+                className="btn sm"
+                onClick={() => setIsInspectorOpen(true)}
+                style={{ fontSize: "0.7rem", padding: "0.16rem 0.5rem" }}
+                title="Open fullscreen Graph Inspector (X/Y zoom, presets, display smoothing)"
+              >
+                Expand / Inspect
+              </button>
+            )}
           </div>
         );
       };
 
-      const useWideLayout = mode === "fr" && series.length > 0;
+      const renderFrVisualGuides = (
+        xOfFn: (f: number) => number,
+        yOfFn: (db: number) => number,
+        chartW: number,
+        chartH: number,
+        targetFreqs: number[] | null,
+        targetVals: number[] | null
+      ) => {
+        if (!visualGuideEnabled) return null;
+        const corridorPoly =
+          showTarget && targetFreqs?.length && targetVals?.length === targetFreqs.length
+            ? [
+                ...targetFreqs.map((f, i) => `${xOfFn(f).toFixed(1)},${yOfFn(targetVals[i] + 2.5).toFixed(1)}`),
+                ...[...targetFreqs]
+                  .reverse()
+                  .map(
+                    (f, rIdx) =>
+                      `${xOfFn(f).toFixed(1)},${yOfFn(targetVals[targetVals.length - 1 - rIdx] - 2.5).toFixed(1)}`
+                  ),
+              ].join(" ")
+            : null;
+        const snrMaskPoly =
+          mode === "snr" && ambientFreqs?.length && ambientSmoothedMags?.length === ambientFreqs.length
+            ? [
+                ...ambientFreqs.map(
+                  (f, i) => `${xOfFn(f).toFixed(1)},${yOfFn(ambientSmoothedMags[i] + 8.0).toFixed(1)}`
+                ),
+                ...[...ambientFreqs]
+                  .reverse()
+                  .map(
+                    (f, rIdx) =>
+                      `${xOfFn(f).toFixed(1)},${yOfFn(
+                        ambientSmoothedMags[ambientSmoothedMags.length - 1 - rIdx]
+                      ).toFixed(1)}`
+                  ),
+              ].join(" ")
+            : null;
+        const snrMaskTopPts =
+          mode === "snr" && ambientFreqs?.length && ambientSmoothedMags?.length === ambientFreqs.length
+            ? ambientFreqs
+                .map((f, i) => `${xOfFn(f).toFixed(1)},${yOfFn(ambientSmoothedMags[i] + 8.0).toFixed(1)}`)
+                .join(" ")
+            : null;
+        const showModal350 = showCabinModalGuide && 350 >= xLo && 350 <= xHi;
+        const showRolloff =
+          rolloffMarkerHz != null &&
+          Number.isFinite(rolloffMarkerHz) &&
+          rolloffMarkerHz >= xLo &&
+          rolloffMarkerHz <= xHi;
+
+        return (
+          <g pointerEvents="none">
+            {corridorPoly && <polygon points={corridorPoly} fill="rgba(226, 232, 240, 0.06)" />}
+            {snrMaskPoly && <polygon points={snrMaskPoly} fill="rgba(100, 116, 139, 0.10)" />}
+            {snrMaskTopPts && (
+              <polyline
+                fill="none"
+                stroke="rgba(148, 163, 184, 0.34)"
+                strokeWidth="1.0"
+                strokeDasharray="2 3"
+                points={snrMaskTopPts}
+              />
+            )}
+            {showModal350 && (
+              <>
+                <line
+                  x1={xOfFn(350)}
+                  y1={PAD_TOP}
+                  x2={xOfFn(350)}
+                  y2={chartH - PAD_BOTTOM}
+                  stroke="rgba(148, 163, 184, 0.28)"
+                  strokeDasharray="3 3"
+                />
+                <text
+                  x={Math.min(chartW - PAD_RIGHT - 64, xOfFn(350) + 4)}
+                  y={PAD_TOP + 11}
+                  fill="#94a3b8"
+                  fontSize="8.5"
+                  fontFamily="Cascadia Mono, Consolas, monospace"
+                >
+                  350 Hz Modal
+                </text>
+              </>
+            )}
+            {showRolloff && rolloffMarkerHz && (
+              <>
+                <line
+                  x1={xOfFn(rolloffMarkerHz)}
+                  y1={PAD_TOP}
+                  x2={xOfFn(rolloffMarkerHz)}
+                  y2={chartH - PAD_BOTTOM}
+                  stroke="rgba(245, 158, 11, 0.60)"
+                  strokeWidth="1.2"
+                  strokeDasharray="4 3"
+                />
+                <text
+                  x={Math.min(chartW - PAD_RIGHT - 74, xOfFn(rolloffMarkerHz) + 4)}
+                  y={PAD_TOP + 22}
+                  fill="#fbbf24"
+                  fontSize="8.5"
+                  fontFamily="Cascadia Mono, Consolas, monospace"
+                >
+                  {rolloffMarkerLabel || `LF ${Math.round(rolloffMarkerHz)} Hz`}
+                </text>
+              </>
+            )}
+          </g>
+        );
+      };
+
+      const activeWideSeries: AcousticChartSeries[] =
+        series.length > 0
+          ? series
+          : mode === "snr" && plot?.fr
+          ? [
+              {
+                id: "active",
+                label: "Active MMM",
+                color: "#f1f5f9",
+                frequencies_hz: plot.fr.frequencies_hz,
+                magnitude_db: plot.fr.magnitude_db,
+              },
+            ]
+          : [];
+      const useWideLayout = (mode === "fr" && activeWideSeries.length > 0) || mode === "snr";
       if (useWideLayout) {
-        const seriesPoints = series.map((s) => {
+        const seriesPoints = activeWideSeries.map((s) => {
           const ptsArr = filterAudiblePoints(s.frequencies_hz, s.magnitude_db);
           const fArr = ptsArr.map((p) => p.f);
           const smoothedDb = smoothFrCurve(
@@ -974,6 +1305,7 @@ export function AcousticChart({
         const refFreqs =
           (freqsOverrideHz && freqsOverrideHz.length > 0 ? freqsOverrideHz : null) ||
           seriesPoints[0]?.ptsArr.map((p) => p.f) ||
+          ambientFreqs ||
           [];
         const resampledSeriesY = seriesPoints.map((s) =>
           refFreqs.map((f) =>
@@ -988,17 +1320,31 @@ export function AcousticChart({
           targetDb && freqsOverrideHz && targetDb.length === freqsOverrideHz.length
             ? refFreqs.map((f) => interpLogFreq(freqsOverrideHz, targetDb, f))
             : null;
-        const autoBounds = computePassbandEqYAxis({
-          freqs: refFreqs,
-          rawDb: resampledSeriesY[0] || [],
-          targetDb: refTargetForAxis,
-          extraDb: resampledSeriesY.slice(1),
-          hpfHz: axisHpfParam,
-          lpfHz: axisLpfParam,
-        });
+        const inRangeSnrVals =
+          mode === "snr"
+            ? [
+                ...seriesPoints.flatMap((s) =>
+                  s.ptsArr.filter((p) => p.f >= xLo && p.f <= xHi).map((p) => p.db)
+                ),
+                ...(ambientSmoothedMags && ambientFreqs
+                  ? ambientSmoothedMags.filter((_, idx) => ambientFreqs[idx] >= xLo && ambientFreqs[idx] <= xHi)
+                  : []),
+              ]
+            : [];
+        const autoBounds =
+          mode === "snr"
+            ? computeAutoYAxis(inRangeSnrVals)
+            : computePassbandEqYAxis({
+                freqs: refFreqs,
+                rawDb: resampledSeriesY[0] || [],
+                targetDb: refTargetForAxis,
+                extraDb: resampledSeriesY.slice(1),
+                hpfHz: axisHpfParam,
+                lpfHz: axisLpfParam,
+              });
         let autoMinDb = autoBounds.minDb;
         const autoMaxDb = autoBounds.maxDb;
-        if (ambientSmoothedMags && ambientFreqs && manualYRange[0] === null) {
+        if (mode !== "snr" && ambientSmoothedMags && ambientFreqs && manualYRange[0] === null) {
           const ambInRange = ambientSmoothedMags.filter(
             (v, idx) => ambientFreqs[idx] >= xLo && ambientFreqs[idx] <= xHi && Number.isFinite(v)
           );
@@ -1007,10 +1353,40 @@ export function AcousticChart({
             autoMinDb = Math.min(autoMinDb, Math.max(autoMinDb - 30, ambMin));
           }
         }
-        const minDb = manualYRange[0] !== null ? manualYRange[0] : autoMinDb;
-        const maxDb = Math.max(minDb + 5, manualYRange[1] !== null ? manualYRange[1] : autoMaxDb);
+        const rewAllY =
+          rewScaleMode && manualYRange[0] === null && manualYRange[1] === null
+            ? [
+                ...seriesPoints.flatMap((s) =>
+                  s.ptsArr
+                    .filter(
+                      (p) =>
+                        p.f >= Math.max(xLo, axisHpfParam ?? xLo) &&
+                        p.f <= Math.min(xHi, axisLpfParam ?? xHi)
+                    )
+                    .map((p) => p.db)
+                ),
+                ...(refTargetForAxis && showTarget
+                  ? refTargetForAxis.filter(
+                      (_, idx) =>
+                        refFreqs[idx] >= Math.max(xLo, axisHpfParam ?? xLo) &&
+                        refFreqs[idx] <= Math.min(xHi, axisLpfParam ?? xHi)
+                    )
+                  : []),
+                ...((mode === "snr" || seriesPoints.length === 0) && ambientSmoothedMags && ambientFreqs
+                  ? ambientSmoothedMags.filter((_, idx) => ambientFreqs[idx] >= xLo && ambientFreqs[idx] <= xHi)
+                  : []),
+              ]
+            : [];
+        const rewBounds =
+          rewScaleMode && manualYRange[0] === null && manualYRange[1] === null
+            ? computeRewScaleBounds(rewAllY.length > 0 ? rewAllY : [autoMinDb + 15, autoMaxDb - 10])
+            : null;
+        const minDb = rewBounds ? rewBounds.minDb : manualYRange[0] !== null ? manualYRange[0] : autoMinDb;
+        const maxDb = rewBounds
+          ? rewBounds.maxDb
+          : Math.max(minDb + 5, manualYRange[1] !== null ? manualYRange[1] : autoMaxDb);
         const spanDb = Math.max(5, maxDb - minDb);
-        const ticks = buildDynamicYAxisTicks(minDb, maxDb);
+        const ticks = rewBounds ? rewBounds.ticks : buildDynamicYAxisTicks(minDb, maxDb);
 
         const uniqueSpeakerCount = new Set(
           seriesPoints.map((s) => s.id.replace(/_(raw|est)$/, ""))
@@ -1165,15 +1541,23 @@ export function AcousticChart({
               {renderViewDbAxis(ticks, yOfWide)}
               {renderViewGrid}
               <g clipPath={`url(#${localClipId})`}>
+                {renderFrVisualGuides(
+                  xOfView,
+                  yOfWide,
+                  chartW,
+                  chartH,
+                  freqsOverrideHz || null,
+                  targetDb || null
+                )}
                 {renderAnnotationsBackdrop(xOfView, chartW, chartH)}
                 {renderSummedPeqOverlays()}
                 {ambientPts && (
                   <polyline
                     fill="none"
-                    stroke="#94a3b8"
-                    strokeWidth="1.3"
-                    strokeDasharray="4 4"
-                    strokeOpacity={0.78}
+                    stroke="#64748b"
+                    strokeWidth="1.5"
+                    strokeDasharray="4 3"
+                    strokeOpacity={0.82}
                     pointerEvents="none"
                     points={ambientPts}
                   />
@@ -1200,9 +1584,10 @@ export function AcousticChart({
                 {tgtOverlayPts && (
                   <polyline
                     fill="none"
-                    stroke="#38bdf8"
+                    stroke="#e2e8f0"
                     strokeWidth="1.5"
                     strokeDasharray="5 4"
+                    strokeOpacity={0.9}
                     pointerEvents="none"
                     points={tgtOverlayPts}
                   />
@@ -1211,14 +1596,65 @@ export function AcousticChart({
                 {renderSummedPeqMarkers()}
                 {renderDragMarquee()}
               </g>
+              {hoverFreqHz !== null &&
+                !dragZoom &&
+                !hoveredEqOverlay &&
+                !hoveredPeqBand &&
+                hoverFreqHz >= xLo &&
+                hoverFreqHz <= xHi &&
+                (() => {
+                  const rows: Array<{ text: string; color: string }> = [];
+                  const dots: Array<{ y: number; color: string }> = [];
+                  for (const s of seriesPoints) {
+                    if (!s.ptsArr.length) continue;
+                    const db = interpLogFreq(
+                      s.ptsArr.map((p) => p.f),
+                      s.ptsArr.map((p) => p.db),
+                      hoverFreqHz
+                    );
+                    if (!Number.isFinite(db)) continue;
+                    const shortLabel = s.label.length > 18 ? `${s.label.slice(0, 17)}…` : s.label;
+                    rows.push({ text: `${shortLabel}: ${db.toFixed(1)} dB`, color: s.color });
+                    dots.push({ y: yOfWide(db), color: s.color });
+                  }
+                  if (tgtOverlayPts && targetDb && freqsOverrideHz) {
+                    const tDb = interpLogFreq(freqsOverrideHz, targetDb, hoverFreqHz);
+                    if (Number.isFinite(tDb)) {
+                      rows.push({ text: `Target: ${tDb.toFixed(1)} dB`, color: "#e2e8f0" });
+                      dots.push({ y: yOfWide(tDb), color: "#e2e8f0" });
+                    }
+                  }
+                  if (ambientPts && ambientFreqs && ambientSmoothedMags) {
+                    const aDb = interpLogFreq(ambientFreqs, ambientSmoothedMags, hoverFreqHz);
+                    if (Number.isFinite(aDb)) {
+                      rows.push({ text: `Ambient: ${aDb.toFixed(1)} dB`, color: "#94a3b8" });
+                      dots.push({ y: yOfWide(aDb), color: "#64748b" });
+                    }
+                  }
+                  if (!rows.length) return null;
+                  const hdr =
+                    hoverFreqHz >= 1000
+                      ? `${(hoverFreqHz / 1000).toFixed(2)} kHz`
+                      : `${Math.round(hoverFreqHz)} Hz`;
+                  return renderFreqCrosshairOverlay(xOfView(hoverFreqHz), chartW, chartH, hdr, rows, dots);
+                })()}
               {renderEqToolbars(chartW)}
               <text x={PAD_LEFT} y={16} fill="#e4e8ee" fontSize="11" fontFamily="Cascadia Mono, Consolas, monospace">
                 {titleOverride ||
-                  (uniqueSpeakerCount === 1
+                  (mode === "snr"
+                    ? seriesPoints.length > 1 && ambientPts
+                      ? `Measured MMM (${seriesPoints.length} Speakers) vs Cabin Noise Floor (Dashed) | ${minDb}..${maxDb} dB`
+                      : seriesPoints.length === 1 && ambientPts
+                      ? `${seriesPoints[0].label} vs Cabin Noise Floor (Dashed) | ${minDb}..${maxDb} dB`
+                      : seriesPoints.length > 0
+                      ? `${seriesPoints.length === 1 ? seriesPoints[0].label : `${seriesPoints.length} Speakers`} MMM (${minDb}..${maxDb} dB SPL)`
+                      : `Silent Cabin Ambient Floor (${minDb}..${maxDb} dB)`
+                    : uniqueSpeakerCount === 1
                     ? `${seriesPoints[0].label.replace(/\s*\((Raw|Estimated After-EQ)\)$/, "")} (${minDb}..${maxDb} dB SPL)`
                     : `Multi-Speaker Comparison — ${uniqueSpeakerCount} Speakers (${minDb}..${maxDb} dB SPL)`)}
               </text>
             </svg>
+            {(seriesPoints.length > 0 || tgtOverlayPts || ambientPts) && (
             <div
               className="row"
               style={{
@@ -1244,14 +1680,14 @@ export function AcousticChart({
                 </span>
               ))}
               {tgtOverlayPts && (
-                <span className="row" style={{ gap: "0.3rem", color: "#38bdf8" }}>
-                  <span style={{ display: "inline-block", width: 14, borderTop: "2px dashed #38bdf8" }} />
+                <span className="row" style={{ gap: "0.3rem", color: "#e2e8f0" }}>
+                  <span style={{ display: "inline-block", width: 14, borderTop: "2px dashed #e2e8f0", opacity: 0.9 }} />
                   Target
                 </span>
               )}
               {ambientPts && (
                 <span className="row" style={{ gap: "0.3rem", color: "#94a3b8" }}>
-                  <span style={{ display: "inline-block", width: 14, borderTop: "1.5px dashed #94a3b8" }} />
+                  <span style={{ display: "inline-block", width: 14, borderTop: "1.5px dashed #64748b" }} />
                   Ambient Floor
                 </span>
               )}
@@ -1263,6 +1699,7 @@ export function AcousticChart({
                   </span>
                 )}
             </div>
+            )}
           </div>
         );
       }
@@ -1304,10 +1741,46 @@ export function AcousticChart({
           autoMinDb = Math.min(autoMinDb, Math.max(autoMinDb - 30, ambMin));
         }
       }
-      const minDb = manualYRange[0] !== null ? manualYRange[0] : autoMinDb;
-      const maxDb = Math.max(minDb + 5, manualYRange[1] !== null ? manualYRange[1] : autoMaxDb);
+      const rewAllSingleY =
+        rewScaleMode && manualYRange[0] === null && manualYRange[1] === null
+          ? [
+              ...(showRaw && magnitude_db
+                ? magnitude_db.filter(
+                    (_, idx) =>
+                      frequencies_hz[idx] >= Math.max(xLo, axisHpfParam ?? xLo) &&
+                      frequencies_hz[idx] <= Math.min(xHi, axisLpfParam ?? xHi)
+                  )
+                : []),
+              ...(showTarget && targetDb
+                ? targetDb.filter(
+                    (_, idx) =>
+                      frequencies_hz[idx] >= Math.max(xLo, axisHpfParam ?? xLo) &&
+                      frequencies_hz[idx] <= Math.min(xHi, axisLpfParam ?? xHi)
+                  )
+                : []),
+              ...(showPredicted && visPredictedDb
+                ? visPredictedDb.filter(
+                    (_, idx) =>
+                      frequencies_hz[idx] >= Math.max(xLo, axisHpfParam ?? xLo) &&
+                      frequencies_hz[idx] <= Math.min(xHi, axisLpfParam ?? xHi)
+                  )
+                : []),
+            ]
+          : [];
+      const rewSingleBounds =
+        rewScaleMode && manualYRange[0] === null && manualYRange[1] === null
+          ? computeRewScaleBounds(rewAllSingleY.length > 0 ? rewAllSingleY : [autoMinDb + 15, autoMaxDb - 10])
+          : null;
+      const minDb = rewSingleBounds
+        ? rewSingleBounds.minDb
+        : manualYRange[0] !== null
+        ? manualYRange[0]
+        : autoMinDb;
+      const maxDb = rewSingleBounds
+        ? rewSingleBounds.maxDb
+        : Math.max(minDb + 5, manualYRange[1] !== null ? manualYRange[1] : autoMaxDb);
       const spanDb = Math.max(5, maxDb - minDb);
-      const ticks = buildDynamicYAxisTicks(minDb, maxDb);
+      const ticks = rewSingleBounds ? rewSingleBounds.ticks : buildDynamicYAxisTicks(minDb, maxDb);
 
       const yOfWide = (db: number) =>
         chartH - PAD_BOTTOM - ((db - minDb) / spanDb) * (chartH - PAD_TOP - PAD_BOTTOM);
@@ -1381,6 +1854,14 @@ export function AcousticChart({
             {renderViewDbAxis(ticks, yOfWide)}
             {renderViewGrid}
             <g clipPath={`url(#${localClipId})`}>
+              {renderFrVisualGuides(
+                xOfView,
+                yOfWide,
+                chartW,
+                chartH,
+                targetDb && targetDb.length === frequencies_hz.length ? frequencies_hz : null,
+                targetDb && targetDb.length === frequencies_hz.length ? targetDb : null
+              )}
               {renderAnnotationsBackdrop(xOfView, chartW, chartH)}
               {deltaShading?.negPolys.map((pts, idx) => (
                 <polygon key={`dneg-${idx}`} points={pts} fill="rgba(255, 77, 109, 0.22)" pointerEvents="none" />
@@ -1413,10 +1894,10 @@ export function AcousticChart({
               {ambientPts && (
                 <polyline
                   fill="none"
-                  stroke="#94a3b8"
-                  strokeWidth="1.3"
-                  strokeDasharray="4 4"
-                  strokeOpacity={0.78}
+                  stroke="#64748b"
+                  strokeWidth="1.5"
+                  strokeDasharray="4 3"
+                  strokeOpacity={0.82}
                   pointerEvents="none"
                   points={ambientPts}
                 />
@@ -1435,9 +1916,10 @@ export function AcousticChart({
               {tgtPts && (
                 <polyline
                   fill="none"
-                  stroke="#38bdf8"
+                  stroke="#e2e8f0"
                   strokeWidth="1.5"
                   strokeDasharray="5 4"
+                  strokeOpacity={0.9}
                   strokeLinejoin="round"
                   pointerEvents="none"
                   points={tgtPts}
@@ -1560,6 +2042,59 @@ export function AcousticChart({
                 })}
               {renderDragMarquee()}
             </g>
+            {hoverFreqHz !== null &&
+              !dragZoom &&
+              !hoveredEqOverlay &&
+              !hoveredPeqBand &&
+              hoveredSpikeIdx === null &&
+              !hoveredPeqKey &&
+              hoverFreqHz >= xLo &&
+              hoverFreqHz <= xHi &&
+              (() => {
+                const rows: Array<{ text: string; color: string }> = [];
+                const dots: Array<{ y: number; color: string }> = [];
+                if (rawPts && magnitude_db) {
+                  const rDb = interpLogFreq(frequencies_hz, magnitude_db, hoverFreqHz);
+                  if (Number.isFinite(rDb)) {
+                    rows.push({ text: `Raw: ${rDb.toFixed(1)} dB`, color: rawColor || "#f59e0b" });
+                    dots.push({ y: yOfWide(rDb), color: rawColor || "#f59e0b" });
+                  }
+                }
+                if (predPts && visPredictedDb) {
+                  const pDb = interpLogFreq(frequencies_hz, visPredictedDb, hoverFreqHz);
+                  if (Number.isFinite(pDb)) {
+                    rows.push({ text: `Est. After-EQ: ${pDb.toFixed(1)} dB`, color: predictedColor || "#86efac" });
+                    dots.push({ y: yOfWide(pDb), color: predictedColor || "#86efac" });
+                  }
+                }
+                if (tgtPts && targetDb) {
+                  const tDb = interpLogFreq(frequencies_hz, targetDb, hoverFreqHz);
+                  if (Number.isFinite(tDb)) {
+                    rows.push({ text: `Target: ${tDb.toFixed(1)} dB`, color: "#e2e8f0" });
+                    dots.push({ y: yOfWide(tDb), color: "#e2e8f0" });
+                  }
+                }
+                if (oppPts && oppResampled) {
+                  const oDb = interpLogFreq(frequencies_hz, oppResampled, hoverFreqHz);
+                  if (Number.isFinite(oDb)) {
+                    rows.push({ text: `Opposite: ${oDb.toFixed(1)} dB`, color: "#8b94a3" });
+                    dots.push({ y: yOfWide(oDb), color: "#8b94a3" });
+                  }
+                }
+                if (ambientPts && ambientFreqs && ambientSmoothedMags) {
+                  const aDb = interpLogFreq(ambientFreqs, ambientSmoothedMags, hoverFreqHz);
+                  if (Number.isFinite(aDb)) {
+                    rows.push({ text: `Ambient: ${aDb.toFixed(1)} dB`, color: "#94a3b8" });
+                    dots.push({ y: yOfWide(aDb), color: "#64748b" });
+                  }
+                }
+                if (!rows.length) return null;
+                const hdr =
+                  hoverFreqHz >= 1000
+                    ? `${(hoverFreqHz / 1000).toFixed(2)} kHz`
+                    : `${Math.round(hoverFreqHz)} Hz`;
+                return renderFreqCrosshairOverlay(xOfView(hoverFreqHz), chartW, chartH, hdr, rows, dots);
+              })()}
             {renderEqToolbars(chartW)}
             <text x={PAD_LEFT} y={16} fill="#e4e8ee" fontSize="11" fontFamily="Cascadia Mono, Consolas, monospace">
               {titleOverride ||
@@ -1601,8 +2136,8 @@ export function AcousticChart({
                 </span>
               )}
               {tgtPts && (
-                <span className="row" style={{ gap: "0.3rem", color: "#38bdf8" }}>
-                  <span style={{ display: "inline-block", width: 14, borderTop: "2px dashed #38bdf8" }} />
+                <span className="row" style={{ gap: "0.3rem", color: "#e2e8f0" }}>
+                  <span style={{ display: "inline-block", width: 14, borderTop: "2px dashed #e2e8f0", opacity: 0.9 }} />
                   Target
                 </span>
               )}
@@ -1620,7 +2155,7 @@ export function AcousticChart({
               )}
               {ambientPts && (
                 <span className="row" style={{ gap: "0.3rem", color: "#94a3b8" }}>
-                  <span style={{ display: "inline-block", width: 14, borderTop: "1.5px dashed #94a3b8" }} />
+                  <span style={{ display: "inline-block", width: 14, borderTop: "1.5px dashed #64748b" }} />
                   Ambient Floor
                 </span>
               )}
@@ -1891,6 +2426,7 @@ export function AcousticChart({
                           const n = Number(raw);
                           if (Number.isFinite(n)) {
                             const clamped = Math.max(-100, Math.min(160, n));
+                            setRewScaleMode(false);
                             setManualYRange(([, yMax]) => [clamped, yMax]);
                           }
                         }
@@ -1913,6 +2449,7 @@ export function AcousticChart({
                           const n = Number(raw);
                           if (Number.isFinite(n)) {
                             const clamped = Math.max(-100, Math.min(160, n));
+                            setRewScaleMode(false);
                             setManualYRange(([yMin]) => [yMin, clamped]);
                           }
                         }
@@ -1923,9 +2460,26 @@ export function AcousticChart({
                   </label>
                   <button
                     type="button"
+                    className={`btn sm ${rewScaleMode && manualYRange[0] === null && manualYRange[1] === null ? "primary" : ""}`}
+                    onClick={() => {
+                      setManualYRange([null, null]);
+                      setYMinDraft("");
+                      setYMaxDraft("");
+                      setRewScaleMode((prev) => !prev);
+                    }}
+                    style={{ padding: "0.14rem 0.45rem", fontSize: "0.72rem" }}
+                    title="Lock Y-axis to REW standard 5 dB/division (50 dB span)"
+                  >
+                    5 dB/div (REW)
+                  </button>
+                  <button
+                    type="button"
                     className="btn sm"
-                    onClick={resetYDomain}
-                    disabled={manualYRange[0] === null && manualYRange[1] === null}
+                    onClick={() => {
+                      setRewScaleMode(false);
+                      resetYDomain();
+                    }}
+                    disabled={manualYRange[0] === null && manualYRange[1] === null && !rewScaleMode}
                     style={{ padding: "0.14rem 0.45rem", fontSize: "0.72rem" }}
                   >
                     Auto
@@ -1953,6 +2507,8 @@ export function AcousticChart({
                     ))}
                   </select>
                 </label>
+
+                {renderVisualGuideToggle()}
               </div>
 
               {inspectorControls && (
@@ -1980,23 +2536,121 @@ export function AcousticChart({
 
   if (mode === "delta" && hasPhaseDelta) {
     const frequencies_hz = freqsOverrideHz!;
-    const yOf = (deg: number) => H / 2 - (Math.max(-180, Math.min(180, deg)) / 180) * (H / 2 - PAD);
-    const bPts = frequencies_hz.map((f, i) => `${xOf(f).toFixed(1)},${yOf(phaseDeltaBefore![i]).toFixed(1)}`).join(" ");
+    const yOfDeg = (deg: number) =>
+      PAD_TOP + ((180 - Math.max(-180, Math.min(180, deg))) / 360) * (H - PAD_TOP - PAD_BOTTOM);
+    const degTicks = [180, 90, 0, -90, -180];
+    const bPts = frequencies_hz.map((f, i) => `${xOfWide(f).toFixed(1)},${yOfDeg(phaseDeltaBefore![i]).toFixed(1)}`).join(" ");
     const aPts = phaseDeltaAfter
-      ? frequencies_hz.map((f, i) => `${xOf(f).toFixed(1)},${yOf(phaseDeltaAfter[i]).toFixed(1)}`).join(" ")
+      ? frequencies_hz.map((f, i) => `${xOfWide(f).toFixed(1)},${yOfDeg(phaseDeltaAfter[i]).toFixed(1)}`).join(" ")
       : null;
 
     return (
-      <div className="chart-box">
-        <svg viewBox={`0 0 ${W} ${H}`} style={{ width: "100%", height: "auto" }}>
-          <line x1={PAD} y1={H / 2} x2={W - PAD} y2={H / 2} stroke="#262a33" />
-          {freqGrid}
-          <polyline fill="none" stroke="#ff4d6d" strokeWidth="1.6" strokeDasharray="4 3" points={bPts} />
-          {aPts && <polyline fill="none" stroke="#f5f7fa" strokeWidth="2.2" points={aPts} />}
-          <text x={PAD} y={18} fill="#e4e8ee" fontSize="11" fontFamily="Cascadia Mono, Consolas, monospace">
-            Residual Phase (L - R): Before APF (Crimson Dashed) vs After APF (White)
+      <div className="chart-box" style={{ position: "relative" }}>
+        <div className="row" style={{ position: "absolute", top: "5px", right: "8px", zIndex: 5 }}>
+          {renderVisualGuideToggle()}
+        </div>
+        <svg
+          viewBox={`0 0 ${W} ${H}`}
+          style={{ width: "100%", height: "auto" }}
+          onMouseMove={(e) => setHoverFreqHz(freqFromEventX(e, W))}
+          onMouseLeave={() => setHoverFreqHz(null)}
+        >
+          <defs>
+            <clipPath id={clipId}>
+              <rect x={PAD_LEFT} y={PAD_TOP} width={W - PAD_LEFT - PAD_RIGHT} height={H - PAD_TOP - PAD_BOTTOM} />
+            </clipPath>
+          </defs>
+          {degTicks.map((deg) => (
+            <g key={`dd-${deg}`}>
+              <line
+                x1={PAD_LEFT}
+                y1={yOfDeg(deg)}
+                x2={W - PAD_RIGHT}
+                y2={yOfDeg(deg)}
+                stroke={deg === 0 ? "rgba(255,255,255,0.16)" : "rgba(255,255,255,0.06)"}
+                strokeDasharray={deg === 0 ? undefined : "2 3"}
+              />
+              <text
+                x={PAD_LEFT - 6}
+                y={yOfDeg(deg) + 3}
+                fill="#8b94a3"
+                fontSize="9.5"
+                fontFamily="Cascadia Mono, Consolas, monospace"
+                textAnchor="end"
+              >
+                {deg > 0 ? `+${deg}` : deg}°
+              </text>
+            </g>
+          ))}
+          <line x1={PAD_LEFT} y1={PAD_TOP} x2={PAD_LEFT} y2={H - PAD_BOTTOM} stroke="rgba(255,255,255,0.12)" />
+          {freqGridWide}
+          <g clipPath={`url(#${clipId})`}>
+            {visualGuideEnabled && (
+              <g pointerEvents="none">
+                <rect
+                  x={PAD_LEFT}
+                  y={yOfDeg(30)}
+                  width={W - PAD_LEFT - PAD_RIGHT}
+                  height={Math.max(1, yOfDeg(-30) - yOfDeg(30))}
+                  fill="rgba(52, 211, 153, 0.07)"
+                />
+                <text
+                  x={PAD_LEFT + 6}
+                  y={yOfDeg(30) + 10}
+                  fill="rgba(52, 211, 153, 0.78)"
+                  fontSize="8.5"
+                  fontFamily="Cascadia Mono, Consolas, monospace"
+                >
+                  ±30° Inaudible L/R Phase Band
+                </text>
+              </g>
+            )}
+            <polyline fill="none" stroke="#fb7185" strokeWidth="1.6" strokeDasharray="4 3" points={bPts} />
+            {aPts && <polyline fill="none" stroke="#34d399" strokeWidth="2.2" points={aPts} />}
+          </g>
+          {hoverFreqHz !== null &&
+            frequencies_hz.length > 0 &&
+            (() => {
+              const bDeg = interpLogFreq(frequencies_hz, phaseDeltaBefore!, hoverFreqHz);
+              const rows: Array<{ text: string; color: string }> = [
+                { text: `Before APF: ${bDeg >= 0 ? "+" : ""}${Math.round(bDeg)}°`, color: "#fb7185" },
+              ];
+              const dots: Array<{ y: number; color: string }> = [{ y: yOfDeg(bDeg), color: "#fb7185" }];
+              if (phaseDeltaAfter?.length === frequencies_hz.length) {
+                const aDeg = interpLogFreq(frequencies_hz, phaseDeltaAfter, hoverFreqHz);
+                rows.push({ text: `After APF: ${aDeg >= 0 ? "+" : ""}${Math.round(aDeg)}°`, color: "#34d399" });
+                dots.push({ y: yOfDeg(aDeg), color: "#34d399" });
+              }
+              const hdr = hoverFreqHz >= 1000 ? `${(hoverFreqHz / 1000).toFixed(2)} kHz` : `${Math.round(hoverFreqHz)} Hz`;
+              return renderFreqCrosshairOverlay(xOfWide(hoverFreqHz), W, H, hdr, rows, dots);
+            })()}
+          <text x={PAD_LEFT} y={16} fill="#e4e8ee" fontSize="11" fontFamily="Cascadia Mono, Consolas, monospace">
+            Residual Phase Delta (L - R · -180° to +180°)
           </text>
         </svg>
+        <div
+          className="row"
+          style={{
+            gap: "0.75rem",
+            flexWrap: "wrap",
+            fontSize: "0.73rem",
+            color: "var(--text-muted)",
+            padding: "0.25rem 0.5rem 0.1rem",
+            borderTop: "1px solid rgba(255,255,255,0.06)",
+            marginTop: "0.2rem",
+          }}
+        >
+          <span className="row" style={{ gap: "0.3rem", color: "#fb7185" }}>
+            <span style={{ display: "inline-block", width: 14, borderTop: "1.6px dashed #fb7185" }} />
+            Before APF
+          </span>
+          {aPts && (
+            <span className="row" style={{ gap: "0.3rem", color: "#34d399" }}>
+              <span style={{ display: "inline-block", width: 14, borderTop: "2.2px solid #34d399" }} />
+              After APF
+            </span>
+          )}
+        </div>
       </div>
     );
   }
@@ -2022,8 +2676,16 @@ export function AcousticChart({
     const degTicks = [180, 90, 0, -90, -180];
 
     return (
-      <div className="chart-box">
-        <svg viewBox={`0 0 ${W} ${H}`} style={{ width: "100%", height: "auto" }}>
+      <div className="chart-box" style={{ position: "relative" }}>
+        <div className="row" style={{ position: "absolute", top: "5px", right: "8px", zIndex: 5 }}>
+          {renderVisualGuideToggle()}
+        </div>
+        <svg
+          viewBox={`0 0 ${W} ${H}`}
+          style={{ width: "100%", height: "auto" }}
+          onMouseMove={(e) => setHoverFreqHz(freqFromEventX(e, W))}
+          onMouseLeave={() => setHoverFreqHz(null)}
+        >
           <defs>
             <clipPath id={clipId}>
               <rect x={PAD_LEFT} y={PAD_TOP} width={W - PAD_LEFT - PAD_RIGHT} height={H - PAD_TOP - PAD_BOTTOM} />
@@ -2054,6 +2716,26 @@ export function AcousticChart({
           <line x1={PAD_LEFT} y1={PAD_TOP} x2={PAD_LEFT} y2={H - PAD_BOTTOM} stroke="rgba(255,255,255,0.12)" />
           {freqGridWide}
           <g clipPath={`url(#${clipId})`}>
+            {visualGuideEnabled && (
+              <g pointerEvents="none">
+                <rect
+                  x={xOfWide(200)}
+                  y={PAD_TOP}
+                  width={Math.max(1, xOfWide(1200) - xOfWide(200))}
+                  height={H - PAD_TOP - PAD_BOTTOM}
+                  fill="rgba(56, 189, 248, 0.06)"
+                />
+                <text
+                  x={xOfWide(200) + 5}
+                  y={PAD_TOP + 11}
+                  fill="rgba(56, 189, 248, 0.78)"
+                  fontSize="8.5"
+                  fontFamily="Cascadia Mono, Consolas, monospace"
+                >
+                  ITD Imaging Zone (200–1200 Hz)
+                </text>
+              </g>
+            )}
             {activePhaseSeries.map((s) => {
               const segs = buildWrappedPhaseSegments(s.frequencies_hz, s.phase_deg, xOfWide, yOfDeg);
               return segs.map((pts, idx) => (
@@ -2069,10 +2751,38 @@ export function AcousticChart({
               ));
             })}
           </g>
+          {hoverFreqHz !== null &&
+            (() => {
+              const rows: Array<{ text: string; color: string }> = [];
+              const dots: Array<{ y: number; color: string }> = [];
+              for (const s of activePhaseSeries) {
+                if (!s.frequencies_hz.length) continue;
+                let bestIdx = 0;
+                let bestDiff = Math.abs(s.frequencies_hz[0] - hoverFreqHz);
+                for (let i = 1; i < s.frequencies_hz.length; i++) {
+                  const d = Math.abs(s.frequencies_hz[i] - hoverFreqHz);
+                  if (d < bestDiff) {
+                    bestDiff = d;
+                    bestIdx = i;
+                  }
+                }
+                const deg = s.phase_deg[bestIdx];
+                if (!Number.isFinite(deg)) continue;
+                const shortLabel = s.label.length > 18 ? `${s.label.slice(0, 17)}…` : s.label;
+                rows.push({
+                  text: `${shortLabel}: ${deg >= 0 ? "+" : ""}${Math.round(deg)}°`,
+                  color: s.color,
+                });
+                dots.push({ y: yOfDeg(deg), color: s.color });
+              }
+              if (!rows.length) return null;
+              const hdr = hoverFreqHz >= 1000 ? `${(hoverFreqHz / 1000).toFixed(2)} kHz` : `${Math.round(hoverFreqHz)} Hz`;
+              return renderFreqCrosshairOverlay(xOfWide(hoverFreqHz), W, H, hdr, rows, dots);
+            })()}
           <text x={PAD_LEFT} y={16} fill="#e4e8ee" fontSize="11" fontFamily="Cascadia Mono, Consolas, monospace">
             {activePhaseSeries.length === 1
               ? `${activePhaseSeries[0].label} — Phase (-180° to +180°)`
-              : `Phase Alignment Overlay — ${activePhaseSeries.length} Speakers (-180° to +180° · click speaker to isolate)`}
+              : `Phase Alignment Overlay — ${activePhaseSeries.length} Speakers (-180° to +180°)`}
           </text>
         </svg>
       </div>
@@ -2080,23 +2790,192 @@ export function AcousticChart({
   }
 
   if (mode === "distortion" && plot?.distortion) {
-    const { frequencies_hz, thd_percent } = plot.distortion;
-    const maxThd = Math.min(25, Math.max(6, Math.ceil(Math.max(...thd_percent, 5))));
-    const yOf = (v: number) => H - PAD - (Math.min(maxThd, v) / maxThd) * (H - 2 * PAD);
-    const pts = frequencies_hz.map((f, i) => `${xOf(f).toFixed(1)},${yOf(thd_percent[i]).toFixed(1)}`).join(" ");
+    const { frequencies_hz, thd_percent, h2_pct, h3_pct, h5_pct } = plot.distortion;
+    const hasH2 = Boolean(showHarmonics && h2_pct?.length === frequencies_hz.length);
+    const hasH3 = Boolean(showHarmonics && h3_pct?.length === frequencies_hz.length);
+    const hasH5 = Boolean(showHarmonics && h5_pct?.length === frequencies_hz.length);
+    const allDistVals = [
+      ...thd_percent,
+      ...(hasH2 && h2_pct ? h2_pct : []),
+      ...(hasH3 && h3_pct ? h3_pct : []),
+      ...(hasH5 && h5_pct ? h5_pct : []),
+    ].filter((v) => Number.isFinite(v));
+    const maxThd = Math.min(25, Math.max(4, Math.ceil(Math.max(...allDistVals, 3))));
+    const step = maxThd <= 5 ? 1 : maxThd <= 8 ? 2 : maxThd <= 16 ? 4 : 5;
+    const thdTicks: number[] = [];
+    for (let p = 0; p <= maxThd; p += step) {
+      thdTicks.push(p);
+    }
+    if (thdTicks[thdTicks.length - 1] < maxThd) thdTicks.push(maxThd);
+    const yOfThd = (v: number) =>
+      H - PAD_BOTTOM - (Math.min(maxThd, Math.max(0, v)) / maxThd) * (H - PAD_TOP - PAD_BOTTOM);
+    const pts = frequencies_hz.map((f, i) => `${xOfWide(f).toFixed(1)},${yOfThd(thd_percent[i]).toFixed(1)}`).join(" ");
+    const h2Pts = hasH2 && h2_pct
+      ? frequencies_hz.map((f, i) => `${xOfWide(f).toFixed(1)},${yOfThd(h2_pct[i]).toFixed(1)}`).join(" ")
+      : null;
+    const h3Pts = hasH3 && h3_pct
+      ? frequencies_hz.map((f, i) => `${xOfWide(f).toFixed(1)},${yOfThd(h3_pct[i]).toFixed(1)}`).join(" ")
+      : null;
+    const h5Pts = hasH5 && h5_pct
+      ? frequencies_hz.map((f, i) => `${xOfWide(f).toFixed(1)},${yOfThd(h5_pct[i]).toFixed(1)}`).join(" ")
+      : null;
 
     return (
-      <div className="chart-box">
-        <svg viewBox={`0 0 ${W} ${H}`} style={{ width: "100%", height: "auto" }}>
-          {freqGrid}
-          {markerHz && (
-            <line x1={xOf(markerHz)} y1={PAD} x2={xOf(markerHz)} y2={H - PAD} stroke="#f5f7fa" strokeWidth="1.8" strokeDasharray="3 3" />
-          )}
-          <polyline fill="none" stroke="#e5a93b" strokeWidth="2.1" points={pts} />
-          <text x={PAD} y={18} fill="#e4e8ee" fontSize="11" fontFamily="Cascadia Mono, Consolas, monospace">
-            Near-Field THD % (0–{maxThd}%) {markerHz ? `| Recommended HPF: ${markerHz} Hz` : ""}
+      <div className="chart-box" style={{ position: "relative" }}>
+        <div className="row" style={{ position: "absolute", top: "5px", right: "8px", zIndex: 5 }}>
+          {renderVisualGuideToggle()}
+        </div>
+        <svg
+          viewBox={`0 0 ${W} ${H}`}
+          style={{ width: "100%", height: "auto" }}
+          onMouseMove={(e) => setHoverFreqHz(freqFromEventX(e, W))}
+          onMouseLeave={() => setHoverFreqHz(null)}
+        >
+          <defs>
+            <clipPath id={clipId}>
+              <rect x={PAD_LEFT} y={PAD_TOP} width={W - PAD_LEFT - PAD_RIGHT} height={H - PAD_TOP - PAD_BOTTOM} />
+            </clipPath>
+          </defs>
+          {thdTicks.map((pct) => (
+            <g key={`thd-y-${pct}`}>
+              <line
+                x1={PAD_LEFT}
+                y1={yOfThd(pct)}
+                x2={W - PAD_RIGHT}
+                y2={yOfThd(pct)}
+                stroke={pct === 0 ? "rgba(255,255,255,0.12)" : "rgba(255,255,255,0.06)"}
+                strokeDasharray={pct === 0 ? undefined : "2 3"}
+              />
+              <text
+                x={PAD_LEFT - 6}
+                y={yOfThd(pct) + 3}
+                fill="#8b94a3"
+                fontSize="9.5"
+                fontFamily="Cascadia Mono, Consolas, monospace"
+                textAnchor="end"
+              >
+                {pct}%
+              </text>
+            </g>
+          ))}
+          <line x1={PAD_LEFT} y1={PAD_TOP} x2={PAD_LEFT} y2={H - PAD_BOTTOM} stroke="rgba(255,255,255,0.12)" />
+          {freqGridWide}
+          <g clipPath={`url(#${clipId})`}>
+            {visualGuideEnabled && (
+              <g pointerEvents="none">
+                <line
+                  x1={PAD_LEFT}
+                  y1={yOfThd(1.0)}
+                  x2={W - PAD_RIGHT}
+                  y2={yOfThd(1.0)}
+                  stroke="rgba(251, 113, 133, 0.48)"
+                  strokeWidth="1.2"
+                  strokeDasharray="4 3"
+                />
+                <text
+                  x={W - PAD_RIGHT - 6}
+                  y={Math.max(PAD_TOP + 10, yOfThd(1.0) - 4)}
+                  fill="rgba(251, 113, 133, 0.85)"
+                  fontSize="8.5"
+                  fontFamily="Cascadia Mono, Consolas, monospace"
+                  textAnchor="end"
+                >
+                  1.0% H3 Excursion Stress Threshold
+                </text>
+              </g>
+            )}
+            {markerHz && (
+              <line
+                x1={xOfWide(markerHz)}
+                y1={PAD_TOP}
+                x2={xOfWide(markerHz)}
+                y2={H - PAD_BOTTOM}
+                stroke="#f1f5f9"
+                strokeWidth="1.8"
+                strokeDasharray="3 3"
+              />
+            )}
+            {h2Pts && (
+              <polyline fill="none" stroke="#38bdf8" strokeWidth="1.45" strokeDasharray="4 3" points={h2Pts} />
+            )}
+            {h5Pts && (
+              <polyline fill="none" stroke="#a78bfa" strokeWidth="1.35" strokeDasharray="2 2" points={h5Pts} />
+            )}
+            {h3Pts && <polyline fill="none" stroke="#fb7185" strokeWidth="1.75" points={h3Pts} />}
+            <polyline fill="none" stroke="#f59e0b" strokeWidth="2.1" points={pts} />
+          </g>
+          {hoverFreqHz !== null &&
+            frequencies_hz.length > 0 &&
+            (() => {
+              const tPct = interpLogFreq(frequencies_hz, thd_percent, hoverFreqHz);
+              if (!Number.isFinite(tPct)) return null;
+              const rows: Array<{ text: string; color: string }> = [
+                { text: `THD: ${tPct.toFixed(2)}%`, color: "#f59e0b" },
+              ];
+              const dots: Array<{ y: number; color: string }> = [{ y: yOfThd(tPct), color: "#f59e0b" }];
+              if (hasH2 && h2_pct) {
+                const v2 = interpLogFreq(frequencies_hz, h2_pct, hoverFreqHz);
+                rows.push({ text: `H2 (2nd): ${v2.toFixed(2)}%`, color: "#38bdf8" });
+                dots.push({ y: yOfThd(v2), color: "#38bdf8" });
+              }
+              if (hasH3 && h3_pct) {
+                const v3 = interpLogFreq(frequencies_hz, h3_pct, hoverFreqHz);
+                rows.push({ text: `H3 (3rd): ${v3.toFixed(2)}%`, color: "#fb7185" });
+                dots.push({ y: yOfThd(v3), color: "#fb7185" });
+              }
+              if (hasH5 && h5_pct) {
+                const v5 = interpLogFreq(frequencies_hz, h5_pct, hoverFreqHz);
+                rows.push({ text: `H5 (5th): ${v5.toFixed(2)}%`, color: "#a78bfa" });
+                dots.push({ y: yOfThd(v5), color: "#a78bfa" });
+              }
+              const hdr = hoverFreqHz >= 1000 ? `${(hoverFreqHz / 1000).toFixed(2)} kHz` : `${Math.round(hoverFreqHz)} Hz`;
+              return renderFreqCrosshairOverlay(xOfWide(hoverFreqHz), W, H, hdr, rows, dots);
+            })()}
+          <text x={PAD_LEFT} y={16} fill="#e4e8ee" fontSize="11" fontFamily="Cascadia Mono, Consolas, monospace">
+            {titleOverride || `Near-Field Distortion (0–${maxThd}%)`} {markerHz ? `| HPF ${markerHz} Hz` : ""}
           </text>
         </svg>
+        <div
+          className="row"
+          style={{
+            gap: "0.75rem",
+            flexWrap: "wrap",
+            fontSize: "0.73rem",
+            color: "var(--text-muted)",
+            padding: "0.25rem 0.5rem 0.1rem",
+            borderTop: "1px solid rgba(255,255,255,0.06)",
+            marginTop: "0.2rem",
+          }}
+        >
+          <span className="row" style={{ gap: "0.3rem", color: "#f59e0b" }}>
+            <span style={{ display: "inline-block", width: 14, borderTop: "2.1px solid #f59e0b" }} />
+            THD
+          </span>
+          {h2Pts && (
+            <span className="row" style={{ gap: "0.3rem", color: "#38bdf8" }}>
+              <span style={{ display: "inline-block", width: 14, borderTop: "1.5px dashed #38bdf8" }} />
+              H2 (2nd — benign/warm)
+            </span>
+          )}
+          {h3Pts && (
+            <span className="row" style={{ gap: "0.3rem", color: "#fb7185" }}>
+              <span style={{ display: "inline-block", width: 14, borderTop: "1.8px solid #fb7185" }} />
+              H3 (3rd — excursion stress)
+            </span>
+          )}
+          {h5Pts && (
+            <span className="row" style={{ gap: "0.3rem", color: "#a78bfa" }}>
+              <span style={{ display: "inline-block", width: 14, borderTop: "1.4px dotted #a78bfa" }} />
+              H5 (5th)
+            </span>
+          )}
+          {markerHz && (
+            <span className="row" style={{ gap: "0.3rem", color: "#f1f5f9" }}>
+              <span style={{ display: "inline-block", width: 14, borderTop: "1.5px dashed #f1f5f9" }} />
+              HPF @ {markerHz} Hz
+            </span>
+          )}
+        </div>
       </div>
     );
   }
@@ -2110,6 +2989,109 @@ export function AcousticChart({
         : [];
     if (activeEtcSeries.length === 0) return null;
 
+    const renderEtcVisualGuides = (xMsFn: (t: number) => number, yDbFn: (db: number) => number) => {
+      if (!visualGuideEnabled) return null;
+      const oliveCurvePts = [
+        [0.2, -10.0],
+        [0.6, -11.5],
+        [2.0, -14.0],
+        [5.0, -16.0],
+        [10.0, -18.0],
+        [15.0, -19.0],
+      ]
+        .map(([t, db]) => `${xMsFn(t).toFixed(1)},${yDbFn(db).toFixed(1)}`)
+        .join(" ");
+      const distMeters = [1, 2, 3, 4, 5];
+      return (
+        <g pointerEvents="none">
+          <rect
+            x={xMsFn(0)}
+            y={PAD_TOP}
+            width={Math.max(1, xMsFn(0.6) - xMsFn(0))}
+            height={H - PAD_TOP - PAD_BOTTOM}
+            fill="rgba(251, 113, 133, 0.06)"
+          />
+          <rect
+            x={xMsFn(0.6)}
+            y={PAD_TOP}
+            width={Math.max(1, xMsFn(5.0) - xMsFn(0.6))}
+            height={H - PAD_TOP - PAD_BOTTOM}
+            fill="rgba(245, 158, 11, 0.04)"
+          />
+          <line
+            x1={xMsFn(0.6)}
+            y1={PAD_TOP}
+            x2={xMsFn(0.6)}
+            y2={H - PAD_BOTTOM}
+            stroke="rgba(251, 113, 133, 0.25)"
+            strokeDasharray="2 3"
+          />
+          <line
+            x1={xMsFn(5.0)}
+            y1={PAD_TOP}
+            x2={xMsFn(5.0)}
+            y2={H - PAD_BOTTOM}
+            stroke="rgba(148, 163, 184, 0.25)"
+            strokeDasharray="2 3"
+          />
+          {distMeters.map((m) => {
+            const tx = xMsFn(m / 0.343);
+            return (
+              <g key={`etc-dist-${m}`}>
+                <line x1={tx} y1={PAD_TOP} x2={tx} y2={PAD_TOP + 4} stroke="rgba(148, 163, 184, 0.45)" />
+                <text
+                  x={tx}
+                  y={PAD_TOP + 12}
+                  fill="#94a3b8"
+                  fontSize="8.2"
+                  fontFamily="Cascadia Mono, Consolas, monospace"
+                  textAnchor="middle"
+                >
+                  {m}m
+                </text>
+              </g>
+            );
+          })}
+          <polyline
+            fill="none"
+            stroke="#f59e0b"
+            strokeOpacity={0.72}
+            strokeWidth="1.35"
+            strokeDasharray="5 3"
+            points={oliveCurvePts}
+          />
+          <text
+            x={xMsFn(14.8)}
+            y={yDbFn(-19.0) - 4}
+            fill="rgba(245, 158, 11, 0.82)"
+            fontSize="8.2"
+            fontFamily="Cascadia Mono, Consolas, monospace"
+            textAnchor="end"
+          >
+            Olive &amp; Toole Audibility
+          </text>
+          <text
+            x={xMsFn(0.6) + 4}
+            y={H - PAD_BOTTOM - 5}
+            fill="rgba(245, 158, 11, 0.72)"
+            fontSize="8.2"
+            fontFamily="Cascadia Mono, Consolas, monospace"
+          >
+            0.6–5ms Imaging
+          </text>
+          <text
+            x={xMsFn(5.0) + 6}
+            y={H - PAD_BOTTOM - 5}
+            fill="#94a3b8"
+            fontSize="8.2"
+            fontFamily="Cascadia Mono, Consolas, monospace"
+          >
+            5–15ms Late / Space
+          </text>
+        </g>
+      );
+    };
+
     if (activeEtcSeries.length > 1) {
       const maxMs = 15.0;
       const xMs = (t: number) =>
@@ -2118,10 +3100,9 @@ export function AcousticChart({
         H - PAD_BOTTOM - ((Math.max(-40, Math.min(0, db)) - -40) / 40) * (H - PAD_TOP - PAD_BOTTOM);
 
       const handleMultiEtcMove = (e: React.MouseEvent<SVGSVGElement>) => {
-        const rect = e.currentTarget.getBoundingClientRect();
-        if (rect.width <= 0) return;
-        const svgX = ((e.clientX - rect.left) / rect.width) * W;
-        const clampedX = Math.max(PAD_LEFT, Math.min(W - PAD_RIGHT, svgX));
+        const coords = svgCoordsFromEvent(e, W, H);
+        if (!coords) return;
+        const clampedX = Math.max(PAD_LEFT, Math.min(W - PAD_RIGHT, coords.sx));
         setMultiEtcHoverMs(((clampedX - PAD_LEFT) / (W - PAD_LEFT - PAD_RIGHT)) * maxMs);
       };
 
@@ -2145,13 +3126,17 @@ export function AcousticChart({
           : [];
 
       return (
-        <div className="chart-box">
+        <div className="chart-box" style={{ position: "relative" }}>
+          <div className="row" style={{ position: "absolute", top: "5px", right: "8px", zIndex: 5 }}>
+            {renderVisualGuideToggle()}
+          </div>
           <svg
             viewBox={`0 0 ${W} ${H}`}
             style={{ width: "100%", height: "auto" }}
             onMouseMove={handleMultiEtcMove}
             onMouseLeave={() => setMultiEtcHoverMs(null)}
           >
+            {renderEtcVisualGuides(xMs, yDb)}
             {[0, -10, -20, -30, -40].map((db) => {
               const isThresh = db === -10 || db === -20;
               return (
@@ -2163,7 +3148,7 @@ export function AcousticChart({
                     y2={yDb(db)}
                     stroke={
                       db === -10
-                        ? "rgba(229, 169, 59, 0.35)"
+                        ? "rgba(245, 158, 11, 0.35)"
                         : isThresh
                         ? "rgba(148, 163, 184, 0.28)"
                         : "rgba(255,255,255,0.06)"
@@ -2189,7 +3174,7 @@ export function AcousticChart({
                 <text
                   x={xMs(ms)}
                   y={H - 9}
-                  fill="#6c7480"
+                  fill="#8b94a3"
                   fontSize="10"
                   fontFamily="Cascadia Mono, Consolas, monospace"
                   textAnchor="middle"
@@ -2248,7 +3233,7 @@ export function AcousticChart({
                       <text
                         x={boxX + 8}
                         y={PAD_TOP + 17}
-                        fill="#f5f7fa"
+                        fill="#f1f5f9"
                         fontSize="9"
                         fontFamily="Cascadia Mono, Consolas, monospace"
                       >
@@ -2272,7 +3257,7 @@ export function AcousticChart({
               </g>
             )}
             <text x={PAD_LEFT} y={16} fill="#e4e8ee" fontSize="11" fontFamily="Cascadia Mono, Consolas, monospace">
-              Energy-Time Curve (ETC 0–15 ms) — {activeEtcSeries.length} Speakers Overlaid (click a speaker to isolate)
+              Energy-Time Curve (ETC 0–15 ms) — {activeEtcSeries.length} Speakers Overlaid
             </text>
           </svg>
           <div
@@ -2359,10 +3344,9 @@ export function AcousticChart({
 
       const handleEtcMouseMove = (e: React.MouseEvent<SVGSVGElement>) => {
         if (!tArr.length) return;
-        const rect = e.currentTarget.getBoundingClientRect();
-        if (rect.width <= 0) return;
-        const svgX = ((e.clientX - rect.left) / rect.width) * W;
-        const clampedX = Math.max(PAD_LEFT, Math.min(W - PAD_RIGHT, svgX));
+        const coords = svgCoordsFromEvent(e, W, H);
+        if (!coords) return;
+        const clampedX = Math.max(PAD_LEFT, Math.min(W - PAD_RIGHT, coords.sx));
         const targetMs = ((clampedX - PAD_LEFT) / (W - PAD_LEFT - PAD_RIGHT)) * maxMs;
         let bestIdx = 0;
         let bestDiff = Math.abs(tArr[0] - targetMs);
@@ -2388,7 +3372,10 @@ export function AcousticChart({
       };
 
       return (
-        <div className="chart-box">
+        <div className="chart-box" style={{ position: "relative" }}>
+          <div className="row" style={{ position: "absolute", top: "5px", right: "8px", zIndex: 5 }}>
+            {renderVisualGuideToggle()}
+          </div>
           <svg
             viewBox={`0 0 ${W} ${H}`}
             style={{ width: "100%", height: "auto" }}
@@ -2398,6 +3385,7 @@ export function AcousticChart({
               setHoveredRefIdx(null);
             }}
           >
+            {renderEtcVisualGuides(xMs, yDb)}
             {[0, -10, -20, -30, -40].map((db) => {
               const isThresh = db === -10 || db === -20;
               return (
@@ -2407,7 +3395,7 @@ export function AcousticChart({
                     y1={yDb(db)}
                     x2={W - PAD_RIGHT}
                     y2={yDb(db)}
-                    stroke={db === -10 ? "rgba(229, 169, 59, 0.35)" : isThresh ? "rgba(148, 163, 184, 0.28)" : "rgba(255,255,255,0.06)"}
+                    stroke={db === -10 ? "rgba(245, 158, 11, 0.35)" : isThresh ? "rgba(148, 163, 184, 0.28)" : "rgba(255,255,255,0.06)"}
                     strokeDasharray={isThresh ? "4 3" : "2 3"}
                   />
                   <text
@@ -2429,7 +3417,7 @@ export function AcousticChart({
                 <text
                   x={xMs(ms)}
                   y={H - 9}
-                  fill="#6c7480"
+                  fill="#8b94a3"
                   fontSize="10"
                   fontFamily="Cascadia Mono, Consolas, monospace"
                   textAnchor="middle"
@@ -2440,7 +3428,7 @@ export function AcousticChart({
             ))}
             <line x1={PAD_LEFT} y1={PAD_TOP} x2={PAD_LEFT} y2={H - PAD_BOTTOM} stroke="rgba(255,255,255,0.12)" />
             <polyline fill="none" stroke={singleStroke} strokeWidth="2.1" strokeLinejoin="round" points={etcPts} />
-            <circle cx={xMs(0)} cy={yDb(0)} r={4} fill="#7ee2b8" stroke="#090a0c" strokeWidth="1.2" />
+            <circle cx={xMs(0)} cy={yDb(0)} r={4} fill="#34d399" stroke="#090a0c" strokeWidth="1.2" />
             {early_reflections.map((rf, idx) => {
               const isHovered = hoveredRefIdx === idx;
               return (
@@ -2449,7 +3437,7 @@ export function AcousticChart({
                   cx={xMs(rf.time_ms)}
                   cy={yDb(rf.level_db)}
                   r={isHovered ? 5.2 : 3.0}
-                  fill="#e5a93b"
+                  fill="#f59e0b"
                   fillOpacity={isHovered ? 1 : 0.65}
                   stroke="#090a0c"
                   strokeWidth="1.1"
@@ -2466,10 +3454,10 @@ export function AcousticChart({
                   y1={PAD_TOP}
                   x2={tooltipData.x}
                   y2={H - PAD_BOTTOM}
-                  stroke="rgba(229, 169, 59, 0.35)"
+                  stroke="rgba(245, 158, 11, 0.35)"
                   strokeDasharray="2 2"
                 />
-                <circle cx={tooltipData.x} cy={tooltipData.y} r={4.5} fill="#e5a93b" stroke="#090a0c" strokeWidth="1.2" />
+                <circle cx={tooltipData.x} cy={tooltipData.y} r={4.5} fill="#f59e0b" stroke="#090a0c" strokeWidth="1.2" />
                 {(() => {
                   const boxW = 204;
                   const boxH = 22;
@@ -2484,12 +3472,12 @@ export function AcousticChart({
                         height={boxH}
                         rx={4}
                         fill="rgba(12, 15, 22, 0.94)"
-                        stroke="rgba(229, 169, 59, 0.55)"
+                        stroke="rgba(245, 158, 11, 0.55)"
                       />
                       <text
                         x={boxX + 8}
                         y={boxY + 14.5}
-                        fill="#f5f7fa"
+                        fill="#f1f5f9"
                         fontSize="9.5"
                         fontFamily="Cascadia Mono, Consolas, monospace"
                       >
@@ -2567,126 +3555,165 @@ export function AcousticChart({
     );
   }
 
-  if (mode === "snr" && (series.length > 0 || plot?.fr || ambientPlot?.fr)) {
-    const activeSeries =
-      series.length > 0
-        ? series
-        : plot?.fr
-        ? [
-            {
-              id: "active",
-              label: "Active MMM",
-              color: "#f5f7fa",
-              frequencies_hz: plot.fr.frequencies_hz,
-              magnitude_db: plot.fr.magnitude_db,
-            },
-          ]
-        : [];
-    const ambPtsArr = ambientPlot?.fr
-      ? filterAudiblePoints(ambientPlot.fr.frequencies_hz, ambientPlot.fr.magnitude_db)
-      : [];
-    const seriesPtsArr = activeSeries.map((s) => ({
-      ...s,
-      ptsArr: filterAudiblePoints(s.frequencies_hz, s.magnitude_db),
-    }));
-    const allY = [
-      ...ambPtsArr.map((p) => p.db),
-      ...seriesPtsArr.flatMap((s) => s.ptsArr.map((p) => p.db)),
-    ];
-    const { minDb, maxDb, spanDb, ticks } = computeAutoYAxis(allY);
-    const yOfWide = (db: number) =>
-      H - PAD_BOTTOM - ((db - minDb) / spanDb) * (H - PAD_TOP - PAD_BOTTOM);
-    const ambPts = ambPtsArr.length
-      ? ambPtsArr.map((p) => `${xOfWide(p.f).toFixed(1)},${yOfWide(p.db).toFixed(1)}`).join(" ")
-      : null;
-
-    return (
-      <div className="chart-box">
-        <svg viewBox={`0 0 ${W} ${H}`} style={{ width: "100%", height: "auto" }}>
-          {renderDbAxis(ticks, yOfWide)}
-          {freqGridWide}
-          {ambPts && <polyline fill="none" stroke="#6c7480" strokeWidth="1.6" strokeDasharray="4 3" points={ambPts} />}
-          {seriesPtsArr.map((s) => {
-            const pts = s.ptsArr
-              .map((p) => `${xOfWide(p.f).toFixed(1)},${yOfWide(p.db).toFixed(1)}`)
-              .join(" ");
-            return (
-              <polyline
-                key={s.id}
-                fill="none"
-                stroke={s.color}
-                strokeWidth={seriesPtsArr.length === 1 ? "2.3" : "2.0"}
-                strokeLinecap="round"
-                strokeLinejoin="round"
-                points={pts}
-              />
-            );
-          })}
-          <text x={PAD_LEFT} y={16} fill="#e4e8ee" fontSize="11" fontFamily="Cascadia Mono, Consolas, monospace">
-            {seriesPtsArr.length > 1 && ambPts
-              ? `Measured MMM (${seriesPtsArr.length} Speakers) vs Cabin Noise Floor (Dashed) | ${minDb}..${maxDb} dB`
-              : seriesPtsArr.length === 1 && ambPts
-              ? `${seriesPtsArr[0].label} vs Cabin Noise Floor (Dashed) | ${minDb}..${maxDb} dB`
-              : seriesPtsArr.length > 0
-              ? `${seriesPtsArr.length === 1 ? seriesPtsArr[0].label : `${seriesPtsArr.length} Speakers`} MMM (${minDb}..${maxDb} dB SPL)`
-              : `Silent Cabin Ambient Floor (${minDb}..${maxDb} dB)`}
-          </text>
-        </svg>
-      </div>
-    );
-  }
-
   if (mode === "crossover" && crossoverPlot) {
     const { frequencies_hz, raw_db, combined_acoustic_db, target_lr24_db, corner_hz, slope_db, kind } = crossoverPlot;
     const allY = [...raw_db, ...combined_acoustic_db, ...target_lr24_db];
     const minDb = Math.floor(Math.min(...allY) / 5) * 5;
     const maxDb = Math.ceil(Math.max(...allY) / 5) * 5 + 2;
     const spanDb = Math.max(10, maxDb - minDb);
-    const yOf = (db: number) => H - PAD - ((db - minDb) / spanDb) * (H - 2 * PAD);
-    const rawPts = frequencies_hz.map((f, i) => `${xOf(f).toFixed(1)},${yOf(raw_db[i]).toFixed(1)}`).join(" ");
-    const combPts = frequencies_hz.map((f, i) => `${xOf(f).toFixed(1)},${yOf(combined_acoustic_db[i]).toFixed(1)}`).join(" ");
-    const tgtPts = frequencies_hz.map((f, i) => `${xOf(f).toFixed(1)},${yOf(target_lr24_db[i]).toFixed(1)}`).join(" ");
+    const ticks = buildDynamicYAxisTicks(minDb, maxDb);
+    const yOfWide = (db: number) =>
+      H - PAD_BOTTOM - ((db - minDb) / spanDb) * (H - PAD_TOP - PAD_BOTTOM);
+    const rawPts = frequencies_hz.map((f, i) => `${xOfWide(f).toFixed(1)},${yOfWide(raw_db[i]).toFixed(1)}`).join(" ");
+    const combPts = frequencies_hz
+      .map((f, i) => `${xOfWide(f).toFixed(1)},${yOfWide(combined_acoustic_db[i]).toFixed(1)}`)
+      .join(" ");
+    const tgtPts = frequencies_hz
+      .map((f, i) => `${xOfWide(f).toFixed(1)},${yOfWide(target_lr24_db[i]).toFixed(1)}`)
+      .join(" ");
 
     return (
       <div className="chart-box">
-        <svg viewBox={`0 0 ${W} ${H}`} style={{ width: "100%", height: "auto" }}>
-          {freqGrid}
-          <line x1={xOf(corner_hz)} y1={PAD} x2={xOf(corner_hz)} y2={H - PAD} stroke="#e5a93b" strokeDasharray="3 3" />
-          <polyline fill="none" stroke="#6b7585" strokeWidth="1.5" points={rawPts} />
-          <polyline fill="none" stroke="#94a3b8" strokeWidth="1.6" strokeDasharray="5 4" points={tgtPts} />
-          <polyline fill="none" stroke="#f5f7fa" strokeWidth="2.3" points={combPts} />
-          <text x={PAD} y={18} fill="#e4e8ee" fontSize="11" fontFamily="Cascadia Mono, Consolas, monospace">
-            {kind.toUpperCase()} @ {corner_hz} Hz ({slope_db} dB/oct): Raw (Gray) | Combined (White) | LR24 Target (Dashed)
+        <svg
+          viewBox={`0 0 ${W} ${H}`}
+          style={{ width: "100%", height: "auto" }}
+          onMouseMove={(e) => setHoverFreqHz(freqFromEventX(e, W))}
+          onMouseLeave={() => setHoverFreqHz(null)}
+        >
+          <defs>
+            <clipPath id={clipId}>
+              <rect x={PAD_LEFT} y={PAD_TOP} width={W - PAD_LEFT - PAD_RIGHT} height={H - PAD_TOP - PAD_BOTTOM} />
+            </clipPath>
+          </defs>
+          {renderDbAxis(ticks, yOfWide)}
+          {freqGridWide}
+          <g clipPath={`url(#${clipId})`}>
+            <line
+              x1={xOfWide(corner_hz)}
+              y1={PAD_TOP}
+              x2={xOfWide(corner_hz)}
+              y2={H - PAD_BOTTOM}
+              stroke="#f59e0b"
+              strokeDasharray="3 3"
+            />
+            <polyline fill="none" stroke="#94a3b8" strokeWidth="1.5" points={rawPts} />
+            <polyline fill="none" stroke="#e2e8f0" strokeWidth="1.5" strokeDasharray="5 4" strokeOpacity={0.9} points={tgtPts} />
+            <polyline fill="none" stroke="#34d399" strokeWidth="2.2" points={combPts} />
+          </g>
+          {hoverFreqHz !== null &&
+            frequencies_hz.length > 0 &&
+            (() => {
+              const rDb = interpLogFreq(frequencies_hz, raw_db, hoverFreqHz);
+              const cDb = interpLogFreq(frequencies_hz, combined_acoustic_db, hoverFreqHz);
+              const tDb = interpLogFreq(frequencies_hz, target_lr24_db, hoverFreqHz);
+              const hdr = hoverFreqHz >= 1000 ? `${(hoverFreqHz / 1000).toFixed(2)} kHz` : `${Math.round(hoverFreqHz)} Hz`;
+              return renderFreqCrosshairOverlay(
+                xOfWide(hoverFreqHz),
+                W,
+                H,
+                hdr,
+                [
+                  { text: `Combined: ${cDb.toFixed(1)} dB`, color: "#34d399" },
+                  { text: `LR24 Target: ${tDb.toFixed(1)} dB`, color: "#e2e8f0" },
+                  { text: `Raw: ${rDb.toFixed(1)} dB`, color: "#94a3b8" },
+                ],
+                [
+                  { y: yOfWide(cDb), color: "#34d399" },
+                  { y: yOfWide(tDb), color: "#e2e8f0" },
+                  { y: yOfWide(rDb), color: "#94a3b8" },
+                ]
+              );
+            })()}
+          <text x={PAD_LEFT} y={16} fill="#e4e8ee" fontSize="11" fontFamily="Cascadia Mono, Consolas, monospace">
+            {kind.toUpperCase()} Crossover @ {corner_hz} Hz ({slope_db} dB/oct)
           </text>
         </svg>
+        <div
+          className="row"
+          style={{
+            gap: "0.75rem",
+            flexWrap: "wrap",
+            fontSize: "0.73rem",
+            color: "var(--text-muted)",
+            padding: "0.25rem 0.5rem 0.1rem",
+            borderTop: "1px solid rgba(255,255,255,0.06)",
+            marginTop: "0.2rem",
+          }}
+        >
+          <span className="row" style={{ gap: "0.3rem", color: "#34d399" }}>
+            <span style={{ display: "inline-block", width: 14, borderTop: "2.2px solid #34d399" }} />
+            Combined Acoustic
+          </span>
+          <span className="row" style={{ gap: "0.3rem", color: "#e2e8f0" }}>
+            <span style={{ display: "inline-block", width: 14, borderTop: "1.5px dashed #e2e8f0", opacity: 0.9 }} />
+            LR24 Target
+          </span>
+          <span className="row" style={{ gap: "0.3rem", color: "#94a3b8" }}>
+            <span style={{ display: "inline-block", width: 14, borderTop: "1.5px solid #94a3b8" }} />
+            Raw Driver
+          </span>
+          <span className="row" style={{ gap: "0.3rem", color: "#f59e0b" }}>
+            <span style={{ display: "inline-block", width: 14, borderTop: "1.5px dashed #f59e0b" }} />
+            XO @ {corner_hz} Hz
+          </span>
+        </div>
       </div>
     );
   }
 
   if (mode === "target_compare" && targetCurves.length > 0) {
-    const yOf = (db: number) => H - PAD - ((db - -8) / 22) * (H - 2 * PAD);
+    const yOfWide = (db: number) => H - PAD_BOTTOM - ((db - -8) / 22) * (H - PAD_TOP - PAD_BOTTOM);
+    const activeCurve = targetCurves.find((c) => c.id === selectedCurveId) || targetCurves[0];
     return (
       <div className="chart-box">
-        <svg viewBox={`0 0 ${W} ${H}`} style={{ width: "100%", height: "auto" }}>
-          {freqGrid}
-          <line x1={PAD} y1={yOf(0)} x2={W - PAD} y2={yOf(0)} stroke="#262a33" strokeDasharray="3 3" />
-          {targetCurves.map((c) => {
-            const active = c.id === selectedCurveId;
-            if (active) return null;
-            const pts = c.preview_freqs_hz
-              .map((f, i) => `${xOf(f).toFixed(1)},${yOf(c.preview_offsets_db[i]).toFixed(1)}`)
-              .join(" ");
-            return <polyline key={c.id} fill="none" stroke="#3a414c" strokeWidth="1.3" points={pts} />;
-          })}
-          {targetCurves
-            .filter((c) => c.id === selectedCurveId)
-            .map((c) => {
+        <svg
+          viewBox={`0 0 ${W} ${H}`}
+          style={{ width: "100%", height: "auto" }}
+          onMouseMove={(e) => setHoverFreqHz(freqFromEventX(e, W))}
+          onMouseLeave={() => setHoverFreqHz(null)}
+        >
+          <defs>
+            <clipPath id={clipId}>
+              <rect x={PAD_LEFT} y={PAD_TOP} width={W - PAD_LEFT - PAD_RIGHT} height={H - PAD_TOP - PAD_BOTTOM} />
+            </clipPath>
+          </defs>
+          {renderDbAxis([-5, 0, 5, 10], yOfWide)}
+          {freqGridWide}
+          <g clipPath={`url(#${clipId})`}>
+            {targetCurves.map((c) => {
+              const active = c.id === selectedCurveId;
+              if (active) return null;
               const pts = c.preview_freqs_hz
-                .map((f, i) => `${xOf(f).toFixed(1)},${yOf(c.preview_offsets_db[i]).toFixed(1)}`)
+                .map((f, i) => `${xOfWide(f).toFixed(1)},${yOfWide(c.preview_offsets_db[i]).toFixed(1)}`)
                 .join(" ");
-              return <polyline key={c.id} fill="none" stroke="#ffffff" strokeWidth="2.6" points={pts} />;
+              return <polyline key={c.id} fill="none" stroke="#475569" strokeWidth="1.3" points={pts} />;
             })}
-          <text x={PAD} y={18} fill="#e4e8ee" fontSize="11" fontFamily="Cascadia Mono, Consolas, monospace">
+            {targetCurves
+              .filter((c) => c.id === selectedCurveId)
+              .map((c) => {
+                const pts = c.preview_freqs_hz
+                  .map((f, i) => `${xOfWide(f).toFixed(1)},${yOfWide(c.preview_offsets_db[i]).toFixed(1)}`)
+                  .join(" ");
+                return <polyline key={c.id} fill="none" stroke="#f1f5f9" strokeWidth="2.4" points={pts} />;
+              })}
+          </g>
+          {hoverFreqHz !== null &&
+            activeCurve?.preview_freqs_hz?.length > 0 &&
+            (() => {
+              const oDb = interpLogFreq(activeCurve.preview_freqs_hz, activeCurve.preview_offsets_db, hoverFreqHz);
+              if (!Number.isFinite(oDb)) return null;
+              const hdr = hoverFreqHz >= 1000 ? `${(hoverFreqHz / 1000).toFixed(2)} kHz` : `${Math.round(hoverFreqHz)} Hz`;
+              const label = activeCurve.name.length > 18 ? `${activeCurve.name.slice(0, 17)}…` : activeCurve.name;
+              return renderFreqCrosshairOverlay(
+                xOfWide(hoverFreqHz),
+                W,
+                H,
+                hdr,
+                [{ text: `${label}: ${oDb >= 0 ? "+" : ""}${oDb.toFixed(1)} dB`, color: "#f1f5f9" }],
+                [{ y: yOfWide(oDb), color: "#f1f5f9" }]
+              );
+            })()}
+          <text x={PAD_LEFT} y={16} fill="#e4e8ee" fontSize="11" fontFamily="Cascadia Mono, Consolas, monospace">
             House Target Curve Comparison (-8 to +14 dB; active highlighted)
           </text>
         </svg>
@@ -2695,7 +3722,18 @@ export function AcousticChart({
   }
 
   if (mode === "phase_sum" && sumSeries?.freqsHz?.length) {
-    const { freqsHz, beforeDb, afterDb, crossoverHz, gainDb, label } = sumSeries;
+    const {
+      freqsHz,
+      beforeDb,
+      afterDb,
+      crossoverHz,
+      gainDb,
+      label,
+      driverADb,
+      driverBDb,
+      driverALabel,
+      driverBLabel,
+    } = sumSeries;
     const validFreqs = freqsHz.filter((f) => Number.isFinite(f) && f > 0);
     const fMinRaw = validFreqs.length ? Math.min(...validFreqs) : Math.max(20, crossoverHz / 2.8);
     const fMaxRaw = validFreqs.length ? Math.max(...validFreqs) : Math.min(20000, crossoverHz * 2.8);
@@ -2739,15 +3777,22 @@ export function AcousticChart({
     const evalLo = Math.max(xMinHz, crossoverHz * Math.pow(2, -0.25));
     const evalHi = Math.min(xMaxHz, crossoverHz * Math.pow(2, 0.25));
     const overlapLines = Math.abs(gainDb) < 0.15;
+    const hasDrvA = Boolean(driverADb?.length === freqsHz.length);
+    const hasDrvB = Boolean(driverBDb?.length === freqsHz.length);
+    const drvAPts = hasDrvA && driverADb
+      ? freqsHz.map((f, i) => `${xZoom(f).toFixed(1)},${yOfWide(driverADb[i]).toFixed(1)}`).join(" ")
+      : null;
+    const drvBPts = hasDrvB && driverBDb
+      ? freqsHz.map((f, i) => `${xZoom(f).toFixed(1)},${yOfWide(driverBDb[i]).toFixed(1)}`).join(" ")
+      : null;
     const bPts = freqsHz.map((f, i) => `${xZoom(f).toFixed(1)},${yOfWide(beforeDb[i]).toFixed(1)}`).join(" ");
     const aPts = freqsHz.map((f, i) => `${xZoom(f).toFixed(1)},${yOfWide(afterDb[i]).toFixed(1)}`).join(" ");
 
     const handlePhaseSumMove = (e: React.MouseEvent<SVGSVGElement>) => {
       if (!freqsHz.length) return;
-      const rect = e.currentTarget.getBoundingClientRect();
-      if (rect.width <= 0) return;
-      const svgX = ((e.clientX - rect.left) / rect.width) * W;
-      const clampedX = Math.max(PAD_LEFT, Math.min(W - PAD_RIGHT, svgX));
+      const coords = svgCoordsFromEvent(e, W, H);
+      if (!coords) return;
+      const clampedX = Math.max(PAD_LEFT, Math.min(W - PAD_RIGHT, coords.sx));
       const frac = (clampedX - PAD_LEFT) / (W - PAD_LEFT - PAD_RIGHT);
       const targetFreq = Math.pow(10, logMin + frac * logSpan);
       let bestIdx = 0;
@@ -2762,13 +3807,19 @@ export function AcousticChart({
       const fh = freqsHz[bestIdx];
       const bd = beforeDb[bestIdx] ?? 0;
       const ad = afterDb[bestIdx] ?? 0;
+      const da = hasDrvA && driverADb ? driverADb[bestIdx] : undefined;
+      const dbv = hasDrvB && driverBDb ? driverBDb[bestIdx] : undefined;
       setPhaseSumHover({
         freq_hz: fh,
         before_db: bd,
         after_db: ad,
+        driver_a_db: da,
+        driver_b_db: dbv,
         x: xZoom(fh),
         yBefore: yOfWide(bd),
         yAfter: yOfWide(ad),
+        yDriverA: da !== undefined ? yOfWide(da) : undefined,
+        yDriverB: dbv !== undefined ? yOfWide(dbv) : undefined,
       });
     };
 
@@ -2798,7 +3849,7 @@ export function AcousticChart({
               <text
                 x={xZoom(hz)}
                 y={H - 9}
-                fill="#6c7480"
+                fill="#8b94a3"
                 fontSize="10"
                 fontFamily="Cascadia Mono, Consolas, monospace"
                 textAnchor="middle"
@@ -2814,7 +3865,7 @@ export function AcousticChart({
                 y={PAD_TOP}
                 width={Math.max(4, xZoom(evalHi) - xZoom(evalLo))}
                 height={H - PAD_TOP - PAD_BOTTOM}
-                fill="rgba(229, 169, 59, 0.08)"
+                fill="rgba(245, 158, 11, 0.08)"
               />
             )}
             <line
@@ -2822,64 +3873,79 @@ export function AcousticChart({
               y1={PAD_TOP}
               x2={xZoom(crossoverHz)}
               y2={H - PAD_BOTTOM}
-              stroke="#e5a93b"
+              stroke="#f59e0b"
               strokeWidth="1.3"
               strokeDasharray="4 3"
             />
-            <polyline fill="none" stroke="#ff5c77" strokeWidth="3.0" strokeLinejoin="round" opacity={0.92} points={bPts} />
+            {drvAPts && (
+              <polyline
+                fill="none"
+                stroke="#38bdf8"
+                strokeWidth="1.15"
+                strokeOpacity={0.42}
+                strokeLinejoin="round"
+                points={drvAPts}
+              />
+            )}
+            {drvBPts && (
+              <polyline
+                fill="none"
+                stroke="#f59e0b"
+                strokeWidth="1.15"
+                strokeOpacity={0.42}
+                strokeLinejoin="round"
+                points={drvBPts}
+              />
+            )}
             <polyline
               fill="none"
-              stroke="#34d399"
-              strokeWidth="2.2"
-              strokeDasharray={overlapLines ? "6 4" : undefined}
+              stroke="#fb7185"
+              strokeWidth="2.0"
+              strokeDasharray="4 3"
               strokeLinejoin="round"
-              points={aPts}
+              opacity={0.85}
+              points={bPts}
             />
+            <polyline fill="none" stroke="#34d399" strokeWidth="2.2" strokeLinejoin="round" points={aPts} />
           </g>
-          {phaseSumHover && (
-            <g pointerEvents="none">
-              <line
-                x1={phaseSumHover.x}
-                y1={PAD_TOP}
-                x2={phaseSumHover.x}
-                y2={H - PAD_BOTTOM}
-                stroke="rgba(255,255,255,0.28)"
-                strokeDasharray="2 2"
-              />
-              <circle cx={phaseSumHover.x} cy={phaseSumHover.yBefore} r={4} fill="#ff5c77" stroke="#090a0c" strokeWidth="1.1" />
-              <circle cx={phaseSumHover.x} cy={phaseSumHover.yAfter} r={4} fill="#34d399" stroke="#090a0c" strokeWidth="1.1" />
-              {(() => {
-                const delta = phaseSumHover.after_db - phaseSumHover.before_db;
-                const boxW = 246;
-                const boxH = 22;
-                const boxX = phaseSumHover.x > W - boxW - 24 ? phaseSumHover.x - boxW - 8 : phaseSumHover.x + 8;
-                const boxY = PAD_TOP + 6;
-                return (
-                  <>
-                    <rect
-                      x={boxX}
-                      y={boxY}
-                      width={boxW}
-                      height={boxH}
-                      rx={4}
-                      fill="rgba(12, 15, 22, 0.94)"
-                      stroke="rgba(255, 255, 255, 0.22)"
-                    />
-                    <text
-                      x={boxX + 8}
-                      y={boxY + 14.5}
-                      fill="#f5f7fa"
-                      fontSize="9"
-                      fontFamily="Cascadia Mono, Consolas, monospace"
-                    >
-                      {Math.round(phaseSumHover.freq_hz)} Hz · Bef {phaseSumHover.before_db.toFixed(1)} · Aft {phaseSumHover.after_db.toFixed(1)} dB (Δ {delta >= 0 ? "+" : ""}
-                      {delta.toFixed(1)})
-                    </text>
-                  </>
-                );
-              })()}
-            </g>
-          )}
+          {phaseSumHover &&
+            (() => {
+              const delta = phaseSumHover.after_db - phaseSumHover.before_db;
+              const hdr =
+                phaseSumHover.freq_hz >= 1000
+                  ? `${(phaseSumHover.freq_hz / 1000).toFixed(2)} kHz`
+                  : `${Math.round(phaseSumHover.freq_hz)} Hz`;
+              const rows: Array<{ text: string; color: string }> = [
+                {
+                  text: `Aligned: ${phaseSumHover.after_db.toFixed(1)} dB (Δ ${delta >= 0 ? "+" : ""}${delta.toFixed(1)})`,
+                  color: "#34d399",
+                },
+                { text: `Before: ${phaseSumHover.before_db.toFixed(1)} dB`, color: "#fb7185" },
+              ];
+              const dots: Array<{ y: number; color: string }> = [
+                { y: phaseSumHover.yAfter, color: "#34d399" },
+                { y: phaseSumHover.yBefore, color: "#fb7185" },
+              ];
+              if (phaseSumHover.driver_a_db !== undefined && phaseSumHover.yDriverA !== undefined) {
+                rows.push({
+                  text: `${driverALabel || "Driver A"}: ${phaseSumHover.driver_a_db.toFixed(1)} dB`,
+                  color: "#38bdf8",
+                });
+                if (phaseSumHover.yDriverA >= PAD_TOP && phaseSumHover.yDriverA <= H - PAD_BOTTOM) {
+                  dots.push({ y: phaseSumHover.yDriverA, color: "#38bdf8" });
+                }
+              }
+              if (phaseSumHover.driver_b_db !== undefined && phaseSumHover.yDriverB !== undefined) {
+                rows.push({
+                  text: `${driverBLabel || "Driver B"}: ${phaseSumHover.driver_b_db.toFixed(1)} dB`,
+                  color: "#f59e0b",
+                });
+                if (phaseSumHover.yDriverB >= PAD_TOP && phaseSumHover.yDriverB <= H - PAD_BOTTOM) {
+                  dots.push({ y: phaseSumHover.yDriverB, color: "#f59e0b" });
+                }
+              }
+              return renderFreqCrosshairOverlay(phaseSumHover.x, W, H, hdr, rows, dots);
+            })()}
           <text x={PAD_LEFT} y={16} fill="#e4e8ee" fontSize="11" fontFamily="Cascadia Mono, Consolas, monospace">
             {label} Crossover Summation @ {crossoverHz} Hz ({minDb}..{maxDb} dB SPL)
           </text>
@@ -2897,26 +3963,167 @@ export function AcousticChart({
             marginTop: "0.2rem",
           }}
         >
-          <span className="row" style={{ gap: "0.3rem", color: "#ff8ca0" }}>
-            <span style={{ display: "inline-block", width: 14, borderTop: "2.5px solid #ff5c77" }} />
+          <span className="row" style={{ gap: "0.3rem", color: "#fb7185" }}>
+            <span style={{ display: "inline-block", width: 14, borderTop: "2px dashed #fb7185" }} />
             Before
           </span>
           <span className="row" style={{ gap: "0.3rem", color: "#34d399" }}>
-            <span
-              style={{
-                display: "inline-block",
-                width: 14,
-                borderTop: overlapLines ? "2.2px dashed #34d399" : "2.2px solid #34d399",
-              }}
-            />
-            Aligned{overlapLines ? " (Dashed over Before)" : ""}
+            <span style={{ display: "inline-block", width: 14, borderTop: "2.2px solid #34d399" }} />
+            Aligned{overlapLines ? " (Solid over Dashed)" : ""}
           </span>
-          <span className="row" style={{ gap: "0.3rem", color: "#e5a93b" }}>
-            <span style={{ display: "inline-block", width: 14, borderTop: "1.5px dashed #e5a93b" }} />
+          {drvAPts && (
+            <span className="row" style={{ gap: "0.3rem", color: "#38bdf8", opacity: 0.78 }}>
+              <span style={{ display: "inline-block", width: 14, borderTop: "1.2px solid #38bdf8" }} />
+              {driverALabel || "Lower Driver"}
+            </span>
+          )}
+          {drvBPts && (
+            <span className="row" style={{ gap: "0.3rem", color: "#f59e0b", opacity: 0.78 }}>
+              <span style={{ display: "inline-block", width: 14, borderTop: "1.2px solid #f59e0b" }} />
+              {driverBLabel || "Upper Driver"}
+            </span>
+          )}
+          <span className="row" style={{ gap: "0.3rem", color: "#f59e0b" }}>
+            <span style={{ display: "inline-block", width: 14, borderTop: "1.5px dashed #f59e0b" }} />
             XO @ {crossoverHz} Hz (±1/4 oct shaded)
           </span>
           <span className={`badge ${gainDb >= 0 ? "ok" : "info"}`} style={{ marginLeft: "auto" }}>
             {gainSummaryText}
+          </span>
+        </div>
+      </div>
+    );
+  }
+
+  if (mode === "group_delay" && groupDelaySeries?.freqsHz?.length) {
+    const { freqsHz, groupDelayMs, ceilingMs, peakMs, label } = groupDelaySeries;
+    const allMs = [...groupDelayMs, ...ceilingMs].filter((v) => Number.isFinite(v));
+    const maxMs = Math.max(4, Math.ceil(Math.max(...allMs, 4) * 1.12));
+    const stepMs = maxMs <= 6 ? 1 : maxMs <= 14 ? 2 : 3;
+    const msTicks: number[] = [];
+    for (let m = 0; m <= maxMs; m += stepMs) {
+      msTicks.push(m);
+    }
+    if (msTicks[msTicks.length - 1] < maxMs) msTicks.push(maxMs);
+    const yOfMs = (ms: number) =>
+      H - PAD_BOTTOM - (Math.max(0, Math.min(maxMs, ms)) / maxMs) * (H - PAD_TOP - PAD_BOTTOM);
+    const gdPts = freqsHz.map((f, i) => `${xOfWide(f).toFixed(1)},${yOfMs(groupDelayMs[i]).toFixed(1)}`).join(" ");
+    const ceilPts = freqsHz.map((f, i) => `${xOfWide(f).toFixed(1)},${yOfMs(ceilingMs[i]).toFixed(1)}`).join(" ");
+    const gdFillPoly = [
+      ...freqsHz.map((f, i) => `${xOfWide(f).toFixed(1)},${yOfMs(groupDelayMs[i]).toFixed(1)}`),
+      `${xOfWide(freqsHz[freqsHz.length - 1]).toFixed(1)},${yOfMs(0).toFixed(1)}`,
+      `${xOfWide(freqsHz[0]).toFixed(1)},${yOfMs(0).toFixed(1)}`,
+    ].join(" ");
+    const audibleRingPoly = [
+      ...freqsHz.map((f, i) => `${xOfWide(f).toFixed(1)},${yOfMs(ceilingMs[i]).toFixed(1)}`),
+      `${xOfWide(freqsHz[freqsHz.length - 1]).toFixed(1)},${PAD_TOP}`,
+      `${xOfWide(freqsHz[0]).toFixed(1)},${PAD_TOP}`,
+    ].join(" ");
+
+    return (
+      <div className="chart-box" style={{ position: "relative" }}>
+        <div className="row" style={{ position: "absolute", top: "5px", right: "8px", zIndex: 5 }}>
+          {renderVisualGuideToggle()}
+        </div>
+        <svg
+          viewBox={`0 0 ${W} ${H}`}
+          style={{ width: "100%", height: "auto" }}
+          onMouseMove={(e) => setHoverFreqHz(freqFromEventX(e, W))}
+          onMouseLeave={() => setHoverFreqHz(null)}
+        >
+          <defs>
+            <clipPath id={clipId}>
+              <rect x={PAD_LEFT} y={PAD_TOP} width={W - PAD_LEFT - PAD_RIGHT} height={H - PAD_TOP - PAD_BOTTOM} />
+            </clipPath>
+          </defs>
+          {msTicks.map((m) => (
+            <g key={`gd-y-${m}`}>
+              <line
+                x1={PAD_LEFT}
+                y1={yOfMs(m)}
+                x2={W - PAD_RIGHT}
+                y2={yOfMs(m)}
+                stroke={m === 0 ? "rgba(255,255,255,0.12)" : "rgba(255,255,255,0.06)"}
+                strokeDasharray={m === 0 ? undefined : "2 3"}
+              />
+              <text
+                x={PAD_LEFT - 6}
+                y={yOfMs(m) + 3}
+                fill="#8b94a3"
+                fontSize="9.5"
+                fontFamily="Cascadia Mono, Consolas, monospace"
+                textAnchor="end"
+              >
+                {m} ms
+              </text>
+            </g>
+          ))}
+          <line x1={PAD_LEFT} y1={PAD_TOP} x2={PAD_LEFT} y2={H - PAD_BOTTOM} stroke="rgba(255,255,255,0.12)" />
+          {freqGridWide}
+          <g clipPath={`url(#${clipId})`}>
+            {visualGuideEnabled && (
+              <g pointerEvents="none">
+                <polygon points={audibleRingPoly} fill="rgba(251, 113, 133, 0.06)" />
+                <text
+                  x={W - PAD_RIGHT - 6}
+                  y={PAD_TOP + 11}
+                  fill="rgba(251, 113, 133, 0.78)"
+                  fontSize="8.5"
+                  fontFamily="Cascadia Mono, Consolas, monospace"
+                  textAnchor="end"
+                >
+                  Audible Ringing Zone (Above Ceiling)
+                </text>
+              </g>
+            )}
+            <polygon points={gdFillPoly} fill="rgba(52, 211, 153, 0.10)" pointerEvents="none" />
+            <polyline fill="none" stroke="#f59e0b" strokeWidth="1.6" strokeDasharray="4 3" points={ceilPts} />
+            <polyline fill="none" stroke="#34d399" strokeWidth="2.1" points={gdPts} />
+          </g>
+          {hoverFreqHz !== null &&
+            (() => {
+              const gdVal = interpLogFreq(freqsHz, groupDelayMs, hoverFreqHz);
+              const ceilVal = interpLogFreq(freqsHz, ceilingMs, hoverFreqHz);
+              const hdr = hoverFreqHz >= 1000 ? `${(hoverFreqHz / 1000).toFixed(2)} kHz` : `${Math.round(hoverFreqHz)} Hz`;
+              return renderFreqCrosshairOverlay(
+                xOfWide(hoverFreqHz),
+                W,
+                H,
+                hdr,
+                [
+                  { text: `APF GD: ${gdVal.toFixed(2)} ms`, color: "#34d399" },
+                  { text: `Blauert Limit: ${ceilVal.toFixed(2)} ms`, color: "#f59e0b" },
+                ],
+                [
+                  { y: yOfMs(gdVal), color: "#34d399" },
+                  { y: yOfMs(ceilVal), color: "#f59e0b" },
+                ]
+              );
+            })()}
+          <text x={PAD_LEFT} y={16} fill="#e4e8ee" fontSize="11" fontFamily="Cascadia Mono, Consolas, monospace">
+            {label || "APF Group Delay vs. Blauert & Laws Audibility Ceiling"}
+            {peakMs !== undefined ? ` (Peak +${peakMs.toFixed(2)} ms)` : ""}
+          </text>
+        </svg>
+        <div
+          className="row"
+          style={{
+            gap: "0.75rem",
+            flexWrap: "wrap",
+            fontSize: "0.73rem",
+            color: "var(--text-muted)",
+            padding: "0.25rem 0.5rem 0.1rem",
+            borderTop: "1px solid rgba(255,255,255,0.06)",
+            marginTop: "0.2rem",
+          }}
+        >
+          <span className="row" style={{ gap: "0.3rem", color: "#34d399" }}>
+            <span style={{ display: "inline-block", width: 14, borderTop: "2.1px solid #34d399" }} />
+            APF Group Delay (ms)
+          </span>
+          <span className="row" style={{ gap: "0.3rem", color: "#f59e0b" }}>
+            <span style={{ display: "inline-block", width: 14, borderTop: "1.6px dashed #f59e0b" }} />
+            Blauert &amp; Laws Audibility Ceiling
           </span>
         </div>
       </div>
@@ -2929,20 +4136,58 @@ export function AcousticChart({
     const minDb = Math.max(-40, Math.floor(Math.min(...allY) / 5) * 5);
     const maxDb = Math.ceil(Math.max(...allY) / 5) * 5 + 2;
     const spanDb = Math.max(12, maxDb - minDb);
-    const yOf = (db: number) => H - PAD - ((Math.max(minDb, db) - minDb) / spanDb) * (H - 2 * PAD);
-    const housePts = freqs.map((f, i) => `${xOf(f).toFixed(1)},${yOf(pairTargets.house_curve_db[i]).toFixed(1)}`).join(" ");
+    const ticks = buildDynamicYAxisTicks(minDb, maxDb);
+    const yOfWide = (db: number) =>
+      H - PAD_BOTTOM - ((Math.max(minDb, db) - minDb) / spanDb) * (H - PAD_TOP - PAD_BOTTOM);
+    const housePts = freqs
+      .map((f, i) => `${xOfWide(f).toFixed(1)},${yOfWide(pairTargets.house_curve_db[i]).toFixed(1)}`)
+      .join(" ");
 
     return (
       <div className="chart-box">
-        <svg viewBox={`0 0 ${W} ${H}`} style={{ width: "100%", height: "auto" }}>
-          {freqGrid}
-          <polyline fill="none" stroke="#6c7480" strokeWidth="1.35" strokeDasharray="4 3" points={housePts} />
-          {pairTargets.pairs.map((p, idx) => {
-            const color = PAIR_COLORS[idx % PAIR_COLORS.length];
-            const pts = freqs.map((f, i) => `${xOf(f).toFixed(1)},${yOf(p.offsets_db[i]).toFixed(1)}`).join(" ");
-            return <polyline key={p.pair_key} fill="none" stroke={color} strokeWidth="2.0" points={pts} />;
-          })}
-          <text x={PAD} y={18} fill="#e4e8ee" fontSize="11" fontFamily="Cascadia Mono, Consolas, monospace">
+        <svg
+          viewBox={`0 0 ${W} ${H}`}
+          style={{ width: "100%", height: "auto" }}
+          onMouseMove={(e) => setHoverFreqHz(freqFromEventX(e, W))}
+          onMouseLeave={() => setHoverFreqHz(null)}
+        >
+          <defs>
+            <clipPath id={clipId}>
+              <rect x={PAD_LEFT} y={PAD_TOP} width={W - PAD_LEFT - PAD_RIGHT} height={H - PAD_TOP - PAD_BOTTOM} />
+            </clipPath>
+          </defs>
+          {renderDbAxis(ticks, yOfWide)}
+          {freqGridWide}
+          <g clipPath={`url(#${clipId})`}>
+            <polyline fill="none" stroke="#e2e8f0" strokeWidth="1.5" strokeDasharray="5 4" strokeOpacity={0.9} points={housePts} />
+            {pairTargets.pairs.map((p, idx) => {
+              const color = PAIR_COLORS[idx % PAIR_COLORS.length];
+              const pts = freqs.map((f, i) => `${xOfWide(f).toFixed(1)},${yOfWide(p.offsets_db[i]).toFixed(1)}`).join(" ");
+              return <polyline key={p.pair_key} fill="none" stroke={color} strokeWidth="2.0" points={pts} />;
+            })}
+          </g>
+          {hoverFreqHz !== null &&
+            freqs.length > 0 &&
+            (() => {
+              const hDb = interpLogFreq(freqs, pairTargets.house_curve_db, hoverFreqHz);
+              const rows: Array<{ text: string; color: string }> = [
+                { text: `House: ${hDb >= 0 ? "+" : ""}${hDb.toFixed(1)} dB`, color: "#e2e8f0" },
+              ];
+              const dots: Array<{ y: number; color: string }> = [{ y: yOfWide(hDb), color: "#e2e8f0" }];
+              pairTargets.pairs.slice(0, 5).forEach((p, idx) => {
+                const color = PAIR_COLORS[idx % PAIR_COLORS.length];
+                const pDb = interpLogFreq(freqs, p.offsets_db, hoverFreqHz);
+                const shortLabel = p.label.length > 16 ? `${p.label.slice(0, 15)}…` : p.label;
+                rows.push({
+                  text: `${shortLabel}: ${pDb >= 0 ? "+" : ""}${pDb.toFixed(1)} dB`,
+                  color,
+                });
+                dots.push({ y: yOfWide(pDb), color });
+              });
+              const hdr = hoverFreqHz >= 1000 ? `${(hoverFreqHz / 1000).toFixed(2)} kHz` : `${Math.round(hoverFreqHz)} Hz`;
+              return renderFreqCrosshairOverlay(xOfWide(hoverFreqHz), W, H, hdr, rows, dots);
+            })()}
+          <text x={PAD_LEFT} y={16} fill="#e4e8ee" fontSize="11" fontFamily="Cascadia Mono, Consolas, monospace">
             Per-Pair Acoustic Target Curves (House Curve + LR24 Slopes)
           </text>
         </svg>
@@ -2958,8 +4203,8 @@ export function AcousticChart({
             marginTop: "0.2rem",
           }}
         >
-          <span className="row" style={{ gap: "0.3rem" }}>
-            <span style={{ display: "inline-block", width: 14, borderTop: "1px dashed #6c7480" }} />
+          <span className="row" style={{ gap: "0.3rem", color: "#e2e8f0" }}>
+            <span style={{ display: "inline-block", width: 14, borderTop: "1.5px dashed #e2e8f0", opacity: 0.9 }} />
             House ({pairTargets.target_curve_id})
           </span>
           {pairTargets.pairs.map((p, idx) => {

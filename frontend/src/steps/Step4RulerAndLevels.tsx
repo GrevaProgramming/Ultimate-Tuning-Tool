@@ -337,6 +337,146 @@ export function Step4RulerAndLevels({ session, useMock, onSessionUpdate, onNext 
               </div>
             ))}
 
+            {(() => {
+              const measuredStereoPairs = orderedPairs
+                .map((pk) => {
+                  const leftCh = session.channels.find((c) => c.pair_key === pk && c.side === "left");
+                  const rightCh = session.channels.find((c) => c.pair_key === pk && c.side === "right");
+                  if (!leftCh || !rightCh) return null;
+                  const lSpl = splByCh[leftCh.id];
+                  const rSpl = splByCh[rightCh.id];
+                  if (lSpl == null && rSpl == null) return null;
+                  return { pk, leftCh, rightCh, lSpl, rSpl };
+                })
+                .filter((x): x is NonNullable<typeof x> => x !== null);
+
+              if (measuredStereoPairs.length === 0) return null;
+              return (
+                <div
+                  className="card sub"
+                  style={{ display: "flex", flexDirection: "column", gap: "0.55rem", padding: "0.65rem 0.75rem" }}
+                >
+                  <div className="row" style={{ justifyContent: "space-between", flexWrap: "wrap", gap: "0.35rem" }}>
+                    <strong style={{ fontSize: "0.84rem" }}>L vs. R Passband SPL Balance (K-Weighted)</strong>
+                    <span className="muted" style={{ fontSize: "0.75rem" }}>
+                      Shaded green center = ±1.0 dB matched target zone
+                    </span>
+                  </div>
+                  {measuredStereoPairs.map(({ pk, leftCh, rightCh, lSpl, rSpl }) => {
+                    const trimInfo = micLevelRes?.pairs.find((p) => p.pair_key === pk);
+                    const bothMeasured = lSpl != null && rSpl != null;
+                    const avgSpl = bothMeasured ? 0.5 * (lSpl + rSpl) : (lSpl ?? rSpl ?? 0);
+                    const deltaLR = bothMeasured ? lSpl - rSpl : 0;
+                    const maxRangeDb = Math.max(4.0, Math.abs(deltaLR) * 0.65 + 0.5);
+                    const pctForOffset = (offDb: number) =>
+                      Math.max(4, Math.min(96, 50 + (offDb / (2 * maxRangeDb)) * 90));
+                    const lPct = lSpl != null ? pctForOffset(lSpl - avgSpl) : null;
+                    const rPct = rSpl != null ? pctForOffset(rSpl - avgSpl) : null;
+                    const zoneHalfWidthPct = (0.5 / (2 * maxRangeDb)) * 90;
+                    const matched = bothMeasured && Math.abs(deltaLR) <= 1.0;
+
+                    return (
+                      <div key={`lr-bar-${pk}`} style={{ display: "flex", flexDirection: "column", gap: "0.24rem" }}>
+                        <div
+                          className="row"
+                          style={{
+                            justifyContent: "space-between",
+                            fontSize: "0.77rem",
+                            flexWrap: "wrap",
+                            gap: "0.35rem",
+                          }}
+                        >
+                          <span style={{ textTransform: "capitalize", fontWeight: 600 }}>{pk}</span>
+                          <div className="row" style={{ gap: "0.45rem", flexWrap: "wrap" }}>
+                            <span className="mono" style={{ color: "#38bdf8" }}>
+                              L: {lSpl != null ? `${lSpl.toFixed(1)} dB` : "—"}
+                            </span>
+                            <span className="mono" style={{ color: "#f59e0b" }}>
+                              R: {rSpl != null ? `${rSpl.toFixed(1)} dB` : "—"}
+                            </span>
+                            {bothMeasured && (
+                              <span className={`badge ${matched ? "ok" : "warn"}`} style={{ fontSize: "0.71rem" }}>
+                                {matched
+                                  ? `Matched (${deltaLR >= 0 ? "+" : ""}${deltaLR.toFixed(1)} dB)`
+                                  : trimInfo && trimInfo.cut_channel_id
+                                  ? `Trim ${trimInfo.cut_channel_id === leftCh.id ? "Left" : "Right"} -${trimInfo.cut_db.toFixed(1)} dB`
+                                  : `${deltaLR > 0 ? "L louder" : "R louder"} (${deltaLR >= 0 ? "+" : ""}${deltaLR.toFixed(1)} dB)`}
+                              </span>
+                            )}
+                          </div>
+                        </div>
+                        <div
+                          style={{
+                            position: "relative",
+                            height: "18px",
+                            background: "#0b0e14",
+                            border: "1px solid rgba(255,255,255,0.10)",
+                            borderRadius: "999px",
+                            overflow: "hidden",
+                          }}
+                        >
+                          <div
+                            style={{
+                              position: "absolute",
+                              top: 0,
+                              bottom: 0,
+                              left: `${50 - zoneHalfWidthPct}%`,
+                              width: `${zoneHalfWidthPct * 2}%`,
+                              background: "rgba(52, 211, 153, 0.16)",
+                              borderLeft: "1px dashed rgba(52, 211, 153, 0.45)",
+                              borderRight: "1px dashed rgba(52, 211, 153, 0.45)",
+                            }}
+                          />
+                          <div
+                            style={{
+                              position: "absolute",
+                              top: 2,
+                              bottom: 2,
+                              left: "50%",
+                              width: "1px",
+                              background: "rgba(255,255,255,0.22)",
+                            }}
+                          />
+                          {lPct != null && (
+                            <div
+                              title={`${leftCh.label}: ${lSpl?.toFixed(1)} dB SPL`}
+                              style={{
+                                position: "absolute",
+                                top: "50%",
+                                left: `${lPct}%`,
+                                transform: "translate(-50%, -50%)",
+                                width: 11,
+                                height: 11,
+                                borderRadius: "999px",
+                                background: "#38bdf8",
+                                border: "1.5px solid #090a0c",
+                              }}
+                            />
+                          )}
+                          {rPct != null && (
+                            <div
+                              title={`${rightCh.label}: ${rSpl?.toFixed(1)} dB SPL`}
+                              style={{
+                                position: "absolute",
+                                top: "50%",
+                                left: `${rPct}%`,
+                                transform: "translate(-50%, -50%)",
+                                width: 11,
+                                height: 11,
+                                borderRadius: "999px",
+                                background: "#f59e0b",
+                                border: "1.5px solid #090a0c",
+                              }}
+                            />
+                          )}
+                        </div>
+                      </div>
+                    );
+                  })}
+                </div>
+              );
+            })()}
+
             {micLevelRes && (
               <div style={{ display: "flex", flexDirection: "column", gap: "0.5rem" }}>
                 {micLevelRes.pairs.map((p) => (

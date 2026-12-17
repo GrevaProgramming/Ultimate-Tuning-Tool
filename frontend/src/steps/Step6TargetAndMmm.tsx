@@ -472,6 +472,8 @@ export function Step6TargetAndMmm({ session, useMock, onSessionUpdate, onNext }:
                   freqsOverrideHz={speakerChartData.freqs}
                   rawOverrideDb={speakerChartData.raw}
                   targetDb={speakerChartData.targetDb}
+                  showCabinModalGuide={session.tuning_mode !== "eq_only"}
+                  enableInspector
                 />
               </div>
             )}

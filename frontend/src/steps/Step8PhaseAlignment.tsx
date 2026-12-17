@@ -22,17 +22,9 @@ import { RewOfflineBanner } from "../components/RewOfflineBanner";
 import { StepShell } from "../components/StepShell";
 import { SweepLevelBanner } from "../components/SweepLevelBanner";
 import { soloChannelInHiddenSet, toggleChannelInHiddenSet } from "../utils/channelVisibility";
+import { OKABE_ITO_COLORS } from "../utils/peqCurves";
 
-const SPEAKER_COLORS = [
-  "#38bdf8",
-  "#f59e0b",
-  "#34d399",
-  "#a78bfa",
-  "#ff8ca0",
-  "#fb923c",
-  "#2dd4bf",
-  "#facc15",
-];
+const SPEAKER_COLORS = OKABE_ITO_COLORS;
 
 interface Props {
   session: TuningSession;
@@ -57,11 +49,11 @@ function SubAlignScatterSvg({
 }) {
   if (trials.length === 0) return null;
   const w = 520;
-  const h = 150;
-  const padL = 44;
+  const h = 170;
+  const padL = 50;
   const padR = 16;
-  const padT = 18;
-  const padB = 26;
+  const padT = 20;
+  const padB = 28;
 
   const allDelays = [cycleMinMs, cycleMaxMs, ...trials.map((t) => t.delay_ms)];
   const minX = Math.min(...allDelays) - 0.5;
@@ -69,12 +61,19 @@ function SubAlignScatterSvg({
   const spanX = Math.max(1.0, maxX - minX);
 
   const spls = trials.map((t) => t.crossover_band_spl_db);
-  const minY = Math.min(...spls) - 1.5;
-  const maxY = Math.max(...spls) + 1.5;
+  const minY = Math.floor(Math.min(...spls) - 1.5);
+  const maxY = Math.ceil(Math.max(...spls) + 1.5);
   const spanY = Math.max(3.0, maxY - minY);
 
   const mapX = (d: number) => padL + ((d - minX) / spanX) * (w - padL - padR);
   const mapY = (y: number) => padT + (1 - (y - minY) / spanY) * (h - padT - padB);
+
+  const yStep = spanY <= 6 ? 1 : spanY <= 14 ? 2 : 5;
+  const yTicks: number[] = [];
+  for (let y = Math.ceil(minY / yStep) * yStep; y <= maxY + 1e-6; y += yStep) {
+    yTicks.push(y);
+  }
+  const xTicks = [0, 0.25, 0.5, 0.75, 1].map((frac) => minX + frac * spanX);
 
   return (
     <svg
@@ -89,6 +88,53 @@ function SubAlignScatterSvg({
         borderRadius: "6px",
       }}
     >
+      {yTicks.map((db) => (
+        <g key={`sa-y-${db}`}>
+          <line
+            x1={padL}
+            y1={mapY(db)}
+            x2={w - padR}
+            y2={mapY(db)}
+            stroke="rgba(255,255,255,0.06)"
+            strokeDasharray="2 3"
+          />
+          <text
+            x={padL - 6}
+            y={mapY(db) + 3}
+            textAnchor="end"
+            fill="#8b94a3"
+            fontSize="8.5"
+            fontFamily="Cascadia Mono, Consolas, monospace"
+          >
+            {db} dB
+          </text>
+        </g>
+      ))}
+      <line x1={padL} y1={padT} x2={padL} y2={h - padB} stroke="rgba(255,255,255,0.12)" />
+
+      {xTicks.map((ms, idx) => (
+        <g key={`sa-x-${idx}`}>
+          <line
+            x1={mapX(ms)}
+            y1={padT}
+            x2={mapX(ms)}
+            y2={h - padB}
+            stroke="#1b1f26"
+            strokeDasharray="2 3"
+          />
+          <text
+            x={mapX(ms)}
+            y={h - 9}
+            textAnchor={idx === 0 ? "start" : idx === xTicks.length - 1 ? "end" : "middle"}
+            fill="#8b94a3"
+            fontSize="8.5"
+            fontFamily="Cascadia Mono, Consolas, monospace"
+          >
+            {ms.toFixed(1)} ms
+          </text>
+        </g>
+      ))}
+
       {/* Cycle Guard Dashed Bounds */}
       <line
         x1={mapX(cycleMinMs)}
@@ -106,10 +152,10 @@ function SubAlignScatterSvg({
         stroke="#475569"
         strokeDasharray="3 3"
       />
-      <text x={mapX(cycleMinMs) + 3} y={padT + 9} fill="#8b95a5" fontSize="8.5" fontFamily="Cascadia Mono, monospace">
+      <text x={mapX(cycleMinMs) + 3} y={padT + 9} fill="#8b94a3" fontSize="8.5" fontFamily="Cascadia Mono, monospace">
         -{((cycleMaxMs - cycleMinMs) / 2).toFixed(1)} ms
       </text>
-      <text x={mapX(cycleMaxMs) - 38} y={padT + 9} fill="#8b95a5" fontSize="8.5" fontFamily="Cascadia Mono, monospace">
+      <text x={mapX(cycleMaxMs) - 38} y={padT + 9} fill="#8b94a3" fontSize="8.5" fontFamily="Cascadia Mono, monospace">
         +{((cycleMaxMs - cycleMinMs) / 2).toFixed(1)} ms
       </text>
 
@@ -119,7 +165,7 @@ function SubAlignScatterSvg({
           y1={padT}
           x2={mapX(bestDelayMs)}
           y2={h - padB}
-          stroke="#7ee2b8"
+          stroke="#34d399"
           strokeWidth="1.2"
           strokeDasharray="2 2"
         />
@@ -135,8 +181,8 @@ function SubAlignScatterSvg({
               cx={cx}
               cy={cy}
               r={isBest ? 5.5 : 4}
-              fill={t.inverted ? "#e5a93b" : "#7ee2b8"}
-              stroke={isBest ? "#ffffff" : "#090a0c"}
+              fill={t.inverted ? "#f59e0b" : "#34d399"}
+              stroke={isBest ? "#f1f5f9" : "#090a0c"}
               strokeWidth={isBest ? 1.5 : 1}
             />
             <text
@@ -152,19 +198,6 @@ function SubAlignScatterSvg({
           </g>
         );
       })}
-
-      <text x={padL} y={h - 8} fill="#8b95a5" fontSize="8.5" fontFamily="Cascadia Mono, monospace">
-        {minX.toFixed(1)} ms
-      </text>
-      <text x={w - padR} y={h - 8} textAnchor="end" fill="#8b95a5" fontSize="8.5" fontFamily="Cascadia Mono, monospace">
-        {maxX.toFixed(1)} ms
-      </text>
-      <text x={6} y={padT + 6} fill="#8b95a5" fontSize="8.5" fontFamily="Cascadia Mono, monospace">
-        {maxY.toFixed(0)} dB
-      </text>
-      <text x={6} y={h - padB} fill="#8b95a5" fontSize="8.5" fontFamily="Cascadia Mono, monospace">
-        {minY.toFixed(0)} dB
-      </text>
     </svg>
   );
 }
@@ -761,6 +794,10 @@ export function Step8PhaseAlignment({
                     freqsHz: r.sum_freqs_hz,
                     beforeDb: r.sum_before_db,
                     afterDb: r.sum_after_db,
+                    driverADb: r.driver_a_db,
+                    driverBDb: r.driver_b_db,
+                    driverALabel: r.lower_label,
+                    driverBLabel: r.upper_label,
                     crossoverHz: r.crossover_hz,
                     gainDb: r.sum_gain_at_xo_db,
                     label: `${r.lower_label} ↔ ${r.upper_label}`,

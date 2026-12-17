@@ -135,6 +135,8 @@ class ApfRecommendationDto(BaseModel):
     frequencies_hz: list[float]
     phase_diff_before_deg: list[float]
     phase_diff_after_deg: list[float]
+    apf_group_delay_ms: list[float] = Field(default_factory=list)
+    blauert_ceiling_ms: list[float] = Field(default_factory=list)
     guidance: str
 
 
@@ -455,6 +457,8 @@ async def solve_optional_apf(
                 frequencies_hz=r.frequencies_hz,
                 phase_diff_before_deg=r.phase_diff_before_deg,
                 phase_diff_after_deg=r.phase_diff_after_deg,
+                apf_group_delay_ms=r.apf_group_delay_ms,
+                blauert_ceiling_ms=r.blauert_ceiling_ms,
                 guidance=r.guidance,
             )
             for r in recs

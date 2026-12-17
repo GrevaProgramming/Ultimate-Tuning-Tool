@@ -14,7 +14,7 @@ import zipfile
 import numpy as np
 
 from backend.paths import get_projects_dir, get_user_data_dir
-from backend.rew_bridge.models import MeasurementBundle
+from backend.rew_bridge.models import DistortionData, MeasurementBundle
 from backend.session.models import (
     DspMode,
     PresetSnapshotRecord,
@@ -25,6 +25,51 @@ from backend.session.models import (
     TuningSession,
     build_topology_channels,
 )
+
+
+def _extract_harmonic_percent(dist: DistortionData, order: int) -> Optional[np.ndarray]:
+    """Extract H2/H3/H5 from REW harmonics_db as percent arrays (dB relative or SPL, or %)."""
+    if not dist.harmonics_db or not dist.frequencies_hz:
+        return None
+    n = len(dist.frequencies_hz)
+    prefixes = {2: ("h2", "2nd"), 3: ("h3", "3rd"), 5: ("h5", "5th")}.get(order, (f"h{order}",))
+
+    matched_key: Optional[str] = None
+    matched_vals: Optional[list[float]] = None
+    for key, vals in dist.harmonics_db.items():
+        low = key.strip().lower()
+        if any(low == p or low.startswith(p + " ") or low.startswith(p + "(") or low.startswith(p + "_") for p in prefixes):
+            if len(vals) == n:
+                matched_key = low
+                matched_vals = vals
+                break
+    if matched_key is None or matched_vals is None:
+        return None
+
+    arr = np.asarray(matched_vals, dtype=np.float64)
+    has_pct_header = any("%" in str(h).lower() or "percent" in str(h).lower() for h in dist.headers)
+    if (
+        "%" in matched_key
+        or "percent" in matched_key
+        or ("db" not in matched_key and (len(dist.thd_percent) == n or has_pct_header))
+    ):
+        return np.clip(arr, 0.0, 100.0).astype(np.float32)
+
+    if "dbr" in matched_key or "rel" in matched_key:
+        rel_db = arr
+    elif len(dist.fundamental_db) == n:
+        fund = np.asarray(dist.fundamental_db, dtype=np.float64)
+        med_fund = float(np.nanmedian(fund))
+        med_harm = float(np.nanmedian(arr))
+        # Positive fundamental SPL + non-negative harmonic values (or explicit SPL column) -> absolute SPL (dB).
+        if "spl" in matched_key or (med_fund > 20.0 and med_harm >= 0.0):
+            rel_db = arr - fund
+        else:
+            rel_db = arr
+    else:
+        rel_db = arr
+    pct = 100.0 * np.power(10.0, np.clip(rel_db, -120.0, 0.0) / 20.0)
+    return np.clip(pct, 0.0, 100.0).astype(np.float32)
 
 
 class SessionStore:
@@ -333,6 +378,10 @@ class SessionStore:
             arrays["dist_thd_pct"] = np.asarray(dist.thd_percent, dtype=np.float32)
             arrays["dist_fund_db"] = np.asarray(dist.fundamental_db, dtype=np.float32)
             arrays["dist_headers"] = np.asarray(json.dumps(dist.headers))
+            for order, key_name in ((2, "dist_h2_pct"), (3, "dist_h3_pct"), (5, "dist_h5_pct")):
+                h_arr = _extract_harmonic_percent(dist, order)
+                if h_arr is not None:
+                    arrays[key_name] = h_arr
 
         np.savez_compressed(str(npz_path), **arrays)
 

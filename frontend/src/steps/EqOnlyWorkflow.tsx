@@ -22,10 +22,10 @@ import { RewOfflineBanner } from "../components/RewOfflineBanner";
 import { StepShell } from "../components/StepShell";
 import { SweepLevelBanner } from "../components/SweepLevelBanner";
 import { soloChannelInHiddenSet, toggleChannelInHiddenSet } from "../utils/channelVisibility";
-import { defaultMaxPeqBandsForSession, getSpeakerColorFamily, SpeakerColorFamily } from "../utils/peqCurves";
+import { defaultMaxPeqBandsForSession, getSpeakerColorFamily, OKABE_ITO_COLORS, SpeakerColorFamily } from "../utils/peqCurves";
 import { Step1HardwareSetup } from "./Step1HardwareSetup";
 
-const COMPARE_COLORS = ["#34d399", "#f59e0b", "#38bdf8", "#a78bfa", "#ff8ca0"];
+const COMPARE_COLORS = OKABE_ITO_COLORS;
 
 interface Props {
   step: 0 | 1 | 2 | 3 | 4 | 5;
@@ -705,7 +705,7 @@ export function EqOnlyWorkflow({
           </button>
         </div>
 
-        {ambientPlot && <AcousticChart plot={ambientPlot} ambientPlot={ambientPlot} mode="snr" />}
+        {ambientPlot && <AcousticChart plot={ambientPlot} ambientPlot={ambientPlot} mode="snr" enableInspector />}
 
         <div className="step-footer">
           <button type="button" className="btn" onClick={() => onStepChange(0)}>
@@ -1405,6 +1405,29 @@ export function EqOnlyWorkflow({
           </div>
         );
 
+        const selProt = selChannel ? session.protective_hpf_by_channel?.[selChannel.id] : undefined;
+        const selRollHz =
+          (selProt?.enabled !== false ? selProt?.freq_hz : null) ??
+          selEq?.detected_lf_rolloff_hz ??
+          (selChannel ? session.detected_lf_rolloff_by_channel?.[selChannel.id] : undefined) ??
+          null;
+        const selRollLabel =
+          selProt?.enabled !== false && selProt?.freq_hz
+            ? `HPF ${Math.round(selProt.freq_hz)} Hz`
+            : selRollHz
+            ? `LF ${Math.round(selRollHz)} Hz`
+            : undefined;
+        const multiProtVals = visibleChs
+          .map((c) => {
+            const p = session.protective_hpf_by_channel?.[c.id];
+            return p?.enabled !== false ? p?.freq_hz ?? null : null;
+          })
+          .filter((v): v is number => v != null);
+        const sharedMultiRollHz =
+          multiProtVals.length > 0 && new Set(multiProtVals.map((v) => Math.round(v))).size === 1
+            ? multiProtVals[0]
+            : null;
+
         return (
           <div style={{ display: "flex", flexDirection: "column", gap: "0.65rem" }}>
             {chartControls}
@@ -1429,6 +1452,8 @@ export function EqOnlyWorkflow({
                 showPeqFilters={showPeqFilters}
                 showAnnotations={showAnnotations}
                 showAmbient={showAmbientFloor}
+                rolloffMarkerHz={sharedMultiRollHz}
+                rolloffMarkerLabel={sharedMultiRollHz ? `HPF ${Math.round(sharedMultiRollHz)} Hz` : undefined}
                 peqOverlays={peqOverlays}
                 enableInspector
                 inspectorControls={chartControls}
@@ -1453,6 +1478,8 @@ export function EqOnlyWorkflow({
                 showPeqFilters={showPeqFilters}
                 showAnnotations={showAnnotations}
                 showAmbient={showAmbientFloor}
+                rolloffMarkerHz={selRollHz}
+                rolloffMarkerLabel={selRollLabel}
                 peqOverlays={peqOverlays}
                 titleOverride={`${selChannel?.label || selEq.channel_id} — Solve EQ`}
                 enableInspector
@@ -1469,6 +1496,8 @@ export function EqOnlyWorkflow({
                 showPredicted={false}
                 showTarget={false}
                 showAmbient={showAmbientFloor}
+                rolloffMarkerHz={selRollHz}
+                rolloffMarkerLabel={selRollLabel}
                 titleOverride={`${selChannel?.label || ""} — Measured FR`}
                 enableInspector
                 inspectorControls={chartControls}

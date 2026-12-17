@@ -42,6 +42,8 @@ class InterPairPhaseResult:
     sum_freqs_hz: list[float] = field(default_factory=list)
     sum_before_db: list[float] = field(default_factory=list)
     sum_after_db: list[float] = field(default_factory=list)
+    driver_a_db: list[float] = field(default_factory=list)
+    driver_b_db: list[float] = field(default_factory=list)
     sum_gain_at_xo_db: float = 0.0
     geometric_null_detected: bool = False
     geometric_null_freq_hz: Optional[float] = None
@@ -86,6 +88,8 @@ class ApfRecommendation:
     frequencies_hz: list[float] = field(default_factory=list)
     phase_diff_before_deg: list[float] = field(default_factory=list)
     phase_diff_after_deg: list[float] = field(default_factory=list)
+    apf_group_delay_ms: list[float] = field(default_factory=list)
+    blauert_ceiling_ms: list[float] = field(default_factory=list)
     guidance: str = ""
 
 
@@ -162,6 +166,29 @@ def _max_audible_group_delay_ms(fc_hz: float) -> float:
         t = math.log2(fc / 1500.0) / math.log2(2500.0 / 1500.0)
         return 2.0 - t * (2.0 - 1.5)
     return 1.5
+
+
+def blauert_ceiling_curve_ms(freqs: np.ndarray) -> np.ndarray:
+    """Evaluate Blauert & Laws (1978) audibility ceiling (ms) across a frequency array."""
+    f = np.maximum(np.asarray(freqs, dtype=np.float64), 20.0)
+    return np.asarray([_max_audible_group_delay_ms(float(hz)) for hz in f], dtype=np.float64)
+
+
+def compute_apf_group_delay_ms(
+    freqs: np.ndarray,
+    order: int,
+    fc_hz: float,
+    q: Optional[float] = None,
+) -> np.ndarray:
+    """Analytical group delay (ms) of a 1st- or 2nd-order continuous all-pass filter."""
+    f = np.maximum(np.asarray(freqs, dtype=np.float64), 1.0)
+    fc = max(float(fc_hz), 1.0)
+    u = f / fc
+    if order == 1:
+        return 1000.0 / (math.pi * fc * (1.0 + u * u))
+    q_safe = max(float(q or 0.71), 0.1)
+    denom = np.maximum((1.0 - u * u) ** 2 + (u / q_safe) ** 2, 1e-12)
+    return (1000.0 / (math.pi * fc)) * ((1.0 / q_safe) * (1.0 + u * u)) / denom
 
 
 def _evaluate_candidate_delay_and_polarity(
@@ -460,10 +487,14 @@ def solve_inter_pair_phase(
         plot_p_lo_after = plot_p_lo + (180.0 if invert else 0.0) - (360.0 * plot_grid * (delay_ms / 1000.0))
         plot_z_lo_after = plot_m_lo * np.exp(1j * np.deg2rad(plot_p_lo_after))
         plot_sum_after = 20.0 * np.log10(np.maximum(np.abs(plot_z_lo_after + plot_z_hi), 1e-6))
+        plot_driver_a = 20.0 * np.log10(np.maximum(plot_m_lo, 1e-6))
+        plot_driver_b = 20.0 * np.log10(np.maximum(plot_m_hi, 1e-6))
     else:
         plot_grid = grid
         plot_sum_before = sum_before
         plot_sum_after = sum_after
+        plot_driver_a = 20.0 * np.log10(np.maximum(m_lo, 1e-6))
+        plot_driver_b = 20.0 * np.log10(np.maximum(m_hi, 1e-6))
 
     actions: list[str] = []
     if invert:
@@ -494,6 +525,8 @@ def solve_inter_pair_phase(
         sum_freqs_hz=np.round(plot_grid, 2).tolist(),
         sum_before_db=np.round(plot_sum_before, 2).tolist(),
         sum_after_db=np.round(plot_sum_after, 2).tolist(),
+        driver_a_db=np.round(plot_driver_a, 2).tolist(),
+        driver_b_db=np.round(plot_driver_b, 2).tolist(),
         sum_gain_at_xo_db=sum_gain_db,
         geometric_null_detected=geo_null_detected,
         geometric_null_freq_hz=geo_null_freq,
@@ -680,6 +713,7 @@ def optimize_lr_apf(
                 f"after stripping {base_delay_ms:+.2f} ms linear delay; an APF would not cleanly improve L/R coherence or group delay)."
             )
         )
+        ceiling_curve = blauert_ceiling_curve_ms(grid)
         return ApfRecommendation(
             pair_key=pair_key,
             target_channel_id=right_channel_id,
@@ -696,12 +730,16 @@ def optimize_lr_apf(
             frequencies_hz=np.round(grid, 2).tolist(),
             phase_diff_before_deg=np.round(residual_before, 2).tolist(),
             phase_diff_after_deg=np.round(residual_before, 2).tolist(),
+            apf_group_delay_ms=[0.0] * len(grid),
+            blauert_ceiling_ms=np.round(ceiling_curve, 3).tolist(),
             guidance=guidance,
         )
 
     target_id, order, fc_hz, q_opt, stripped_ms, peak_gd_ms, best_before, best_after = best_cfg
     rms_true_before = float(np.sqrt(np.mean(best_before**2)))
     q_text = f", Q={q_opt:.2f}" if q_opt is not None else ""
+    gd_curve = compute_apf_group_delay_ms(grid, order, fc_hz, q_opt)
+    ceiling_curve = blauert_ceiling_curve_ms(grid)
     return ApfRecommendation(
         pair_key=pair_key,
         target_channel_id=target_id,
@@ -716,6 +754,8 @@ def optimize_lr_apf(
         frequencies_hz=np.round(grid, 2).tolist(),
         phase_diff_before_deg=np.round(best_before, 2).tolist(),
         phase_diff_after_deg=np.round(best_after, 2).tolist(),
+        apf_group_delay_ms=np.round(gd_curve, 3).tolist(),
+        blauert_ceiling_ms=np.round(ceiling_curve, 3).tolist(),
         guidance=(
             f"Apply {order}{'st' if order == 1 else 'nd'}-order All-Pass Filter on {target_id} at "
             f"{fc_hz:.1f} Hz{q_text} (drops localized L-R phase error from {rms_true_before:.1f}° to {best_rms:.1f}° RMS "

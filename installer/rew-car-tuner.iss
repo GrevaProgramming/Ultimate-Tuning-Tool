@@ -2,7 +2,7 @@
 ; Installs read-only binaries into Program Files; all user sessions & config live in %LOCALAPPDATA%\RewCarTuner
 
 #define MyAppName "Ultimate Tuning Tool (UTT)"
-#define MyAppVersion "1.8.0"
+#define MyAppVersion "1.9.0"
 #define MyAppPublisher "GrevaProgramming"
 #define MyAppExeName "RewCarTuner.exe"
 

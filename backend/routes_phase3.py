@@ -351,6 +351,8 @@ class InterPairPhaseDto(BaseModel):
     sum_freqs_hz: list[float] = Field(default_factory=list)
     sum_before_db: list[float] = Field(default_factory=list)
     sum_after_db: list[float] = Field(default_factory=list)
+    driver_a_db: list[float] = Field(default_factory=list)
+    driver_b_db: list[float] = Field(default_factory=list)
     sum_gain_at_xo_db: float = 0.0
     geometric_null_detected: bool = False
     geometric_null_freq_hz: Optional[float] = None
@@ -2739,6 +2741,8 @@ async def solve_phase_alignment(request: Request, session_id: str) -> SolvePhase
                 sum_freqs_hz=r.sum_freqs_hz,
                 sum_before_db=r.sum_before_db,
                 sum_after_db=r.sum_after_db,
+                driver_a_db=r.driver_a_db,
+                driver_b_db=r.driver_b_db,
                 sum_gain_at_xo_db=r.sum_gain_at_xo_db,
                 geometric_null_detected=r.geometric_null_detected,
                 geometric_null_freq_hz=r.geometric_null_freq_hz,

@@ -19,6 +19,7 @@ import { StepShell } from "../components/StepShell";
 import { SweepLevelBanner } from "../components/SweepLevelBanner";
 import { VisualGuide } from "../components/VisualGuide";
 import { soloChannelInHiddenSet, toggleChannelInHiddenSet } from "../utils/channelVisibility";
+import { OKABE_ITO_COLORS } from "../utils/peqCurves";
 
 interface Props {
   session: TuningSession;
@@ -46,16 +47,7 @@ const MIN_PINK_HPF_HZ: Record<DriverType, number> = {
   full_range: 40,
 };
 
-const SPEAKER_COLORS = [
-  "#5ce1e6",
-  "#e5a93b",
-  "#7ee2b8",
-  "#ff7aa2",
-  "#9b8cff",
-  "#ff9f5a",
-  "#60a5fa",
-  "#f5f7fa",
-];
+const SPEAKER_COLORS = OKABE_ITO_COLORS;
 
 export function Step2RawSweeps({
   session,
@@ -507,6 +499,8 @@ export function Step2RawSweeps({
                 ambientPlot={ambientPlot}
                 series={visibleSeries}
                 mode={chartTab === "snr" ? "snr" : "fr"}
+                showCabinModalGuide={session.tuning_mode !== "eq_only"}
+                enableInspector
               />
             )}
             <ChannelLegendBar
@@ -518,7 +512,7 @@ export function Step2RawSweeps({
               trailingContent={
                 chartTab === "snr" && ambientPlot?.fr ? (
                   <span className="row" style={{ gap: "0.35rem", color: "var(--text-muted)", marginLeft: "0.25rem" }}>
-                    <span style={{ display: "inline-block", width: 14, borderTop: "1.5px dashed #6c7480" }} />
+                    <span style={{ display: "inline-block", width: 14, borderTop: "1.5px dashed #64748b" }} />
                     Cabin Noise Floor
                   </span>
                 ) : undefined

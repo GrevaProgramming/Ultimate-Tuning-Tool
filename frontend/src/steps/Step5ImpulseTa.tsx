@@ -21,17 +21,9 @@ import { StepShell } from "../components/StepShell";
 import { SweepLevelBanner } from "../components/SweepLevelBanner";
 import { soloChannelInHiddenSet, toggleChannelInHiddenSet } from "../utils/channelVisibility";
 import { formatTweeterReflectionDistances } from "../utils/hpfCurveFit";
+import { OKABE_ITO_COLORS } from "../utils/peqCurves";
 
-const SPEAKER_COLORS = [
-  "#38bdf8",
-  "#f59e0b",
-  "#34d399",
-  "#a78bfa",
-  "#ff8ca0",
-  "#fb923c",
-  "#2dd4bf",
-  "#facc15",
-];
+const SPEAKER_COLORS = OKABE_ITO_COLORS;
 
 interface Props {
   session: TuningSession;

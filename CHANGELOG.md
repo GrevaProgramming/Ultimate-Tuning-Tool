@@ -5,6 +5,14 @@ All notable changes to **Ultimate Tuning Tool (UTT)** are documented in this fil
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [1.9.0] - 2026-12-17
+
+### Chart-Craft Foundation, Toggleable Psychoacoustic Visual Guides, Acoustic Summation, Blauert Group Delay & Harmonic Breakdown
+- **Chart-Craft Foundation (`AcousticChart.tsx`, `peqCurves.ts`, `Step8PhaseAlignment.tsx`):** Unified `PAD_LEFT = 48` margins, crisp Y-axes, gridlines, taller `260px` inline aspect ratio, and bottom legend bars across all `AcousticChart` modes plus `SubAlignChart`; added continuous frequency hover crosshairs across FR, SNR, Phase, APF Delta, Distortion, Crossover, Target Compare, Phase Summation, and Pair Targets; adopted a colorblind-safe Okabe-Ito channel palette with semantic `#e2e8f0` Target curves (separated from Speaker 0 `#38bdf8`), `#64748b` Ambient, and Rose-dashed vs. Emerald-solid Before/After alignment curves; enabled fullscreen Graph Inspector (`5 dB/div (REW)` + drag zoom) on Steps 02, 06, 10, and EQ Only Step 01.
+- **Toggleable Psychoacoustic Visual Guides (`visualGuidePref.ts`, `AcousticChart.tsx`):** Added a `localStorage`-persisted **`Visual Guide: ON/OFF`** toggle across charts—overlaying `±2.5 dB` Target corridors, `+8 dB` SNR masking bands, `350 Hz` Cabin Modal lines, LF roll-off/protective HPF markers, Olive & Toole (1989) ETC audibility curves with Haas/Precedence bands & path-length distance ticks (`1m`–`5m`), Duplex Theory ITD zones (`200–1200 Hz`), and `±30°` inaudible APF phase bands.
+- **Step 08 Acoustic Summation & Step 09 Blauert Group Delay (`phase.py`, `routes_phase3.py`, `routes_phase4.py`, `Step8PhaseAlignment.tsx`, `Step9ApfOptional.tsx`):** Added individual aligned `driver_a_db` / `driver_b_db` reference skirts behind Before/Aligned curves on `phase_sum` and analytical APF Group Delay vs. Blauert & Laws (1978) audibility ceiling plots (`mode="group_delay"`) on Step 09.
+- **Step 03 Harmonic Breakdown (`H2`/`H3`/`H5`) & Step 04 L/R Balance Bar (`store.py`, `routes_phase2.py`, `Step3NearfieldCrossover.tsx`, `Step4RulerAndLevels.tsx`):** Persisted `dist_h2_pct`/`dist_h3_pct`/`dist_h5_pct` (handling `%`, `dBr`/`rel`, and `dB SPL` formats) with legacy `.npz` backward compatibility, added toggleable `H2`/`H3`/`H5` harmonic plots with a `1.0%` H3 stress threshold on Step 03, and added live K-weighted **L vs. R Passband SPL Balance** bars on Step 04.
+
 ## [1.8.0] - 2026-12-16
 
 ### Natural Roll-Off Awareness, Default-ON Conservative Protective HPF, Fletcher Unified Presets & EQ UX Polish

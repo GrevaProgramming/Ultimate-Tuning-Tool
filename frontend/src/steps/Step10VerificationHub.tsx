@@ -436,6 +436,8 @@ export function Step10VerificationHub({
                 freqsOverrideHz={verifyRes.frequencies_hz}
                 rawOverrideDb={verifyRes.measured_db}
                 targetDb={verifyRes.target_db}
+                showCabinModalGuide={session.tuning_mode !== "eq_only"}
+                enableInspector
               />
             </div>
           )}

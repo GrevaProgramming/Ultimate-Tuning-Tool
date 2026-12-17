@@ -7,21 +7,23 @@ export interface SpeakerColorFamily {
 }
 
 export const SPEAKER_COLOR_FAMILIES: ReadonlyArray<SpeakerColorFamily> = [
-  // Emerald
-  { raw: "#10b981", afterEq: "#86efac", netPeq: "#34d399" },
-  // Amber / Orange
+  // 1. Sky
+  { raw: "#38bdf8", afterEq: "#bae6fd", netPeq: "#7dd3fc" },
+  // 2. Amber
   { raw: "#f59e0b", afterEq: "#fde68a", netPeq: "#fbbf24" },
-  // Sky Cyan
-  { raw: "#0ea5e9", afterEq: "#bae6fd", netPeq: "#38bdf8" },
-  // Violet
-  { raw: "#8b5cf6", afterEq: "#ddd6fe", netPeq: "#a78bfa" },
-  // Rose
-  { raw: "#f43f5e", afterEq: "#fecdd3", netPeq: "#fb7185" },
-  // Teal
-  { raw: "#14b8a6", afterEq: "#99f6e4", netPeq: "#2dd4bf" },
-  // Coral
-  { raw: "#fb7185", afterEq: "#fed7aa", netPeq: "#fda4af" },
+  // 3. Emerald
+  { raw: "#34d399", afterEq: "#a7f3d0", netPeq: "#6ee7b7" },
+  // 4. Violet
+  { raw: "#a78bfa", afterEq: "#ddd6fe", netPeq: "#c4b5fd" },
+  // 5. Rose / Vermilion
+  { raw: "#fb7185", afterEq: "#fecdd3", netPeq: "#fda4af" },
+  // 6. Gold
+  { raw: "#facc15", afterEq: "#fef08a", netPeq: "#fde047" },
+  // 7. Periwinkle
+  { raw: "#818cf8", afterEq: "#c7d2fe", netPeq: "#a5b4fc" },
 ];
+
+export const OKABE_ITO_COLORS: ReadonlyArray<string> = SPEAKER_COLOR_FAMILIES.map((f) => f.raw);
 
 export function getSpeakerColorFamily(channelIndex: number): SpeakerColorFamily {
   const idx = ((channelIndex % SPEAKER_COLOR_FAMILIES.length) + SPEAKER_COLOR_FAMILIES.length) % SPEAKER_COLOR_FAMILIES.length;

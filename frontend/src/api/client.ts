@@ -302,7 +302,13 @@ export interface DspInstructionCard {
 export interface TracePlotData {
   trace_id: string;
   fr?: { frequencies_hz: number[]; magnitude_db: number[]; phase_deg?: number[] };
-  distortion?: { frequencies_hz: number[]; thd_percent: number[] };
+  distortion?: {
+    frequencies_hz: number[];
+    thd_percent: number[];
+    h2_pct?: number[];
+    h3_pct?: number[];
+    h5_pct?: number[];
+  };
   impulse?: {
     times_ms: number[];
     samples: number[];
@@ -623,6 +629,8 @@ export interface SolveApfResponse {
     frequencies_hz: number[];
     phase_diff_before_deg: number[];
     phase_diff_after_deg: number[];
+    apf_group_delay_ms?: number[];
+    blauert_ceiling_ms?: number[];
     guidance: string;
   }>;
   dsp_card: DspInstructionCard;
@@ -655,6 +663,8 @@ export interface SolvePhaseResponse {
     sum_freqs_hz: number[];
     sum_before_db: number[];
     sum_after_db: number[];
+    driver_a_db?: number[];
+    driver_b_db?: number[];
     sum_gain_at_xo_db: number;
   }>;
   dsp_card: DspInstructionCard;

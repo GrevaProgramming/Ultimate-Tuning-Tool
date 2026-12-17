@@ -136,6 +136,21 @@ export function Step9ApfOptional({ session, onSessionUpdate, onNext }: Props) {
                 phaseDeltaBefore={r.phase_diff_before_deg}
                 phaseDeltaAfter={r.phase_diff_after_deg}
               />
+              {r.apf_group_delay_ms?.length && r.blauert_ceiling_ms?.length ? (
+                <div style={{ marginTop: "0.55rem" }}>
+                  <AcousticChart
+                    plot={null}
+                    mode="group_delay"
+                    groupDelaySeries={{
+                      freqsHz: r.frequencies_hz,
+                      groupDelayMs: r.apf_group_delay_ms,
+                      ceilingMs: r.blauert_ceiling_ms,
+                      peakMs: r.peak_group_delay_ms,
+                      label: `${r.pair_key} APF Group Delay vs. Blauert & Laws Audibility Ceiling`,
+                    }}
+                  />
+                </div>
+              ) : null}
             </div>
           ))}
           <ManualDspCard card={apfRes.dsp_card} />
