@@ -12,6 +12,7 @@ from contextlib import asynccontextmanager
 from pathlib import Path
 import time
 from typing import Optional
+from urllib.parse import urlparse
 
 from fastapi import FastAPI, HTTPException, Request
 from fastapi.middleware.cors import CORSMiddleware
@@ -79,6 +80,47 @@ class RewVersionDismissRequest(BaseModel):
 class AppUpdateInstallRequest(BaseModel):
     installer_url: str
     asset_name: str = "UTT-Setup-update.exe"
+    expected_sha256: Optional[str] = None
+
+
+_LOOPBACK_HOSTS = frozenset({"127.0.0.1", "localhost", "::1"})
+
+
+def _extract_host_from_header(value: Optional[str], *, is_url: bool = False) -> Optional[str]:
+    if not value or not value.strip():
+        return None
+    raw = value.strip()
+    try:
+        parsed = urlparse(raw if is_url else f"http://{raw}")
+        host = parsed.hostname
+        return host.strip().lower() if host else None
+    except Exception:
+        return None
+
+
+def _validate_loopback_update_request(request: Request) -> None:
+    host = _extract_host_from_header(request.headers.get("host"), is_url=False)
+    if host not in _LOOPBACK_HOSTS:
+        raise HTTPException(
+            status_code=403,
+            detail="Self-update install requires a loopback Host header (127.0.0.1, localhost, or [::1]).",
+        )
+    origin = request.headers.get("origin")
+    if origin is not None:
+        origin_host = _extract_host_from_header(origin, is_url=True)
+        if origin_host not in _LOOPBACK_HOSTS:
+            raise HTTPException(
+                status_code=403,
+                detail="Self-update install rejected: non-loopback Origin header.",
+            )
+    referer = request.headers.get("referer")
+    if referer is not None:
+        referer_host = _extract_host_from_header(referer, is_url=True)
+        if referer_host not in _LOOPBACK_HOSTS:
+            raise HTTPException(
+                status_code=403,
+                detail="Self-update install rejected: non-loopback Referer header.",
+            )
 
 
 class ClientErrorReport(BaseModel):
@@ -99,6 +141,14 @@ def create_app(config: Optional[AppConfig] = None) -> FastAPI:
         try:
             yield
         finally:
+            try:
+                _app.state.signal_player.stop()
+            except Exception:
+                pass
+            try:
+                _app.state.mic_meter.stop()
+            except Exception:
+                pass
             close_owned_rew()
 
     app = FastAPI(title="Ultimate Tuning Tool (UTT)", version=APP_VERSION, lifespan=_lifespan)
@@ -217,13 +267,33 @@ def create_app(config: Optional[AppConfig] = None) -> FastAPI:
         return await check_for_app_update(current_version=APP_VERSION)
 
     @app.post("/api/app/update-install")
-    async def post_app_update_install(payload: AppUpdateInstallRequest) -> dict[str, object]:
+    async def post_app_update_install(request: Request, payload: AppUpdateInstallRequest) -> dict[str, object]:
+        _validate_loopback_update_request(request)
+        transport = getattr(request.app.state, "update_transport", None)
+        expected_sha256 = payload.expected_sha256
+        if not expected_sha256 and transport is None:
+            try:
+                check_res = await check_for_app_update(current_version=APP_VERSION)
+                if check_res.expected_sha256 and (
+                    check_res.installer_url == payload.installer_url
+                    or (
+                        check_res.asset_name
+                        and payload.installer_url.rstrip("/").endswith("/" + check_res.asset_name)
+                    )
+                ):
+                    expected_sha256 = check_res.expected_sha256
+            except Exception:
+                pass
         try:
             res = await download_and_launch_update(
                 installer_url=payload.installer_url,
                 asset_name=payload.asset_name,
                 launch=True,
+                transport=transport,
+                expected_sha256=expected_sha256,
             )
+        except ValueError as exc:
+            raise HTTPException(status_code=400, detail=f"Auto-update rejected: {exc}") from exc
         except Exception as exc:
             raise HTTPException(status_code=502, detail=f"Auto-update failed: {exc}") from exc
         if is_frozen() and res.get("launched"):

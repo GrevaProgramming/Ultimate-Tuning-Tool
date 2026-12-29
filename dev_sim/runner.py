@@ -1057,15 +1057,21 @@ async def _run_scenario_inside_app(scenario: SimScenarioConfig) -> GradeReport:
                     sa_history: list[dict[str, Any]] = []
                     sa_advice: Optional[dict[str, Any]] = None
 
-                    for _sa_step in range(10):
-                        # Push current trial delay/polarity onto VirtualCar's Subwoofer DSP state
+                    for _sa_step in range(16):
+                        # Push current trial delay/polarity onto VirtualCar's DSP state
+                        # (mirroring apply_sub_midbass_align when sa_delay < 0.0)
+                        shift_ms = round(abs(sa_delay), 2) if sa_delay < 0.0 else 0.0
                         trial_channels = []
                         for c in cur_channels:
                             cc = dict(c)
                             if cc["id"] == cur_sub["id"]:
                                 ds = dict(cc.get("dsp_state") or {})
-                                ds["delay_ms"] = sa_delay
+                                ds["delay_ms"] = 0.0 if sa_delay < 0.0 else sa_delay
                                 ds["inverted"] = sa_inv
+                                cc["dsp_state"] = ds
+                            elif shift_ms > 0.0 and cc.get("driver_type") != "subwoofer":
+                                ds = dict(cc.get("dsp_state") or {})
+                                ds["delay_ms"] = round(float(ds.get("delay_ms", 0.0)) + shift_ms, 2)
                                 cc["dsp_state"] = ds
                             trial_channels.append(cc)
                         r_trial_sync = await client.post("/api/dev/sim/sync-dsp", json={"channels": trial_channels})
@@ -1109,8 +1115,17 @@ async def _run_scenario_inside_app(scenario: SimScenarioConfig) -> GradeReport:
                         obs["sub_align_half_cycle_ms"] = sa_advice["half_cycle_ms"]
                         obs["sub_align_trials"] = len(sa_history)
                         obs["sub_align_converged"] = bool(sa_advice.get("converged"))
-                        obs["sub_align_applied_delay_ms"] = sa_advice["best_delay_ms"]
-                        channels = (sa_apply.json().get("session") or {}).get("channels", channels)
+                        applied_channels = (sa_apply.json().get("session") or {}).get("channels", channels)
+                        applied_sub = next(
+                            (c for c in applied_channels if c.get("id") == cur_sub["id"]),
+                            None,
+                        )
+                        obs["sub_align_applied_delay_ms"] = (
+                            float((applied_sub.get("dsp_state") or {}).get("delay_ms", 0.0))
+                            if applied_sub is not None
+                            else max(0.0, float(sa_advice["best_delay_ms"]))
+                        )
+                        channels = applied_channels
                         await _sync_dsp(sid)
 
                 # Step 9: Full-system verification, Headroom 0 dBFS safety trim, and APF

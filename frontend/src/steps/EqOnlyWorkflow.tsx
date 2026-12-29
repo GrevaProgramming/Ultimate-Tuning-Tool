@@ -304,7 +304,7 @@ export function EqOnlyWorkflow({
     }
   };
 
-  const handleMeasureChannel = async (channelId: string) => {
+  const handleMeasureChannel = async (channelId: string): Promise<boolean> => {
     setErr(null);
     setRewOfflineErr(false);
     setSweepAlert(null);
@@ -323,12 +323,14 @@ export function EqOnlyWorkflow({
         });
       }
       await loadTraces();
+      return true;
     } catch (ex) {
       if (isRewNotRunningError(ex)) {
         setRewOfflineErr(true);
       } else {
         setErr(ex instanceof Error ? ex.message : String(ex));
       }
+      return false;
     } finally {
       setMeasuringId(null);
     }
@@ -566,6 +568,27 @@ export function EqOnlyWorkflow({
 
   const handleRemeasureAndRefine = async () => {
     setErr(null);
+    setRewOfflineErr(false);
+    if (!useMock) {
+      try {
+        const rew = await api.getRewStatus();
+        onRewStatusChange?.(rew);
+        if (!rew.api_reachable) {
+          setRewOfflineErr(true);
+          setStatusMsg(null);
+          return;
+        }
+      } catch (ex) {
+        if (isRewNotRunningError(ex)) {
+          setRewOfflineErr(true);
+        } else {
+          setErr(ex instanceof Error ? ex.message : String(ex));
+        }
+        setStatusMsg(null);
+        return;
+      }
+    }
+
     setActiveEq(null);
     const hasExistingBands = Object.values(session.peq_bands_by_channel || {}).some(
       (b) => Array.isArray(b) && b.length > 0
@@ -577,13 +600,25 @@ export function EqOnlyWorkflow({
           : "Measuring fresh room passes & refining PEQ bands in place within budget..."
         : "Measuring fresh room passes & solving Pass 1 PEQ against your target..."
     );
+    let lastResetSession: TuningSession | null = null;
     try {
       for (const ch of session.channels) {
-        await api.resetChannelMmmTraces(session.session_id, ch.id, hasExistingBands);
+        const resetRes = await api.resetChannelMmmTraces(session.session_id, ch.id, hasExistingBands);
+        lastResetSession = resetRes.session;
+        setMmmTraces((prev) => prev.filter((t) => t.channel_id !== ch.id));
+        setPlotsByCh((prev) => {
+          const next = { ...prev };
+          delete next[ch.id];
+          return next;
+        });
+        const measuredOk = await handleMeasureChannel(ch.id);
+        if (!measuredOk) {
+          if (lastResetSession) onSessionUpdate(lastResetSession);
+          setStatusMsg(null);
+          return;
+        }
       }
-      for (const ch of session.channels) {
-        await handleMeasureChannel(ch.id);
-      }
+      setSolvingId("all");
       const allRes = await api.solveAllEq(session.session_id, {
         target_curve_id: selectedCurveId,
         max_boost_db: maxBoostDb,
@@ -617,11 +652,15 @@ export function EqOnlyWorkflow({
           : "Pass 1 complete — open Step 05 Export to save/apply, then click Re-measure & Refine EQ to run Pass 2."
       );
     } catch (ex) {
+      if (lastResetSession) onSessionUpdate(lastResetSession);
       if (isRewNotRunningError(ex)) {
         setRewOfflineErr(true);
       } else {
         setErr(ex instanceof Error ? ex.message : String(ex));
       }
+      setStatusMsg(null);
+    } finally {
+      setSolvingId(null);
     }
   };
 
@@ -705,7 +744,7 @@ export function EqOnlyWorkflow({
           </button>
         </div>
 
-        {ambientPlot && <AcousticChart plot={ambientPlot} ambientPlot={ambientPlot} mode="snr" enableInspector />}
+        {ambientPlot && <AcousticChart plot={null} ambientPlot={ambientPlot} mode="snr" enableInspector />}
 
         <div className="step-footer">
           <button type="button" className="btn" onClick={() => onStepChange(0)}>

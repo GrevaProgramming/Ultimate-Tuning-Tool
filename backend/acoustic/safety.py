@@ -18,7 +18,7 @@ class SafetyViolationError(ValueError):
 
 
 STARTER_HPF_HZ: dict[DriverType, float] = {
-    DriverType.TWEETER: 3500.0,
+    DriverType.TWEETER: 2500.0,
     DriverType.MIDRANGE: 300.0,
     DriverType.MIDBASS: 80.0,
     DriverType.FULL_RANGE: 80.0,

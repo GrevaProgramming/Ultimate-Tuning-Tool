@@ -79,6 +79,9 @@ export function App() {
   const backupInputRef = useRef<HTMLInputElement | null>(null);
 
   const openSession = (sess: TuningSession, forceLaunchPrompt = false) => {
+    setPendingTransition(null);
+    setPendingStep10Tab(undefined);
+    setStep10TabReq(undefined);
     setActiveSession(sess);
     setActiveStep(clampStepForSession(sess));
     if (forceLaunchPrompt || !hasSeenLaunchModeModal(sess.session_id)) {
@@ -205,7 +208,14 @@ export function App() {
     reason: "enter" | "complete" = "enter",
     nextTab?: "verify" | "vault"
   ) => {
-    if (!activeSession || targetStep === activeStep) {
+    if (!activeSession) return;
+    if (activeSession.tuning_mode === "eq_only") {
+      const maxEqStep = hasSolvedEqBands(activeSession) ? 5 : 4;
+      if (targetStep < 0 || targetStep > maxEqStep || nextTab === "vault") {
+        return;
+      }
+    }
+    if (targetStep === activeStep) {
       setStep10TabReq(nextTab);
       setActiveStep(targetStep);
       return;
@@ -269,6 +279,9 @@ export function App() {
           } else {
             setSessions((prev) => prev.map((s) => (s.session_id === target.session_id ? target : s)));
           }
+          setPendingTransition(null);
+          setPendingStep10Tab(undefined);
+          setStep10TabReq(undefined);
           setActiveSession(target);
           setActiveStep(clampStepForSession(target));
         }}
@@ -525,7 +538,12 @@ export function App() {
               type="button"
               className="btn sm"
               style={{ justifyContent: "center" }}
-              title="Open Measurement & Preset Vault"
+              disabled={activeSession?.tuning_mode === "eq_only"}
+              title={
+                activeSession?.tuning_mode === "eq_only"
+                  ? "Preset Vault is available in Full Tuning mode"
+                  : "Open Measurement & Preset Vault"
+              }
               onClick={() => requestStepNavigation(10, "enter", "vault")}
             >
               ★ Vault
@@ -558,18 +576,20 @@ export function App() {
 
           {activeSession && activeSession.tuning_mode === "eq_only" && (
             <EqOnlyWorkflow
+              key={activeSession.session_id}
               step={Math.max(0, Math.min(5, activeStep)) as 0 | 1 | 2 | 3 | 4 | 5}
               session={activeSession}
               useMock={useMock}
               rewStatus={rewStatus}
               onRewStatusChange={setRewStatus}
               onSessionUpdate={handleSessionUpdate}
-              onStepChange={(next) => setActiveStep(next)}
+              onStepChange={(next) => setActiveStep(clampStepForSession(activeSession, next))}
             />
           )}
 
           {activeSession && activeSession.tuning_mode !== "eq_only" && activeStep === 0 && (
             <Step0GainStaging
+              key={activeSession.session_id}
               session={activeSession}
               onSessionUpdate={handleSessionUpdate}
               onNext={() => requestStepNavigation(1, "complete")}
@@ -577,6 +597,7 @@ export function App() {
           )}
           {activeSession && activeSession.tuning_mode !== "eq_only" && activeStep === 1 && (
             <Step1HardwareSetup
+              key={activeSession.session_id}
               session={activeSession}
               rewStatus={rewStatus}
               onRewStatusChange={setRewStatus}
@@ -586,6 +607,7 @@ export function App() {
           )}
           {activeSession && activeSession.tuning_mode !== "eq_only" && activeStep === 2 && (
             <Step2RawSweeps
+              key={activeSession.session_id}
               session={activeSession}
               useMock={useMock}
               rewStatus={rewStatus}
@@ -597,6 +619,7 @@ export function App() {
           )}
           {activeSession && activeSession.tuning_mode !== "eq_only" && activeStep === 3 && (
             <Step3NearfieldCrossover
+              key={activeSession.session_id}
               session={activeSession}
               useMock={useMock}
               rewStatus={rewStatus}
@@ -608,6 +631,7 @@ export function App() {
           )}
           {activeSession && activeSession.tuning_mode !== "eq_only" && activeStep === 4 && (
             <Step4RulerAndLevels
+              key={activeSession.session_id}
               session={activeSession}
               useMock={useMock}
               onSessionUpdate={handleSessionUpdate}
@@ -616,6 +640,7 @@ export function App() {
           )}
           {activeSession && activeSession.tuning_mode !== "eq_only" && activeStep === 5 && (
             <Step5ImpulseTa
+              key={activeSession.session_id}
               session={activeSession}
               useMock={useMock}
               rewStatus={rewStatus}
@@ -627,6 +652,7 @@ export function App() {
           )}
           {activeSession && activeSession.tuning_mode !== "eq_only" && activeStep === 6 && (
             <Step6TargetAndMmm
+              key={activeSession.session_id}
               session={activeSession}
               useMock={useMock}
               onSessionUpdate={handleSessionUpdate}
@@ -635,6 +661,7 @@ export function App() {
           )}
           {activeSession && activeSession.tuning_mode !== "eq_only" && activeStep === 7 && (
             <Step7UnsmoothedEq
+              key={activeSession.session_id}
               session={activeSession}
               useMock={useMock}
               onSessionUpdate={handleSessionUpdate}
@@ -643,6 +670,7 @@ export function App() {
           )}
           {activeSession && activeSession.tuning_mode !== "eq_only" && activeStep === 8 && (
             <Step8PhaseAlignment
+              key={activeSession.session_id}
               session={activeSession}
               useMock={useMock}
               rewStatus={rewStatus}
@@ -654,6 +682,7 @@ export function App() {
           )}
           {activeSession && activeSession.tuning_mode !== "eq_only" && activeStep === 9 && (
             <Step9ApfOptional
+              key={activeSession.session_id}
               session={activeSession}
               onSessionUpdate={handleSessionUpdate}
               onNext={() => requestStepNavigation(10, "complete")}
@@ -661,6 +690,7 @@ export function App() {
           )}
           {activeSession && activeSession.tuning_mode !== "eq_only" && activeStep === 10 && (
             <Step10VerificationHub
+              key={activeSession.session_id}
               session={activeSession}
               useMock={useMock}
               rewStatus={rewStatus}

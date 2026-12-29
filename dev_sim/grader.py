@@ -209,20 +209,48 @@ def evaluate_scenario(
         if float(g_val) > 0.05:
             failures.append(f"step4_mic_level_positive_boost:{g_cid}:gain_db={g_val}")
 
+    # Step 7 EQ convergence & goodness-of-fit invariants when solve_all_eq ran
+    solve_all_evs = [e for e in eq_events if e.get("event") == "solve_all_eq"]
+    last_eq = _ev_data(solve_all_evs[-1]) if solve_all_evs else {}
+    if solve_all_evs:
+        rms_before = last_eq.get("mean_rms_before_db")
+        rms_after = last_eq.get("mean_rms_after_db")
+        if rms_after is None or float(rms_after) > 4.0:
+            failures.append(f"eq_mean_rms_after_too_high:{rms_after}")
+        if rms_before is not None and rms_after is not None:
+            if float(rms_after) > float(rms_before) + 0.1:
+                failures.append(
+                    f"eq_worsened_mean_rms:before={rms_before},after={rms_after}"
+                )
+
     # Step 8 Sub-to-Midbass wizard invariants
     if observations.get("sub_align_ran"):
         app_delay = observations.get("sub_align_applied_delay_ms")
         if app_delay is None or float(app_delay) < 0.0:
             failures.append(f"invalid_sub_align_delay:{app_delay}")
+        if observations.get("sub_align_converged") is not True:
+            failures.append(f"sub_align_not_converged:{observations.get('sub_align_converged')}")
         exp_xo = expected.get("expect_sub_align_xo_hz")
         if exp_xo is not None:
             got_xo = observations.get("sub_align_crossover_hz")
             if got_xo is None or abs(float(got_xo) - float(exp_xo)) > 0.5:
                 failures.append(f"wrong_sub_align_xo_hz:expected={exp_xo},got={got_xo}")
 
+    # Step 9 Full-system verification RMS error threshold
+    verify_rms = observations.get("verify_rms_error_db")
+    if verify_rms is not None:
+        mic_solved = bool(observations.get("mic_levels_solved", False))
+        has_sub = any(
+            c.get("driver_type") == "subwoofer"
+            for c in (session or {}).get("channels", [])
+        )
+        max_verify_rms = 4.5 if (mic_solved and has_sub) else 6.5
+        if float(verify_rms) > max_verify_rms:
+            failures.append(
+                f"verify_rms_error_too_high:{verify_rms}>max={max_verify_rms}"
+            )
+
     # Compact acoustic summary metrics
-    solve_all_evs = [e for e in eq_events if e.get("event") == "solve_all_eq"]
-    last_eq = _ev_data(solve_all_evs[-1]) if solve_all_evs else {}
     metrics = {
         "events_total": len(events),
         "limiting_channel_id": observations.get("limiting_channel_id"),

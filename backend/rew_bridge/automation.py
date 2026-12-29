@@ -1250,6 +1250,7 @@ class MmmCoordinator:
                         {"label": label, "error": str(exc)},
                         level="WARN",
                     )
+                    raise
 
         in_peak: Optional[float] = None
         in_headroom: Optional[float] = None

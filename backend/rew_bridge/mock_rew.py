@@ -309,12 +309,6 @@ def create_mock_rew_app(pro_licensed: bool = False) -> FastAPI:
         _find(measurement_id)
         return {"status": "ok", "command": payload.get("command")}
 
-    @app.delete("/measurements/{measurement_id}")
-    def delete_measurement(measurement_id: str) -> dict[str, Any]:
-        key, rec = _find(measurement_id)
-        del measurements[key]
-        return {"deleted": rec.uuid}
-
     rta_state: dict[str, Any] = {
         "running": False,
         "has_data": False,

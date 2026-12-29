@@ -534,6 +534,9 @@ def schedule_rew_startup_watcher(
     return task
 
 
+_launch_lock = asyncio.Lock()
+
+
 async def ensure_rew_running(
     config: AppConfig,
     launch_if_needed: bool = True,
@@ -542,6 +545,23 @@ async def ensure_rew_running(
     poll_interval_s: Optional[float] = None,
 ) -> RewDetectionStatus:
     """Ensure REW is running with its REST API enabled; launch with -api if needed."""
+    async with _launch_lock:
+        return await _ensure_rew_running_locked(
+            config=config,
+            launch_if_needed=launch_if_needed,
+            startup_timeout_seconds=startup_timeout_seconds,
+            transport=transport,
+            poll_interval_s=poll_interval_s,
+        )
+
+
+async def _ensure_rew_running_locked(
+    config: AppConfig,
+    launch_if_needed: bool = True,
+    startup_timeout_seconds: float = 60.0,
+    transport: Optional[httpx.AsyncBaseTransport] = None,
+    poll_interval_s: Optional[float] = None,
+) -> RewDetectionStatus:
     status = await check_rew_status(config, transport=transport)
     if status.api_reachable:
         return status

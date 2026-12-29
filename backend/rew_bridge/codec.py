@@ -153,6 +153,26 @@ def resolve_rta_frequency_axis(
     return build_frequency_axis(count=count, start_freq_hz=start_freq_hz, ppo=ppo, freq_step_hz=freq_step_hz), "linear"
 
 
+def _safe_float(value: Any) -> float:
+    """Convert a REW distortion cell to float, returning math.nan for None/empty/non-numeric."""
+    if value is None:
+        return math.nan
+    if isinstance(value, bool):
+        return math.nan
+    if isinstance(value, str):
+        stripped = value.strip()
+        if not stripped:
+            return math.nan
+        try:
+            return float(stripped)
+        except ValueError:
+            return math.nan
+    try:
+        return float(value)
+    except (TypeError, ValueError):
+        return math.nan
+
+
 def parse_distortion_payload(payload: dict[str, Any]) -> DistortionData:
     """Parse REW /measurements/{id}/distortion JSON response into DistortionData."""
     raw_headers = payload.get("columnHeaders") or payload.get("headers") or []
@@ -192,14 +212,16 @@ def parse_distortion_payload(payload: dict[str, Any]) -> DistortionData:
     for row in rows:
         if not isinstance(row, (list, tuple)) or len(row) <= freq_col:
             continue
-        freqs.append(float(row[freq_col]))
-        if fund_col is not None and fund_col < len(row):
-            fundamental.append(float(row[fund_col]))
-        if thd_col is not None and thd_col < len(row):
-            thd_vals.append(float(row[thd_col]))
+        f_val = _safe_float(row[freq_col])
+        if not math.isfinite(f_val):
+            continue
+        freqs.append(f_val)
+        if fund_col is not None:
+            fundamental.append(_safe_float(row[fund_col]) if fund_col < len(row) else math.nan)
+        if thd_col is not None:
+            thd_vals.append(_safe_float(row[thd_col]) if thd_col < len(row) else math.nan)
         for idx, name in harmonic_cols:
-            if idx < len(row):
-                harmonics[name].append(float(row[idx]))
+            harmonics[name].append(_safe_float(row[idx]) if idx < len(row) else math.nan)
 
     is_percent = any("%" in h or "percent" in h for h in lowered if "thd" in h)
     return DistortionData(

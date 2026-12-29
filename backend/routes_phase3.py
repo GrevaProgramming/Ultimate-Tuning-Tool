@@ -71,6 +71,7 @@ from backend.routes_phase2 import (
     SnrCheckResult,
     _check_trace_snr,
     _cleanup_rew_measurement,
+    _filter_traces_for_mode,
     _finalize_sweep_snr_and_warnings,
     _get_player,
     _get_store,
@@ -496,7 +497,7 @@ async def get_session_pair_targets(request: Request, session_id: str) -> PairTar
         )
 
     # Compute weakest-speaker alignment across all currently measured channels
-    all_traces = store.list_traces(session_id)
+    all_traces = _filter_traces_for_mode(session, store.list_traces(session_id))
     specs: list[tuple[str, str, list[float], list[float], Optional[float], Optional[float]]] = []
     for ch in session.channels:
         ch_traces = [t for t in all_traces if t.channel_id == ch.id and t.has_fr]
@@ -863,7 +864,7 @@ def _pair_trace_sig(all_traces: list[TraceRecord], left_id: str, right_id: str) 
 
 
 def _current_pair_trace_sig(store: Any, session: TuningSession, pair_key: str) -> str:
-    all_traces = store.list_traces(session.session_id)
+    all_traces = _filter_traces_for_mode(session, store.list_traces(session.session_id))
     pchs = [c for c in session.channels if c.pair_key == pair_key]
     left_ch = next((c for c in pchs if c.side == SpeakerSide.LEFT), None)
     right_ch = next((c for c in pchs if c.side == SpeakerSide.RIGHT), None)
@@ -913,7 +914,7 @@ def _recompute_channel_predicted(
     ch: ChannelConfig,
     bands: list[PeqBand],
 ) -> tuple[list[float], list[float]]:
-    ch_traces = store.list_traces(session.session_id, channel_id=ch.id)
+    ch_traces = _filter_traces_for_mode(session, store.list_traces(session.session_id, channel_id=ch.id))
     chosen_list: list[TraceRecord] = []
     for st in (TraceStage.MMM_EQ, TraceStage.LP_TA_PASS2, TraceStage.LP_TA_PASS1, TraceStage.RAW):
         matches = [t for t in ch_traces if t.stage == st and t.has_fr]
@@ -942,16 +943,25 @@ def _recompute_channel_predicted(
         if session.tuning_mode == TuningMode.ITERATE and session.iterate_eq_strategy == "subtract_imported"
         else None
     )
-    return recompute_predicted_eq_curve(freqs, mags, bands, existing_peq_bands=existing_peq)
+    return recompute_predicted_eq_curve(
+        freqs,
+        mags,
+        bands,
+        existing_peq_bands=existing_peq,
+        protective_hpf=session.protective_hpf_by_channel.get(ch.id),
+    )
 
 
 def _load_ambient_fr(
     store: SessionStore,
     session_id: str,
     traces: Optional[list[TraceRecord]] = None,
+    session: Optional[TuningSession] = None,
 ) -> tuple[Optional[list[float]], Optional[list[float]]]:
     """Load the latest saved ambient noise-floor FR arrays for SNR masking, if available."""
     source_traces = traces if traces is not None else store.list_traces(session_id)
+    if session is not None:
+        source_traces = _filter_traces_for_mode(session, source_traces)
     amb_matches = [t for t in source_traces if t.stage == TraceStage.AMBIENT_BASELINE and t.has_fr]
     if not amb_matches:
         return None, None
@@ -971,7 +981,7 @@ async def solve_unsmoothed_eq(
     session = _require_session(store, session_id)
     channel = _require_channel(session, payload.channel_id)
 
-    traces = store.list_traces(session_id, channel_id=channel.id)
+    traces = _filter_traces_for_mode(session, store.list_traces(session_id, channel_id=channel.id))
     if payload.power_averages is not None:
         avg_n = payload.power_averages
     elif payload.higher_accuracy is False:
@@ -1057,7 +1067,7 @@ async def solve_unsmoothed_eq(
     target_shift_db = 0.0
     forced_offset: Optional[float] = None
     if payload.use_weakest_speaker_leveling:
-        all_traces = store.list_traces(session_id)
+        all_traces = _filter_traces_for_mode(session, store.list_traces(session_id))
         specs: list[tuple[str, str, list[float], list[float], Optional[float], Optional[float]]] = []
         for sch in session.channels:
             sch_traces = [t for t in all_traces if t.channel_id == sch.id and t.has_fr]
@@ -1141,7 +1151,7 @@ async def solve_unsmoothed_eq(
         locked_hf = None
     is_pass2_refinement = bool(use_in_place or applied_during_trace or applied_hpf_during_trace)
 
-    amb_freqs, amb_mags = _load_ambient_fr(store, session_id)
+    amb_freqs, amb_mags = _load_ambient_fr(store, session_id, session=session)
     eq_res = run_unsmoothed_eq_engine(
         frequencies_hz=freqs,
         magnitude_db=mags,
@@ -1183,7 +1193,7 @@ async def solve_unsmoothed_eq(
             None,
         )
         if peer_ch is not None:
-            all_traces_solo = store.list_traces(session_id)
+            all_traces_solo = _filter_traces_for_mode(session, store.list_traces(session_id))
             peer_chosen = None
             for st in (TraceStage.MMM_EQ, TraceStage.LP_TA_PASS2, TraceStage.LP_TA_PASS1, TraceStage.RAW):
                 m_st = [t for t in all_traces_solo if t.channel_id == peer_ch.id and t.has_fr and t.stage == st]
@@ -1570,7 +1580,7 @@ async def solve_all_eq(
     """Solve unsmoothed-aware EQ across every measured channel in one pass."""
     store = _get_store(request)
     session = _require_session(store, session_id)
-    all_traces = store.list_traces(session_id)
+    all_traces = _filter_traces_for_mode(session, store.list_traces(session_id))
 
     curve_id = payload.target_curve_id or session.selected_target_curve_id
     max_boost = payload.max_boost_db if payload.max_boost_db is not None else session.max_boost_db
@@ -1690,7 +1700,7 @@ async def solve_all_eq(
     }
     session.selected_target_curve_id = curve_id
     adapter = ManualDspAdapter()
-    amb_freqs, amb_mags = _load_ambient_fr(store, session_id, traces=all_traces)
+    amb_freqs, amb_mags = _load_ambient_fr(store, session_id, traces=all_traces, session=session)
 
     for ch in session.channels:
         if ch.id not in per_channel_data:
@@ -2280,7 +2290,7 @@ _BAND_ORDER: dict[DriverType, int] = {
 async def solve_upper_crossovers(request: Request, session_id: str) -> SolveUpperCrossoversResponse:
     store = _get_store(request)
     session = _require_session(store, session_id)
-    traces = store.list_traces(session_id)
+    traces = _filter_traces_for_mode(session, store.list_traces(session_id))
     amb_freqs, amb_mag = _load_ambient_arrays(store, session)
 
     present_ranks = sorted({_BAND_ORDER.get(ch.driver_type, 1) for ch in session.channels})
@@ -2306,7 +2316,10 @@ async def solve_upper_crossovers(request: Request, session_id: str) -> SolveUppe
                 missing_step3_hpf = True
 
         raw_tr = next(
-            (t for t in reversed(traces) if t.channel_id == ch.id and t.stage in (TraceStage.RAW, TraceStage.MMM_EQ) and t.has_fr),
+            (t for t in reversed(traces) if t.channel_id == ch.id and t.stage == TraceStage.RAW and t.has_fr),
+            None,
+        ) or next(
+            (t for t in reversed(traces) if t.channel_id == ch.id and t.stage == TraceStage.MMM_EQ and t.has_fr),
             None,
         )
         freqs: list[float] = []
@@ -2538,7 +2551,7 @@ async def measure_phase(
 async def solve_phase_alignment(request: Request, session_id: str) -> SolvePhaseResponse:
     store = _get_store(request)
     session = _require_session(store, session_id)
-    traces = store.list_traces(session_id)
+    traces = _filter_traces_for_mode(session, store.list_traces(session_id))
     amb_freqs, amb_mag = _load_ambient_arrays(store, session)
 
     phase_traces: dict[str, TraceRecord] = {}
@@ -2577,11 +2590,33 @@ async def solve_phase_alignment(request: Request, session_id: str) -> SolvePhase
             "Phase alignment was already applied for these exact sweeps — update your DSP and re-measure Step 8 before solving again."
         )
 
+    initial_delay = {ch.id: float(ch.dsp_state.delay_ms) for ch in session.channels}
+    initial_inverted = {ch.id: bool(ch.dsp_state.inverted) for ch in session.channels}
+    working_delay = {ch.id: float(ch.dsp_state.delay_ms) for ch in session.channels}
+    working_inverted = {ch.id: bool(ch.dsp_state.inverted) for ch in session.channels}
+
+    def _effective_phase_deg(
+        freqs_hz: list[float],
+        phase_deg: list[float],
+        delta_ms: float,
+        flipped: bool,
+    ) -> list[float]:
+        if not flipped and abs(delta_ms) < 1e-6:
+            return phase_deg
+        f_arr = np.asarray(freqs_hz, dtype=np.float64)
+        p_arr = np.asarray(phase_deg, dtype=np.float64)
+        if flipped:
+            p_arr = p_arr + 180.0
+        if abs(delta_ms) >= 1e-6:
+            p_arr = p_arr - 360.0 * f_arr * (delta_ms / 1000.0)
+        return ((p_arr + 180.0) % 360.0 - 180.0).tolist()
+
     # 1. Intra-Pair Phase (Left vs Right)
     pairs: dict[str, list[ChannelConfig]] = {}
     for ch in session.channels:
         pairs.setdefault(ch.pair_key, []).append(ch)
 
+    pending_intra: list[tuple[str, ChannelConfig, ChannelConfig, IntraPairPhaseResult]] = []
     for pk, pchs in pairs.items():
         left = next((c for c in pchs if c.side == SpeakerSide.LEFT), None)
         right = next((c for c in pchs if c.side == SpeakerSide.RIGHT), None)
@@ -2601,40 +2636,25 @@ async def solve_phase_alignment(request: Request, session_id: str) -> SolvePhase
             )
             if res is not None:
                 intra_results.append(res)
-                bef_delay = float(right.dsp_state.delay_ms)
-                bef_inv = bool(right.dsp_state.inverted)
+                pending_intra.append((pk, left, right, res))
                 if not already_applied:
                     if res.invert_right_polarity:
-                        right.dsp_state.inverted = not right.dsp_state.inverted
-                    if abs(res.recommended_delay_tweak_ms) >= 0.02:
-                        right.dsp_state.delay_ms = max(0.0, round(right.dsp_state.delay_ms + res.recommended_delay_tweak_ms, 2))
-                aft_delay = float(right.dsp_state.delay_ms)
-                pol_desc = (
-                    f"{'INV' if bef_inv else 'Norm'} → {'Flip' if res.invert_right_polarity else 'Keep'} → {'INV' if right.dsp_state.inverted else 'Norm'}"
-                    if session.tuning_mode == TuningMode.ITERATE
-                    else ("INVERT" if res.invert_right_polarity else "Normal")
-                )
-                delay_desc = (
-                    f"{bef_delay:.2f} → {res.recommended_delay_tweak_ms:+.2f} → {aft_delay:.2f} ms"
-                    if session.tuning_mode == TuningMode.ITERATE or bef_delay > 0.0
-                    else f"Delay Δ: {res.recommended_delay_tweak_ms:+.2f} ms (→ {aft_delay:.2f} ms)"
-                )
-                dsp_rows.append(
-                    DspInstructionRow(
-                        id=f"intra_{pk}",
-                        channel_id=right.id,
-                        channel_label=right.label,
-                        setting=f"Intra-Pair Phase ({pk})",
-                        value=f"Polarity: {pol_desc} | {delay_desc}",
-                        notes=res.guidance,
-                    )
-                )
+                        working_inverted[right.id] = not working_inverted[right.id]
+                    tweak = float(res.recommended_delay_tweak_ms)
+                    if abs(tweak) >= 0.02:
+                        next_right = working_delay[right.id] + tweak
+                        if next_right < 0.0:
+                            working_delay[left.id] = working_delay[left.id] + abs(next_right)
+                            working_delay[right.id] = 0.0
+                        else:
+                            working_delay[right.id] = next_right
 
     # 2. Inter-Pair Phase across crossover regions (Sub<->Midbass, Midbass<->Midrange, Midrange<->Tweeter)
     ordered_bands = sorted(
         pairs.items(),
         key=lambda kv: _BAND_ORDER.get(kv[1][0].driver_type, 1),
     )
+    pending_inter: list[tuple[str, str, list[ChannelConfig], ChannelConfig, InterPairPhaseResult]] = []
     for idx in range(len(ordered_bands) - 1):
         low_pk, low_chs = ordered_bands[idx]
         high_pk, high_chs = ordered_bands[idx + 1]
@@ -2643,8 +2663,20 @@ async def solve_phase_alignment(request: Request, session_id: str) -> SolvePhase
         if not low_rep or not high_rep:
             continue
         xover_hz = high_rep.dsp_state.hpf_hz or low_rep.dsp_state.lpf_hz or high_rep.min_safe_hz
-        lf, lp, lm = loaded[low_rep.id]
-        hf, hp, hm = loaded[high_rep.id]
+        lf, lp_raw, lm = loaded[low_rep.id]
+        hf, hp_raw, hm = loaded[high_rep.id]
+        lp = _effective_phase_deg(
+            lf,
+            lp_raw,
+            working_delay[low_rep.id] - initial_delay[low_rep.id],
+            working_inverted[low_rep.id] != initial_inverted[low_rep.id],
+        )
+        hp = _effective_phase_deg(
+            hf,
+            hp_raw,
+            working_delay[high_rep.id] - initial_delay[high_rep.id],
+            working_inverted[high_rep.id] != initial_inverted[high_rep.id],
+        )
         inter = solve_inter_pair_phase(
             lower_label=low_pk,
             upper_label=high_pk,
@@ -2659,25 +2691,91 @@ async def solve_phase_alignment(request: Request, session_id: str) -> SolvePhase
         )
         if inter is not None:
             inter_results.append(inter)
+            pending_inter.append((low_pk, high_pk, low_chs, low_rep, inter))
             if inter.geometric_null_warning:
                 warnings.append(inter.geometric_null_warning)
             if not already_applied:
-                for lc in low_chs:
-                    if inter.invert_lower_polarity:
-                        lc.dsp_state.inverted = not lc.dsp_state.inverted
-                    if abs(inter.recommended_delay_tweak_ms) >= 0.02:
-                        lc.dsp_state.delay_ms = max(0.0, round(lc.dsp_state.delay_ms + inter.recommended_delay_tweak_ms, 2))
+                for band_idx in range(idx + 1):
+                    for lc in ordered_bands[band_idx][1]:
+                        if inter.invert_lower_polarity:
+                            working_inverted[lc.id] = not working_inverted[lc.id]
+                        if abs(inter.recommended_delay_tweak_ms) >= 0.02:
+                            working_delay[lc.id] = working_delay[lc.id] + float(inter.recommended_delay_tweak_ms)
+
+    if not already_applied:
+        min_delay = min((working_delay[ch.id] for ch in session.channels), default=0.0)
+        if min_delay < 0.0:
+            global_shift = abs(min_delay)
+            for ch in session.channels:
+                working_delay[ch.id] = working_delay[ch.id] + global_shift
+        for ch in session.channels:
+            ch.dsp_state.delay_ms = max(0.0, round(working_delay[ch.id], 2))
+            ch.dsp_state.inverted = working_inverted[ch.id]
+
+    reported_final_delay_ids: set[str] = set()
+    for pk, _left, right, res in pending_intra:
+        bef_delay = initial_delay[right.id]
+        bef_inv = initial_inverted[right.id]
+        aft_delay = float(right.dsp_state.delay_ms)
+        net_delta = round(aft_delay - bef_delay, 2)
+        pol_desc = (
+            f"{'INV' if bef_inv else 'Norm'} → {'Flip' if res.invert_right_polarity else 'Keep'} → {'INV' if right.dsp_state.inverted else 'Norm'}"
+            if session.tuning_mode == TuningMode.ITERATE
+            else ("INVERT" if res.invert_right_polarity else "Normal")
+        )
+        delay_desc = (
+            f"{bef_delay:.2f} → {net_delta:+.2f} → {aft_delay:.2f} ms"
+            if session.tuning_mode == TuningMode.ITERATE or bef_delay > 0.0
+            else f"Delay Δ: {net_delta:+.2f} ms (→ {aft_delay:.2f} ms)"
+        )
+        dsp_rows.append(
+            DspInstructionRow(
+                id=f"intra_{pk}",
+                channel_id=right.id,
+                channel_label=right.label,
+                setting=f"Intra-Pair Phase ({pk})",
+                value=f"Polarity: {pol_desc} | {delay_desc}",
+                notes=res.guidance,
+            )
+        )
+        reported_final_delay_ids.add(right.id)
+
+    for low_pk, high_pk, low_chs, low_rep, inter in pending_inter:
+        final_delays_str = ", ".join(f"{c.id}: {c.dsp_state.delay_ms:.2f} ms" for c in low_chs)
+        net_deltas_str = ", ".join(
+            f"{round(c.dsp_state.delay_ms - initial_delay[c.id], 2):+.2f} ms" for c in low_chs
+        )
+        dsp_rows.append(
+            DspInstructionRow(
+                id=f"inter_{low_pk}_{high_pk}",
+                channel_id=low_rep.id,
+                channel_label=f"{low_pk} (all ch)",
+                setting=f"Inter-Pair Phase @ {inter.crossover_hz:.0f} Hz",
+                value=(
+                    f"Polarity: {'INVERT' if inter.invert_lower_polarity else 'Normal'} | "
+                    f"Delay Δ: {inter.recommended_delay_tweak_ms:+.2f} ms | "
+                    f"Final: {final_delays_str} (net {net_deltas_str})"
+                ),
+                notes=inter.guidance,
+            )
+        )
+        for c in low_chs:
+            reported_final_delay_ids.add(c.id)
+
+    for ch in session.channels:
+        net_ch_delta = round(float(ch.dsp_state.delay_ms) - initial_delay[ch.id], 2)
+        if abs(net_ch_delta) >= 0.02 and ch.id not in reported_final_delay_ids:
             dsp_rows.append(
                 DspInstructionRow(
-                    id=f"inter_{low_pk}_{high_pk}",
-                    channel_id=low_rep.id,
-                    channel_label=f"{low_pk} (all ch)",
-                    setting=f"Inter-Pair Phase @ {inter.crossover_hz:.0f} Hz",
+                    id=f"norm_{ch.id}",
+                    channel_id=ch.id,
+                    channel_label=ch.label,
+                    setting="Post-Normalization Delay",
                     value=(
-                        f"Polarity: {'INVERT' if inter.invert_lower_polarity else 'Normal'} | "
-                        f"Delay Δ: {inter.recommended_delay_tweak_ms:+.2f} ms"
+                        f"{initial_delay[ch.id]:.2f} → {net_ch_delta:+.2f} → {ch.dsp_state.delay_ms:.2f} ms | "
+                        f"Polarity: {'INVERTED' if ch.dsp_state.inverted else 'Normal'}"
                     ),
-                    notes=inter.guidance,
+                    notes="Relative non-negative delay shift so all channels remain >= 0.00 ms.",
                 )
             )
 
@@ -2935,26 +3033,63 @@ async def apply_sub_midbass_align(
             detail="No subwoofer channel configured in this session for Sub-to-Midbass alignment.",
         )
 
-    sub_ch.dsp_state.delay_ms = max(0.0, round(float(payload.delay_ms), 2))
+    raw_delay = float(payload.delay_ms)
     sub_ch.dsp_state.inverted = bool(payload.inverted)
+    rows: list[DspInstructionRow] = []
+    if raw_delay < 0.0:
+        shift_ms = round(abs(raw_delay), 2)
+        sub_ch.dsp_state.delay_ms = 0.0
+        rows.append(
+            DspInstructionRow(
+                id="sub_midbass_align",
+                channel_id=sub_ch.id,
+                channel_label=sub_ch.label,
+                setting="Sub ↔ Midbass Alignment",
+                value=f"Delay: 0.00 ms | Polarity: {'INVERTED (180°)' if sub_ch.dsp_state.inverted else 'Normal (0°)'}",
+                notes=(
+                    f"Subwoofer kept at 0.00 ms while non-subwoofer channels shift +{shift_ms:.2f} ms "
+                    "to apply negative relative sub offset."
+                ),
+            )
+        )
+        for ch in session.channels:
+            if ch.driver_type != DriverType.SUBWOOFER:
+                ch.dsp_state.delay_ms = round(float(ch.dsp_state.delay_ms) + shift_ms, 2)
+                rows.append(
+                    DspInstructionRow(
+                        id=f"sub_midbass_align_{ch.id}",
+                        channel_id=ch.id,
+                        channel_label=ch.label,
+                        setting="Sub ↔ Midbass Alignment",
+                        value=f"Delay: {ch.dsp_state.delay_ms:.2f} ms (+{shift_ms:.2f} ms)",
+                        notes=f"Added +{shift_ms:.2f} ms relative to Subwoofer.",
+                    )
+                )
+        detail_str = f"sub_align:0.00ms:+{shift_ms:.2f}ms_mains:{'INV' if sub_ch.dsp_state.inverted else 'NORM'}"
+    else:
+        sub_ch.dsp_state.delay_ms = max(0.0, round(raw_delay, 2))
+        rows.append(
+            DspInstructionRow(
+                id="sub_midbass_align",
+                channel_id=sub_ch.id,
+                channel_label=sub_ch.label,
+                setting="Sub ↔ Midbass Alignment",
+                value=f"Delay: {sub_ch.dsp_state.delay_ms:.2f} ms | Polarity: {'INVERTED (180°)' if sub_ch.dsp_state.inverted else 'Normal (0°)'}",
+                notes="Enter final Subwoofer delay and polarity into your DSP before re-measuring or continuing to Step 9/10.",
+            )
+        )
+        detail_str = f"sub_align:{sub_ch.dsp_state.delay_ms:.2f}ms:{'INV' if sub_ch.dsp_state.inverted else 'NORM'}"
+
     if 8 not in session.completed_steps:
         session.completed_steps.append(8)
     session.dirty_steps = [s for s in session.dirty_steps if s != 8]
     record_change_and_flag_downstream(
         session,
         "phase",
-        detail=f"sub_align:{sub_ch.dsp_state.delay_ms:.2f}ms:{'INV' if sub_ch.dsp_state.inverted else 'NORM'}",
+        detail=detail_str,
     )
     session.current_step = max(session.current_step, 8)
     store.save_session(session)
 
-    row = DspInstructionRow(
-        id="sub_midbass_align",
-        channel_id=sub_ch.id,
-        channel_label=sub_ch.label,
-        setting="Sub ↔ Midbass Alignment",
-        value=f"Delay: {sub_ch.dsp_state.delay_ms:.2f} ms | Polarity: {'INVERTED (180°)' if sub_ch.dsp_state.inverted else 'Normal (0°)'}",
-        notes="Enter final Subwoofer delay and polarity into your DSP before re-measuring or continuing to Step 9/10.",
-    )
-    card = ManualDspAdapter().format_phase_alignment([row])
+    card = ManualDspAdapter().format_phase_alignment(rows)
     return SubAlignApplyResponse(dsp_card=card, session=session)

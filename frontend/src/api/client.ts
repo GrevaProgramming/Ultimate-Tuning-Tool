@@ -218,6 +218,7 @@ export interface AppUpdateCheckResult {
   release_url: string | null;
   installer_url: string | null;
   asset_name: string | null;
+  expected_sha256?: string | null;
   error: string | null;
 }
 
@@ -791,12 +792,21 @@ async function apiFetch<T>(url: string, init?: ApiFetchInit): Promise<T> {
     if (!resp.ok) {
       let msg = `HTTP ${resp.status}`;
       let rewNotRunning = false;
-      try {
-        const data = await resp.json();
-        msg = data.detail || JSON.stringify(data);
-        rewNotRunning = Boolean(data?.rew_not_running);
-      } catch {
-        msg = await resp.text();
+      const rawText = await resp.text();
+      if (rawText) {
+        try {
+          const data = JSON.parse(rawText);
+          if (typeof data?.detail === "string") {
+            msg = data.detail;
+          } else if (data?.detail !== undefined) {
+            msg = JSON.stringify(data.detail);
+          } else {
+            msg = JSON.stringify(data);
+          }
+          rewNotRunning = Boolean(data?.rew_not_running);
+        } catch {
+          msg = rawText;
+        }
       }
       throw new ApiError(msg, resp.status, rewNotRunning);
     }
@@ -843,10 +853,18 @@ export const api = {
   getRewAutoInstallStatus: () => apiFetch<RewInstallProgress>("/api/rew/auto-install/status"),
 
   checkAppUpdate: () => apiFetch<AppUpdateCheckResult>("/api/app/update-check"),
-  installAppUpdate: (installer_url: string, asset_name = "UTT-Setup-update.exe") =>
+  installAppUpdate: (
+    installer_url: string,
+    asset_name = "UTT-Setup-update.exe",
+    expected_sha256?: string | null
+  ) =>
     apiFetch<{ downloaded: boolean; installer_path: string; launched: boolean }>("/api/app/update-install", {
       method: "POST",
-      body: JSON.stringify({ installer_url, asset_name }),
+      body: JSON.stringify({
+        installer_url,
+        asset_name,
+        ...(expected_sha256 != null ? { expected_sha256 } : {}),
+      }),
     }),
 
   listSessions: () => apiFetch<TuningSession[]>("/api/sessions"),
@@ -861,7 +879,15 @@ export const api = {
       method: "POST",
       body: JSON.stringify({ name, vehicle, topology_preset, tuning_mode, eq_only_submode }),
     }),
-  updateSession: (sessionId: string, patch: Partial<TuningSession>) =>
+  updateSession: (
+    sessionId: string,
+    patch: Partial<TuningSession> & {
+      rolloff_protection?: boolean;
+      protective_hpf_enabled?: boolean;
+      protective_hpf_hz?: number | null;
+      protective_hpf_slope_db?: number;
+    }
+  ) =>
     apiFetch<TuningSession>(`/api/sessions/${sessionId}`, {
       method: "PATCH",
       body: JSON.stringify(patch),
@@ -943,6 +969,7 @@ export const api = {
       delay_ms?: number | null;
       gain_db?: number | null;
       inverted?: boolean;
+      clear_hpf?: boolean;
       clear_lpf?: boolean;
     }
   ) =>

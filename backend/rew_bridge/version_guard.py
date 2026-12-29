@@ -47,7 +47,7 @@ def evaluate_rew_version(
     detected_version: Optional[str],
     dismissed_version: Optional[str] = None,
 ) -> RewVersionAssessment:
-    """Flag REW versions outside the verified 5.40 beta 150-155 / 5.40.0 window."""
+    """Flag REW versions outside the verified 5.40 beta 150-155 / 5.40.0+ window."""
     if not detected_version or not detected_version.strip():
         return RewVersionAssessment(
             verified_version=VERIFIED_REW_VERSION,
@@ -70,7 +70,7 @@ def evaluate_rew_version(
             reason_tail = "Versions older than REW 5.40 lack the required REST API."
         elif (major, minor) > (5, 40):
             mismatch = True
-        elif "beta" in clean_ver.lower() or third > 0:
+        elif "beta" in clean_ver.lower() or third >= 100:
             if third < VERIFIED_REW_MIN_BETA or third > VERIFIED_REW_MAX_BETA:
                 mismatch = True
 

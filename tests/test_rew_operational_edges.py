@@ -2197,8 +2197,14 @@ def test_eq_chart_passband_y_axis_ignores_sub_passband_rolloff():
     import subprocess
     from pathlib import Path
 
+    import re
+
     node_exe = shutil.which("node")
     assert node_exe is not None, "node is required to verify eqChartUtils.ts"
+    ver_out = subprocess.check_output([node_exe, "--version"], text=True).strip()
+    ver_match = re.match(r"v?(\d+)\.(\d+)", ver_out)
+    node_ver = (int(ver_match.group(1)), int(ver_match.group(2))) if ver_match else (22, 14)
+    node_flags = ["--experimental-strip-types"] if node_ver < (22, 18) else []
     util_uri = Path("frontend/src/components/eqChartUtils.ts").resolve().as_uri()
     js_script = (
         f"import {{ computePassbandEqYAxis }} from {json.dumps(util_uri)};\n"
@@ -2211,7 +2217,7 @@ def test_eq_chart_passband_y_axis_ignores_sub_passband_rolloff():
         "console.log(JSON.stringify({ outNoHpf, outHpf65 }));\n"
     )
     proc = subprocess.run(
-        [node_exe, "--input-type=module", "-e", js_script],
+        [node_exe, *node_flags, "--input-type=module", "-e", js_script],
         capture_output=True,
         text=True,
         check=True,
@@ -2224,7 +2230,7 @@ def test_eq_chart_passband_y_axis_ignores_sub_passband_rolloff():
     assert res["outHpf65"]["spanDb"] <= 35
 
 
-def test_save_equalizer_apo_endpoint_writes_file_to_disk(tmp_path):
+def test_save_equalizer_apo_endpoint_writes_file_to_disk(tmp_path, monkeypatch):
     from fastapi.testclient import TestClient
     import numpy as np
     from backend.app import create_app
@@ -2233,6 +2239,8 @@ def test_save_equalizer_apo_endpoint_writes_file_to_disk(tmp_path):
     from backend.session.models import TraceStage
     from backend.session.store import SessionStore
 
+    monkeypatch.setenv("UTT_DATA_DIR", str(tmp_path))
+    monkeypatch.setenv("REW_CAR_TUNER_DATA_DIR", str(tmp_path))
     store = SessionStore(db_path=tmp_path / "sessions.db", projects_dir=tmp_path / "projects")
     app = create_app(AppConfig())
     app.state.store = store
@@ -2256,7 +2264,7 @@ def test_save_equalizer_apo_endpoint_writes_file_to_disk(tmp_path):
         )
         client.post(f"/api/sessions/{sid}/solve/eq", json={"channel_id": "FL_Main", "target_curve_id": "flat_studio"})
 
-        out_file = tmp_path / "EqualizerAPO_UTT.txt"
+        out_file = tmp_path / "exports" / "EqualizerAPO_UTT.txt"
         save_resp = client.post(
             f"/api/sessions/{sid}/export/equalizer-apo/save",
             json={"target_path": str(out_file)},
@@ -2268,6 +2276,18 @@ def test_save_equalizer_apo_endpoint_writes_file_to_disk(tmp_path):
         written = out_file.read_text(encoding="utf-8")
         assert "Channel: L\n" in written and "Channel: R\n" in written and "Channel: LFE\n" in written
         assert "Filter: ON PK" in written
+
+        outside_resp = client.post(
+            f"/api/sessions/{sid}/export/equalizer-apo/save",
+            json={"target_path": str(tmp_path / "outside" / "EqualizerAPO_UTT.txt")},
+        )
+        assert outside_resp.status_code == 403
+
+        traversal_resp = client.post(
+            f"/api/sessions/{sid}/export/equalizer-apo/save",
+            json={"target_path": str(tmp_path / "exports") + "/../evil.txt"},
+        )
+        assert traversal_resp.status_code == 400
 
 
 def test_desktop_js_api_exposes_only_safe_methods_without_window_attr(tmp_path, monkeypatch):
@@ -2330,43 +2350,66 @@ def test_corrupted_normal_session_auto_heals_car_topology_and_hides_stray_eq_onl
     from backend.session.store import SessionStore
 
     store = SessionStore(db_path=tmp_path / "sessions.db", projects_dir=tmp_path / "projects")
-    sess = store.create_session("Daily Driver Tune", "Car", topology_preset="3way_front_sub", tuning_mode=TuningMode.ITERATE)
+    # Intentional stereo_2_0 / stereo_2_1 Normal session MUST remain read-only on GET (Contract 3.3)
+    sess = store.create_session("Desktop 2.1 Normal", "Desk", topology_preset="stereo_2_1", tuning_mode=TuningMode.ITERATE)
     freqs = np.geomspace(20.0, 20000.0, 60).tolist()
     mags = [75.0] * len(freqs)
-    for cid, stage in (("FL_Midrange", TraceStage.RAW), ("FL_Tweeter", TraceStage.RAW), ("Subwoofer", TraceStage.RAW), ("FL_Main", TraceStage.MMM_EQ)):
+    for cid, stage, tmode in (
+        ("FL_Main", TraceStage.RAW, "iterate"),
+        ("FR_Main", TraceStage.RAW, "iterate"),
+        ("Subwoofer", TraceStage.RAW, "iterate"),
+        ("FL_Main", TraceStage.MMM_EQ, "eq_only"),
+    ):
         store.save_trace(
             sess.session_id,
             cid,
             stage,
             MeasurementBundle(
-                summary=MeasurementSummary(id=f"m_{cid}", title=f"{cid}_test"),
+                summary=MeasurementSummary(id=f"m_{cid}_{tmode}", title=f"{cid}_{tmode}"),
                 frequency_response=FrequencyResponseData(frequencies_hz=freqs, magnitude_db=mags, phase_deg=[0.0] * len(freqs), start_freq_hz=20.0),
             ),
+            tuning_mode=tmode,
         )
 
-    # Simulate legacy bleed: Normal iterate session overwritten to stereo_2_0 (FL_Main/FR_Main) + flat_studio
-    sess.topology_preset = "stereo_2_0"
-    sess.channels = build_topology_channels("stereo_2_0")
-    sess.selected_target_curve_id = "flat_studio"
-    sess.peq_bands_by_channel = {"FL_Main": [{"freq_hz": 250.0, "gain_db": -3.0, "q": 2.0, "role": "tonal_shape", "notes": ""}]}
-    store.save_session(sess)
+    # Also create a 3-way Normal car session with a stray eq_only FL_Main trace
+    car_sess = store.create_session("Daily Driver Tune", "Car", topology_preset="3way_front_sub", tuning_mode=TuningMode.ITERATE)
+    for cid, stage, tmode in (
+        ("FL_Midrange", TraceStage.RAW, "iterate"),
+        ("FL_Tweeter", TraceStage.RAW, "iterate"),
+        ("Subwoofer", TraceStage.RAW, "iterate"),
+        ("FL_Main", TraceStage.MMM_EQ, "eq_only"),
+    ):
+        store.save_trace(
+            car_sess.session_id,
+            cid,
+            stage,
+            MeasurementBundle(
+                summary=MeasurementSummary(id=f"mc_{cid}", title=f"{cid}_test"),
+                frequency_response=FrequencyResponseData(frequencies_hz=freqs, magnitude_db=mags, phase_deg=[0.0] * len(freqs), start_freq_hz=20.0),
+            ),
+            tuning_mode=tmode,
+        )
 
-    # Loading via store/API must auto-heal back to 7-ch 3way_front_sub and drop stray FL_Main PEQ & traces
     app = create_app(AppConfig())
     app.state.store = store
     with TestClient(app) as client:
-        repaired = client.get(f"/api/sessions/{sess.session_id}").json()
-        assert repaired["tuning_mode"] == "iterate"
-        assert repaired["topology_preset"] == "3way_front_sub"
-        assert len(repaired["channels"]) == 7
-        assert "FL_Midrange" in [c["id"] for c in repaired["channels"]]
-        assert "FL_Main" not in repaired["peq_bands_by_channel"]
-        assert repaired["selected_target_curve_id"] == "audiofrog_wehmeyer"
+        # GET preserves intentional stereo_2_1 Normal session without mutating it to 2way_front_sub
+        fetched = client.get(f"/api/sessions/{sess.session_id}").json()
+        assert fetched["tuning_mode"] == "iterate"
+        assert fetched["topology_preset"] == "stereo_2_1"
+        assert [c["id"] for c in fetched["channels"]] == ["FL_Main", "FR_Main", "Subwoofer"]
+        listed_all = client.get("/api/sessions").json()
+        assert next(s for s in listed_all if s["session_id"] == sess.session_id)["topology_preset"] == "stereo_2_1"
 
-        listed_traces = client.get(f"/api/sessions/{sess.session_id}/traces").json()
-        listed_chs = {t["channel_id"] for t in listed_traces}
-        assert "FL_Main" not in listed_chs
-        assert {"FL_Midrange", "FL_Tweeter", "Subwoofer"}.issubset(listed_chs)
+        # Stray eq_only traces remain hidden in Normal mode for both sessions
+        stereo_traces = client.get(f"/api/sessions/{sess.session_id}/traces").json()
+        assert all(t["tuning_mode"] != "eq_only" for t in stereo_traces)
+        assert {t["channel_id"] for t in stereo_traces} == {"FL_Main", "FR_Main", "Subwoofer"}
+
+        car_traces = client.get(f"/api/sessions/{car_sess.session_id}/traces").json()
+        car_chs = {t["channel_id"] for t in car_traces}
+        assert "FL_Main" not in car_chs
+        assert {"FL_Midrange", "FL_Tweeter", "Subwoofer"}.issubset(car_chs)
 
 
 def test_list_audio_devices_deduplicates_prefers_wasapi_and_refreshes_portaudio(monkeypatch):

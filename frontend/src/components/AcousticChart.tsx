@@ -2539,10 +2539,11 @@ export function AcousticChart({
     const yOfDeg = (deg: number) =>
       PAD_TOP + ((180 - Math.max(-180, Math.min(180, deg))) / 360) * (H - PAD_TOP - PAD_BOTTOM);
     const degTicks = [180, 90, 0, -90, -180];
-    const bPts = frequencies_hz.map((f, i) => `${xOfWide(f).toFixed(1)},${yOfDeg(phaseDeltaBefore![i]).toFixed(1)}`).join(" ");
-    const aPts = phaseDeltaAfter
-      ? frequencies_hz.map((f, i) => `${xOfWide(f).toFixed(1)},${yOfDeg(phaseDeltaAfter[i]).toFixed(1)}`).join(" ")
-      : null;
+    const beforeSegs = buildWrappedPhaseSegments(frequencies_hz, phaseDeltaBefore!, xOfWide, yOfDeg);
+    const afterSegs =
+      phaseDeltaAfter && phaseDeltaAfter.length === frequencies_hz.length
+        ? buildWrappedPhaseSegments(frequencies_hz, phaseDeltaAfter, xOfWide, yOfDeg)
+        : [];
 
     return (
       <div className="chart-box" style={{ position: "relative" }}>
@@ -2605,21 +2606,58 @@ export function AcousticChart({
                 </text>
               </g>
             )}
-            <polyline fill="none" stroke="#fb7185" strokeWidth="1.6" strokeDasharray="4 3" points={bPts} />
-            {aPts && <polyline fill="none" stroke="#34d399" strokeWidth="2.2" points={aPts} />}
+            {beforeSegs.map((pts, idx) => (
+              <polyline
+                key={`before-delta-seg-${idx}`}
+                fill="none"
+                stroke="#fb7185"
+                strokeWidth="1.6"
+                strokeDasharray="4 3"
+                strokeLinecap="round"
+                strokeLinejoin="round"
+                points={pts}
+              />
+            ))}
+            {afterSegs.map((pts, idx) => (
+              <polyline
+                key={`after-delta-seg-${idx}`}
+                fill="none"
+                stroke="#34d399"
+                strokeWidth="2.2"
+                strokeLinecap="round"
+                strokeLinejoin="round"
+                points={pts}
+              />
+            ))}
           </g>
           {hoverFreqHz !== null &&
             frequencies_hz.length > 0 &&
             (() => {
-              const bDeg = interpLogFreq(frequencies_hz, phaseDeltaBefore!, hoverFreqHz);
+              const targetLog = Math.log10(Math.max(1, hoverFreqHz));
+              let bestIdx = -1;
+              let bestDiff = Infinity;
+              for (let i = 0; i < frequencies_hz.length; i++) {
+                const f = frequencies_hz[i];
+                if (!Number.isFinite(f) || f <= 0) continue;
+                const d = Math.abs(Math.log10(f) - targetLog);
+                if (d < bestDiff) {
+                  bestDiff = d;
+                  bestIdx = i;
+                }
+              }
+              if (bestIdx < 0) return null;
+              const bDeg = phaseDeltaBefore![bestIdx];
+              if (!Number.isFinite(bDeg)) return null;
               const rows: Array<{ text: string; color: string }> = [
                 { text: `Before APF: ${bDeg >= 0 ? "+" : ""}${Math.round(bDeg)}°`, color: "#fb7185" },
               ];
               const dots: Array<{ y: number; color: string }> = [{ y: yOfDeg(bDeg), color: "#fb7185" }];
               if (phaseDeltaAfter?.length === frequencies_hz.length) {
-                const aDeg = interpLogFreq(frequencies_hz, phaseDeltaAfter, hoverFreqHz);
-                rows.push({ text: `After APF: ${aDeg >= 0 ? "+" : ""}${Math.round(aDeg)}°`, color: "#34d399" });
-                dots.push({ y: yOfDeg(aDeg), color: "#34d399" });
+                const aDeg = phaseDeltaAfter[bestIdx];
+                if (Number.isFinite(aDeg)) {
+                  rows.push({ text: `After APF: ${aDeg >= 0 ? "+" : ""}${Math.round(aDeg)}°`, color: "#34d399" });
+                  dots.push({ y: yOfDeg(aDeg), color: "#34d399" });
+                }
               }
               const hdr = hoverFreqHz >= 1000 ? `${(hoverFreqHz / 1000).toFixed(2)} kHz` : `${Math.round(hoverFreqHz)} Hz`;
               return renderFreqCrosshairOverlay(xOfWide(hoverFreqHz), W, H, hdr, rows, dots);
@@ -2644,7 +2682,7 @@ export function AcousticChart({
             <span style={{ display: "inline-block", width: 14, borderTop: "1.6px dashed #fb7185" }} />
             Before APF
           </span>
-          {aPts && (
+          {afterSegs.length > 0 && (
             <span className="row" style={{ gap: "0.3rem", color: "#34d399" }}>
               <span style={{ display: "inline-block", width: 14, borderTop: "2.2px solid #34d399" }} />
               After APF

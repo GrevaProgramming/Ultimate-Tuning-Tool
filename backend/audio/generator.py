@@ -102,7 +102,7 @@ def _make_pink_channel(
     rng: np.random.Generator,
     highpass_hz: Optional[float] = None,
 ) -> np.ndarray:
-    """Synthesize a unit-RMS band-limited (optionally LR4 high-passed) 1/f pink noise vector."""
+    """Synthesize a crest-factor-safe band-limited (optionally LR4 high-passed) 1/f pink noise vector."""
     if frames <= 0:
         return np.zeros(0, dtype=np.float32)
     white = rng.standard_normal(frames)
@@ -120,8 +120,12 @@ def _make_pink_channel(
     pink = np.fft.irfft(spectrum * shaping, n=frames)
 
     rms = float(np.sqrt(np.mean(pink * pink)))
+    peak = float(np.max(np.abs(pink)))
     if rms > 1e-12:
-        pink = pink / rms
+        # Preserve ~12-14 dB Gaussian crest-factor headroom so -6.0 dBFS playback never hard-clips
+        # (10**(-6/20) * 1.95 = 0.977 < 0.99).
+        denom = max(rms * 2.5, peak / 1.95)
+        pink = pink / denom
     return pink.astype(np.float32)
 
 

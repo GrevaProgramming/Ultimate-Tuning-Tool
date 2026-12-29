@@ -1,4 +1,4 @@
-import { useEffect, useState } from "react";
+import { useEffect, useRef, useState } from "react";
 import {
   api,
   CompareTracesResponse,
@@ -148,9 +148,29 @@ export function Step10VerificationHub({
   const [verifyRes, setVerifyRes] = useState<FullSystemVerifyResponse | null>(null);
   const [headroom, setHeadroom] = useState<SystemHeadroomPlan | null>(null);
   const [tuningSheet, setTuningSheet] = useState<{ filename: string; content: string } | null>(null);
-  const [dspEdits, setDspEdits] = useState<
-    Record<string, { hpf: string; lpf: string; delay: string; gain: string; inverted: boolean }>
-  >({});
+  type DspEditRow = { hpf: string; lpf: string; delay: string; gain: string; inverted: boolean };
+  const formatChannelDspEdit = (ch: TuningSession["channels"][number]): DspEditRow => ({
+    hpf: ch.dsp_state.hpf_hz != null ? String(ch.dsp_state.hpf_hz) : "",
+    lpf: ch.dsp_state.lpf_hz != null ? String(ch.dsp_state.lpf_hz) : "",
+    delay: ch.dsp_state.delay_ms.toFixed(2),
+    gain: ch.dsp_state.gain_db.toFixed(1),
+    inverted: ch.dsp_state.inverted,
+  });
+  const editsEqual = (a?: DspEditRow, b?: DspEditRow): boolean =>
+    Boolean(
+      a &&
+        b &&
+        a.hpf === b.hpf &&
+        a.lpf === b.lpf &&
+        a.delay === b.delay &&
+        a.gain === b.gain &&
+        a.inverted === b.inverted
+    );
+
+  const [dspEdits, setDspEdits] = useState<Record<string, DspEditRow>>({});
+  const prevSessionIdRef = useRef<string | null>(null);
+  const prevBackendEditsRef = useRef<Record<string, DspEditRow>>({});
+  const justSavedChannelIdRef = useRef<string | null>(null);
   const [savedOverrideId, setSavedOverrideId] = useState<string | null>(null);
   const [busy, setBusy] = useState(false);
   const [err, setErr] = useState<string | null>(null);
@@ -168,17 +188,35 @@ export function Step10VerificationHub({
   };
 
   useEffect(() => {
-    const init: Record<string, { hpf: string; lpf: string; delay: string; gain: string; inverted: boolean }> = {};
+    const nextBackend: Record<string, DspEditRow> = {};
     for (const ch of session.channels) {
-      init[ch.id] = {
-        hpf: ch.dsp_state.hpf_hz != null ? String(ch.dsp_state.hpf_hz) : "",
-        lpf: ch.dsp_state.lpf_hz != null ? String(ch.dsp_state.lpf_hz) : "",
-        delay: ch.dsp_state.delay_ms.toFixed(2),
-        gain: ch.dsp_state.gain_db.toFixed(1),
-        inverted: ch.dsp_state.inverted,
-      };
+      nextBackend[ch.id] = formatChannelDspEdit(ch);
     }
-    setDspEdits(init);
+    const sessionChanged = prevSessionIdRef.current !== session.session_id;
+    prevSessionIdRef.current = session.session_id;
+    const savedId = justSavedChannelIdRef.current;
+    justSavedChannelIdRef.current = null;
+    const prevBackend = prevBackendEditsRef.current;
+    prevBackendEditsRef.current = nextBackend;
+
+    if (sessionChanged) {
+      setDspEdits(nextBackend);
+    } else {
+      setDspEdits((prev) => {
+        const merged: Record<string, DspEditRow> = {};
+        for (const ch of session.channels) {
+          const cur = prev[ch.id];
+          const prevBack = prevBackend[ch.id];
+          const isLocallyDirty = Boolean(cur && prevBack && !editsEqual(cur, prevBack));
+          if (savedId === ch.id || !cur || !isLocallyDirty) {
+            merged[ch.id] = nextBackend[ch.id];
+          } else {
+            merged[ch.id] = cur;
+          }
+        }
+        return merged;
+      });
+    }
     loadSummary().catch(() => {});
     api.getHeadroom(session.session_id).then(setHeadroom).catch(() => {});
   }, [session.session_id, session.channels, session.dirty_steps.length, session.completed_steps.length]);
@@ -212,9 +250,11 @@ export function Step10VerificationHub({
     if (!ed) return;
     setErr(null);
     try {
+      justSavedChannelIdRef.current = channelId;
       const updated = await api.overrideChannelDsp(session.session_id, channelId, {
         hpf_hz: ed.hpf.trim() ? Number(ed.hpf) : null,
         lpf_hz: ed.lpf.trim() ? Number(ed.lpf) : null,
+        clear_hpf: !ed.hpf.trim(),
         clear_lpf: !ed.lpf.trim(),
         delay_ms: Number(ed.delay || 0),
         gain_db: Number(ed.gain || 0),
@@ -224,6 +264,7 @@ export function Step10VerificationHub({
       setSavedOverrideId(channelId);
       window.setTimeout(() => setSavedOverrideId((cur) => (cur === channelId ? null : cur)), 2000);
     } catch (ex) {
+      justSavedChannelIdRef.current = null;
       setErr(ex instanceof Error ? ex.message : String(ex));
     }
   };

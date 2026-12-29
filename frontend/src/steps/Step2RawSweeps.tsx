@@ -1,4 +1,4 @@
-import { useEffect, useState } from "react";
+import { useEffect, useRef, useState } from "react";
 import {
   api,
   ChannelConfig,
@@ -78,6 +78,7 @@ export function Step2RawSweeps({
   } | null>(null);
   const [mutePrompt, setMutePrompt] = useState<MutePromptTarget | null>(null);
   const [err, setErr] = useState<string | null>(null);
+  const prevSessionIdRef = useRef<string | null>(null);
 
   const loadTraces = async () => {
     const all = await api.listTraces(session.session_id);
@@ -136,12 +137,34 @@ export function Step2RawSweeps({
   };
 
   useEffect(() => {
-    const init: Record<string, number> = {};
-    for (const ch of session.channels) {
-      init[ch.id] = DEFAULT_PINK_HPF_HZ[ch.driver_type] ?? ch.min_safe_hz;
+    const sessionChanged = prevSessionIdRef.current !== session.session_id;
+    prevSessionIdRef.current = session.session_id;
+    if (sessionChanged) {
+      const init: Record<string, number> = {};
+      for (const ch of session.channels) {
+        init[ch.id] = DEFAULT_PINK_HPF_HZ[ch.driver_type] ?? ch.min_safe_hz;
+      }
+      setHpfByChannel(init);
+      setHiddenChannels(new Set());
+    } else {
+      setHpfByChannel((prev) => {
+        const next: Record<string, number> = {};
+        for (const ch of session.channels) {
+          next[ch.id] = prev[ch.id] ?? DEFAULT_PINK_HPF_HZ[ch.driver_type] ?? ch.min_safe_hz;
+        }
+        return next;
+      });
+      setHiddenChannels((prev) => {
+        const validIds = new Set(session.channels.map((c) => c.id));
+        let changed = false;
+        const next = new Set<string>();
+        for (const id of prev) {
+          if (validIds.has(id)) next.add(id);
+          else changed = true;
+        }
+        return changed ? next : prev;
+      });
     }
-    setHpfByChannel(init);
-    setHiddenChannels(new Set());
     loadTraces();
   }, [session.session_id, session.channels]);
 

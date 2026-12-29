@@ -34,8 +34,21 @@ def _effective_channel_hpf(
         and protective_hpf.get("enabled", True)
         and float(protective_hpf.get("freq_hz") or 0.0) > 0.0
     ):
-        slope = 12 if int(protective_hpf.get("slope_db") or 12) <= 12 else 24
-        return (float(protective_hpf["freq_hz"]), slope, "Linkwitz-Riley" if slope >= 24 else "Butterworth", True)
+        raw_slope = int(protective_hpf.get("slope_db") or 12)
+        if raw_slope <= 6:
+            slope = 6
+        elif raw_slope <= 12:
+            slope = 12
+        elif raw_slope <= 18:
+            slope = 18
+        else:
+            slope = 24
+        return (
+            float(protective_hpf["freq_hz"]),
+            slope,
+            "Linkwitz-Riley" if slope == 24 else "Butterworth",
+            True,
+        )
     return (None, 24, None, False)
 
 
@@ -108,8 +121,16 @@ def _crossover_section_qs(slope_db: int, topology: Optional[str]) -> list[Option
     if slope <= 24:
         return [0.541196100146197, 1.3065629648763766] if is_bw else [0.7071067811865476, 0.7071067811865476]
     if slope <= 36:
-        return [None, 1.0, 1.0]
-    return [0.541196100146197, 1.3065629648763766, 0.541196100146197, 1.3065629648763766]
+        return (
+            [0.5176380902050415, 0.7071067811865476, 1.9318516525781366]
+            if is_bw
+            else [0.5, 1.0, 1.0]
+        )
+    return (
+        [0.5097955791041592, 0.6013448869350453, 0.8999762231364156, 2.562915447741506]
+        if is_bw
+        else [0.541196100146197, 1.3065629648763766, 0.541196100146197, 1.3065629648763766]
+    )
 
 
 def compute_rbj_crossover_biquads(
@@ -243,10 +264,12 @@ def format_rew_generic_peq_txt(
     hp_fc, hp_slope, hp_topo, is_prot = _effective_channel_hpf(channel, protective_hpf)
     if is_prot and hp_fc is not None:
         for q_val in _crossover_section_qs(hp_slope, hp_topo):
-            q_eff = float(q_val or 0.7071)
-            lines.append(
-                f"Filter {filter_idx:>2d}: ON  HPQ      Fc {hp_fc:>8.1f} Hz  Q  {q_eff:>4.2f}"
-            )
+            if q_val is None:
+                lines.append(f"Filter {filter_idx:>2d}: ON  HP       Fc {hp_fc:>8.1f} Hz")
+            else:
+                lines.append(
+                    f"Filter {filter_idx:>2d}: ON  HPQ      Fc {hp_fc:>8.1f} Hz  Q  {float(q_val):>4.2f}"
+                )
             filter_idx += 1
 
     active_bands = _active_peq_bands(bands, min_abs_gain_db=0.0)
@@ -470,10 +493,32 @@ def format_equalizer_apo_txt(
             q_val = float(b.get("q", 1.0))
             lines.append(f"Filter: ON PK Fc {freq:.1f} Hz Gain {gain:+.2f} dB Q {q_val:.2f}")
 
-    for apf in _beneficial_apfs_for_channel(channel.id, apf_recommendations):
+    beneficial_apfs = _beneficial_apfs_for_channel(channel.id, apf_recommendations)
+    if beneficial_apfs:
+        lines.append(
+            "# Note: APF IIR coefficients below are calculated for 48 kHz Windows audio; "
+            "set your playback device to 48 kHz (or bypass APF)."
+        )
+    for apf in beneficial_apfs:
+        order = 1 if int(apf.get("order") or 2) == 1 else 2
         freq = float(apf.get("freq_hz", 500.0))
-        q_val = float(apf.get("q") or 0.707)
-        lines.append(f"Filter: ON AP Fc {freq:.1f} Hz Q {q_val:.4f}")
+        q_val = apf.get("q")
+        b0, b1, b2, neg_a1, neg_a2 = compute_rbj_apf_biquad(
+            order=order,
+            freq_hz=freq,
+            q=float(q_val) if q_val is not None else 0.7071,
+            sample_rate=48000.0,
+        )
+        a1 = 0.0 if abs(neg_a1) < 1e-12 else -neg_a1
+        a2 = 0.0 if abs(neg_a2) < 1e-12 else -neg_a2
+        if order == 1:
+            lines.append(
+                f"Filter: ON IIR Order 1 Coefficients {b0:.10f} {b1:.10f} 1.0000000000 {a1:.10f}"
+            )
+        else:
+            lines.append(
+                f"Filter: ON IIR Order 2 Coefficients {b0:.10f} {b1:.10f} {b2:.10f} 1.0000000000 {a1:.10f} {a2:.10f}"
+            )
 
     lines.append("")
     return "\n".join(lines)
@@ -525,19 +570,31 @@ def format_peace_equalizer_ini(
     isp_headroom_db: float = 1.5,
 ) -> str:
     """Format solved session PEQ into a Peace Equalizer (.peace) INI preset with per-channel sections."""
-    _uniform_trim_db, global_preamp_db, eff_isp = _compute_session_pc_preamp(
+    uniform_trim_db, global_preamp_db, eff_isp = _compute_session_pc_preamp(
         session, isp_headroom_db=isp_headroom_db
     )
     lines = [
         f"; Ultimate Tuning Tool (UTT) Peace Equalizer Preset — {session.name}",
         "; Install: Copy into C:\\Program Files\\EqualizerAPO\\config\\ and open from Peace GUI (or click Import).",
         f"; PreAmp includes -{eff_isp:.1f} dB Windows CAudioLimiter/ISP headroom protection (no double-trimming).",
+    ]
+    unique_gains = {round(float(ch.dsp_state.gain_db), 2) for ch in session.channels}
+    if len(unique_gains) > 1:
+        trim_notes = ", ".join(
+            f"{ch.id}={float(ch.dsp_state.gain_db):+.2f} dB (preamp {float(ch.dsp_state.gain_db) + uniform_trim_db:+.2f} dB)"
+            for ch in session.channels
+        )
+        lines.append(
+            f"; NOTE: Peace .peace INI supports only a single global [General] PreAmp={global_preamp_db:.2f} dB. "
+            f"Per-channel trims ({trim_notes}) require manual Peace slider adjustment or Equalizer APO export."
+        )
+    lines.extend([
         "",
         "[General]",
         f"PreAmp={global_preamp_db:.2f}",
         "",
         "[Speakers]",
-    ]
+    ])
     for idx, ch in enumerate(session.channels):
         lines.append(f"Speaker{idx}={_equalizer_apo_channel_name(ch)}")
         lines.append(f"SpeakerLabel{idx}={ch.label}")
@@ -582,9 +639,36 @@ def format_fletcher_eq_txt(
     isp_headroom_db: float = 1.5,
 ) -> str:
     """Format a unified stereo Fletcher preset (.txt) containing Channel: all/L/R blocks and Preamp."""
-    _uniform_trim_db, global_preamp_db, _eff_isp = _compute_session_pc_preamp(
-        session, isp_headroom_db=isp_headroom_db
-    )
+    eff_isp = max(0.0, float(isp_headroom_db))
+    stereo_channels = [
+        ch
+        for ch in session.channels
+        if ch.driver_type.value != "subwoofer" and ch.side.value != "mono"
+    ]
+    if stereo_channels:
+        hr_stereo = compute_system_headroom_plan(
+            stereo_channels,
+            session.peq_bands_by_channel,
+            isp_margin_db=eff_isp,
+            protective_hpf_by_channel=getattr(session, "protective_hpf_by_channel", None),
+        )
+        needed_trim_db = hr_stereo.max_net_peak_db + eff_isp
+        uniform_trim_db = -math.ceil(needed_trim_db * 10.0) / 10.0 if needed_trim_db > 0.05 else 0.0
+    else:
+        uniform_trim_db, _global_preamp_db, eff_isp = _compute_session_pc_preamp(
+            session, isp_headroom_db=isp_headroom_db
+        )
+
+    left_channels = [ch for ch in stereo_channels if ch.side.value == "left"]
+    right_channels = [ch for ch in stereo_channels if ch.side.value == "right"]
+    left_preamps = [round(float(ch.dsp_state.gain_db) + uniform_trim_db, 2) for ch in left_channels]
+    right_preamps = [round(float(ch.dsp_state.gain_db) + uniform_trim_db, 2) for ch in right_channels]
+    all_stereo_preamps = [round(float(ch.dsp_state.gain_db) + uniform_trim_db, 2) for ch in stereo_channels]
+    l_preamp = min(left_preamps) if left_preamps else round(uniform_trim_db, 2)
+    r_preamp = min(right_preamps) if right_preamps else round(uniform_trim_db, 2)
+    global_preamp_db = min(all_stereo_preamps) if all_stereo_preamps else round(uniform_trim_db, 2)
+    split_lr_preamp = bool(left_preamps and right_preamps and abs(l_preamp - r_preamp) > 0.005)
+
     left_filters: list[str] = []
     right_filters: list[str] = []
     has_sub = False
@@ -596,7 +680,10 @@ def format_fletcher_eq_txt(
         if is_prot and hp_fc is not None:
             for q_val in _crossover_section_qs(hp_slope, hp_topo):
                 idx = len(dest) + 1
-                dest.append(f"Filter {idx}: ON HPQ Fc {hp_fc:.1f} Hz Gain 0 dB Q {float(q_val or 0.7071):.4f}")
+                if q_val is None:
+                    dest.append(f"Filter {idx}: ON HP Fc {hp_fc:.1f} Hz")
+                else:
+                    dest.append(f"Filter {idx}: ON HPQ Fc {hp_fc:.1f} Hz Gain 0 dB Q {float(q_val):.4f}")
         for b in _active_peq_bands(session.peq_bands_by_channel.get(ch.id, [])):
             idx = len(dest) + 1
             freq = float(b.get("freq_hz", 1000.0))
@@ -618,17 +705,26 @@ def format_fletcher_eq_txt(
     ]
     if has_sub:
         lines.append("# Note: Subwoofer channel omitted (Fletcher presets support stereo L/R channels)")
-    lines.extend([
-        "Channel: all",
-        f"Preamp: {global_preamp_db:.2f} dB",
-    ])
-
-    if left_filters or right_filters:
-        lines.append("Channel: L")
-        lines.extend(left_filters)
-        lines.append("Channel: R")
-        lines.extend(right_filters)
-        lines.append("Channel: all")
+    if split_lr_preamp:
+        if left_filters or right_filters or split_lr_preamp:
+            lines.append("Channel: L")
+            lines.append(f"Preamp: {l_preamp:.2f} dB")
+            lines.extend(left_filters)
+            lines.append("Channel: R")
+            lines.append(f"Preamp: {r_preamp:.2f} dB")
+            lines.extend(right_filters)
+            lines.append("Channel: all")
+    else:
+        lines.extend([
+            "Channel: all",
+            f"Preamp: {global_preamp_db:.2f} dB",
+        ])
+        if left_filters or right_filters:
+            lines.append("Channel: L")
+            lines.extend(left_filters)
+            lines.append("Channel: R")
+            lines.extend(right_filters)
+            lines.append("Channel: all")
 
     lines.append("")
     return "\n".join(lines)
@@ -665,7 +761,10 @@ def format_goldhorn_manual_sheet(session: TuningSession) -> str:
         band_idx = 1
         if is_prot and hp_fc is not None:
             for q_val in _crossover_section_qs(hp_slope, hp_topo):
-                lines.append(f"{band_idx}\tHPQ\t{hp_fc:.1f}\t0.00\t{float(q_val or 0.7071):.2f}")
+                if q_val is None:
+                    lines.append(f"{band_idx}\tHP\t{hp_fc:.1f}\t0.00\t-")
+                else:
+                    lines.append(f"{band_idx}\tHPQ\t{hp_fc:.1f}\t0.00\t{float(q_val):.2f}")
                 band_idx += 1
         if not active_bands and band_idx == 1:
             lines.append("-\tBypass\t0.0\t0.00\t1.00")
@@ -714,10 +813,10 @@ def format_generic_peq_csv(session: TuningSession) -> str:
                     ch.id,
                     f"{ch.dsp_state.gain_db:+.2f}",
                     idx,
-                    "HPQ",
+                    "HP" if q_val is None else "HPQ",
                     f"{hp_fc:.1f}",
                     "0.00",
-                    f"{float(q_val or 0.7071):.2f}",
+                    "" if q_val is None else f"{float(q_val):.2f}",
                     "protective_hpf",
                 ])
                 idx += 1
@@ -740,7 +839,11 @@ def format_generic_peq_csv(session: TuningSession) -> str:
 
 def format_full_car_tuning_sheet(session: TuningSession) -> str:
     """Build a human-readable, copyable/printable Full-Car DSP Tuning Sheet."""
-    hr = compute_system_headroom_plan(session.channels, session.peq_bands_by_channel)
+    hr = compute_system_headroom_plan(
+        session.channels,
+        session.peq_bands_by_channel,
+        protective_hpf_by_channel=getattr(session, "protective_hpf_by_channel", None),
+    )
     hr_line = (
         f"ZERO-CLIP SAFE (Max Peak: {hr.max_net_peak_db:+.1f} dBFS)"
         if hr.safe

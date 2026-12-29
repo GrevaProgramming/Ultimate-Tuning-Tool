@@ -98,6 +98,7 @@ from backend.session.models import (
     TraceStage,
     TuningMode,
     TuningSession,
+    _safe_floor,
     build_topology_channels,
 )
 from backend.session.dependencies import record_change_and_flag_downstream
@@ -127,6 +128,10 @@ class UpdateSessionRequest(BaseModel):
     max_peq_bands_per_channel: Optional[int] = Field(default=None, ge=1, le=31)
     target_level_offset_db: Optional[float] = Field(default=None, ge=-15.0, le=15.0)
     cut_only: Optional[bool] = None
+    rolloff_protection: Optional[bool] = None
+    protective_hpf_enabled: Optional[bool] = None
+    protective_hpf_hz: Optional[float] = Field(default=None, ge=20.0, le=500.0)
+    protective_hpf_slope_db: Optional[int] = Field(default=None, ge=12, le=24)
     notes: Optional[str] = None
 
 
@@ -167,6 +172,7 @@ class ChannelDspOverrideRequest(BaseModel):
     delay_ms: Optional[float] = None
     gain_db: Optional[float] = None
     inverted: Optional[bool] = None
+    clear_hpf: bool = False
     clear_lpf: bool = False
 
 
@@ -588,11 +594,47 @@ def _finalize_sweep_snr_and_warnings(
     return snr_check, merged_warnings, sweep_warn, vol_action
 
 
+_NORMAL_ONLY_STAGES = frozenset({
+    TraceStage.RAW,
+    TraceStage.NEARFIELD_DISTORTION,
+    TraceStage.LEVEL_MATCH,
+    TraceStage.LP_TA_PASS1,
+    TraceStage.LP_TA_PASS2,
+    TraceStage.PHASE,
+})
+
+
+def _filter_traces_for_mode(session: TuningSession, traces: list[TraceRecord]) -> list[TraceRecord]:
+    """Keep traces isolated between Normal (fresh/iterate) and EQ Only workflows."""
+    if session.tuning_mode == TuningMode.EQ_ONLY:
+        allowed_ids = {c.id for c in session.channels} | {"cabin_ambient", "ambient", "full_system"}
+        filtered: list[TraceRecord] = []
+        for t in traces:
+            t_mode = getattr(t, "tuning_mode", None)
+            if t_mode in ("fresh", "iterate"):
+                continue
+            if t_mode is None and (t.stage in _NORMAL_ONLY_STAGES or t.channel_id not in allowed_ids):
+                continue
+            filtered.append(t)
+        return filtered
+    active_ids = {c.id for c in session.channels}
+    return [
+        t
+        for t in traces
+        if getattr(t, "tuning_mode", None) != "eq_only"
+        and not (t.channel_id in ("FL_Main", "FR_Main") and t.channel_id not in active_ids)
+    ]
+
+
 def _maybe_mark_step2_complete(store: SessionStore, session: TuningSession) -> None:
     """Mark Step 2 done once the ambient baseline and all active channels have raw captures."""
     if not session.ambient_baseline_trace_id or not session.channels:
         return
-    raw_ch_ids = {t.channel_id for t in store.list_traces(session.session_id, stage=TraceStage.RAW)}
+    raw_traces = _filter_traces_for_mode(
+        session,
+        store.list_traces(session.session_id, stage=TraceStage.RAW),
+    )
+    raw_ch_ids = {t.channel_id for t in raw_traces}
     if all(ch.id in raw_ch_ids for ch in session.channels):
         if 2 not in session.completed_steps:
             session.completed_steps.append(2)
@@ -1134,15 +1176,22 @@ async def update_session(
         if old_bucket != new_bucket:
             session.mode_snapshots[old_bucket] = {
                 "topology_preset": session.topology_preset,
+                "dsp_mode": session.dsp_mode.value,
+                "eq_only_submode": session.eq_only_submode,
+                "iterate_eq_strategy": session.iterate_eq_strategy,
                 "channels": [c.model_dump(mode="json") for c in session.channels],
-                "peq_bands_by_channel": {k: list(v) for k, v in session.peq_bands_by_channel.items()},
+                "peq_bands_by_channel": {k: [dict(b) for b in v] for k, v in session.peq_bands_by_channel.items()},
                 "peq_solved_trace_sig_by_channel": dict(session.peq_solved_trace_sig_by_channel),
                 "peq_applied_during_trace_by_channel": {
-                    k: list(v) for k, v in session.peq_applied_during_trace_by_channel.items()
+                    k: [dict(b) for b in v] for k, v in session.peq_applied_during_trace_by_channel.items()
+                },
+                "imported_peq_by_channel": {
+                    k: [dict(b) for b in v] for k, v in session.imported_peq_by_channel.items()
                 },
                 "max_peq_bands_per_channel": session.max_peq_bands_per_channel,
                 "applied_headroom_trim_db": session.applied_headroom_trim_db,
                 "cut_only": session.cut_only,
+                "max_boost_db": session.max_boost_db,
                 "target_level_offset_db": session.target_level_offset_db,
                 "rolloff_protection": session.rolloff_protection,
                 "protective_hpf_enabled": session.protective_hpf_enabled,
@@ -1154,6 +1203,19 @@ async def update_session(
                 "protective_hpf_applied_during_trace_by_channel": {
                     k: dict(v) for k, v in session.protective_hpf_applied_during_trace_by_channel.items()
                 },
+                "apf_recommendations": [dict(r) for r in session.apf_recommendations],
+                "lr_dip_offers_by_pair": {k: dict(v) for k, v in session.lr_dip_offers_by_pair.items()},
+                "lr_dip_resolution_by_pair": {k: dict(v) for k, v in session.lr_dip_resolution_by_pair.items()},
+                "ambient_baseline_trace_id": session.ambient_baseline_trace_id,
+                "ambient_noise_floor_db": session.ambient_noise_floor_db,
+                "last_ta_solve_sig": dict(session.last_ta_solve_sig),
+                "last_phase_solve_sig": session.last_phase_solve_sig,
+                "timing_ref_channel_id": session.timing_ref_channel_id,
+                "custom_target_curve": (
+                    dict(session.custom_target_curve)
+                    if isinstance(session.custom_target_curve, dict)
+                    else None
+                ),
                 "selected_target_curve_id": session.selected_target_curve_id,
                 "current_step": session.current_step,
                 "completed_steps": list(session.completed_steps),
@@ -1162,19 +1224,32 @@ async def update_session(
             restored = session.mode_snapshots.get(new_bucket)
             if isinstance(restored, dict) and restored.get("channels"):
                 session.topology_preset = str(restored.get("topology_preset") or session.topology_preset)
+                if restored.get("dsp_mode"):
+                    session.dsp_mode = DspMode(str(restored["dsp_mode"]))
+                session.eq_only_submode = str(restored.get("eq_only_submode") or "fresh")
+                session.iterate_eq_strategy = str(restored.get("iterate_eq_strategy") or "bypass")
                 session.channels = [ChannelConfig.model_validate(c) for c in restored["channels"]]
                 session.peq_bands_by_channel = {
-                    str(k): list(v) for k, v in (restored.get("peq_bands_by_channel") or {}).items()
+                    str(k): [dict(b) for b in v] for k, v in (restored.get("peq_bands_by_channel") or {}).items()
                 }
                 session.peq_solved_trace_sig_by_channel = {
                     str(k): str(v) for k, v in (restored.get("peq_solved_trace_sig_by_channel") or {}).items()
                 }
                 session.peq_applied_during_trace_by_channel = {
-                    str(k): list(v) for k, v in (restored.get("peq_applied_during_trace_by_channel") or {}).items()
+                    str(k): [dict(b) for b in v]
+                    for k, v in (restored.get("peq_applied_during_trace_by_channel") or {}).items()
+                }
+                session.imported_peq_by_channel = {
+                    str(k): [dict(b) for b in v] for k, v in (restored.get("imported_peq_by_channel") or {}).items()
                 }
                 session.max_peq_bands_per_channel = restored.get("max_peq_bands_per_channel")
                 session.applied_headroom_trim_db = float(restored.get("applied_headroom_trim_db") or 0.0)
                 session.cut_only = bool(restored.get("cut_only", False))
+                session.max_boost_db = (
+                    float(restored["max_boost_db"])
+                    if restored.get("max_boost_db") is not None
+                    else 4.5
+                )
                 session.target_level_offset_db = restored.get("target_level_offset_db")
                 session.rolloff_protection = bool(restored.get("rolloff_protection", True))
                 session.protective_hpf_enabled = bool(restored.get("protective_hpf_enabled", True))
@@ -1193,6 +1268,22 @@ async def update_session(
                     str(k): dict(v)
                     for k, v in (restored.get("protective_hpf_applied_during_trace_by_channel") or {}).items()
                 }
+                session.apf_recommendations = [dict(r) for r in (restored.get("apf_recommendations") or [])]
+                session.lr_dip_offers_by_pair = {
+                    str(k): dict(v) for k, v in (restored.get("lr_dip_offers_by_pair") or {}).items()
+                }
+                session.lr_dip_resolution_by_pair = {
+                    str(k): dict(v) for k, v in (restored.get("lr_dip_resolution_by_pair") or {}).items()
+                }
+                session.ambient_baseline_trace_id = restored.get("ambient_baseline_trace_id")
+                session.ambient_noise_floor_db = restored.get("ambient_noise_floor_db")
+                session.last_ta_solve_sig = {
+                    str(k): str(v) for k, v in (restored.get("last_ta_solve_sig") or {}).items()
+                }
+                session.last_phase_solve_sig = restored.get("last_phase_solve_sig")
+                session.timing_ref_channel_id = restored.get("timing_ref_channel_id")
+                restored_custom = restored.get("custom_target_curve")
+                session.custom_target_curve = dict(restored_custom) if isinstance(restored_custom, dict) else None
                 if restored.get("selected_target_curve_id"):
                     session.selected_target_curve_id = str(restored["selected_target_curve_id"])
                 if payload.current_step is None and restored.get("current_step") is not None:
@@ -1203,10 +1294,18 @@ async def update_session(
                     session.dirty_steps = [int(s) for s in restored["dirty_steps"]]
             elif new_bucket == "eq_only":
                 session.topology_preset = "stereo_2_0"
+                session.dsp_mode = DspMode.MANUAL
+                session.eq_only_submode = "fresh"
+                session.iterate_eq_strategy = "bypass"
                 session.channels = build_topology_channels("stereo_2_0")
                 session.peq_bands_by_channel = {}
+                session.peq_solved_trace_sig_by_channel = {}
+                session.peq_applied_during_trace_by_channel = {}
+                session.imported_peq_by_channel = {}
+                session.max_peq_bands_per_channel = None
                 session.applied_headroom_trim_db = 0.0
                 session.cut_only = False
+                session.max_boost_db = 4.5
                 session.target_level_offset_db = None
                 session.rolloff_protection = True
                 session.protective_hpf_enabled = True
@@ -1216,18 +1315,36 @@ async def update_session(
                 session.detected_hf_rolloff_by_channel = {}
                 session.protective_hpf_by_channel = {}
                 session.protective_hpf_applied_during_trace_by_channel = {}
+                session.apf_recommendations = []
+                session.lr_dip_offers_by_pair = {}
+                session.lr_dip_resolution_by_pair = {}
+                session.ambient_baseline_trace_id = None
+                session.ambient_noise_floor_db = None
+                session.last_ta_solve_sig = {}
+                session.last_phase_solve_sig = None
+                session.timing_ref_channel_id = None
+                session.custom_target_curve = None
                 session.selected_target_curve_id = "flat_studio"
                 if payload.current_step is None:
                     session.current_step = 0
                 if payload.completed_steps is None:
                     session.completed_steps = []
                 session.dirty_steps = []
-            elif new_bucket == "normal" and session.topology_preset in ("stereo_2_0", "stereo_2_1"):
-                session.topology_preset = "2way_front_sub"
-                session.channels = build_topology_channels("2way_front_sub")
+            elif new_bucket == "normal":
+                if session.topology_preset in ("stereo_2_0", "stereo_2_1"):
+                    session.topology_preset = "2way_front_sub"
+                    session.channels = build_topology_channels("2way_front_sub")
+                session.dsp_mode = DspMode.MANUAL
+                session.eq_only_submode = "fresh"
+                session.iterate_eq_strategy = "bypass"
                 session.peq_bands_by_channel = {}
+                session.peq_solved_trace_sig_by_channel = {}
+                session.peq_applied_during_trace_by_channel = {}
+                session.imported_peq_by_channel = {}
+                session.max_peq_bands_per_channel = None
                 session.applied_headroom_trim_db = 0.0
                 session.cut_only = False
+                session.max_boost_db = 4.5
                 session.target_level_offset_db = None
                 session.rolloff_protection = True
                 session.protective_hpf_enabled = True
@@ -1237,6 +1354,15 @@ async def update_session(
                 session.detected_hf_rolloff_by_channel = {}
                 session.protective_hpf_by_channel = {}
                 session.protective_hpf_applied_during_trace_by_channel = {}
+                session.apf_recommendations = []
+                session.lr_dip_offers_by_pair = {}
+                session.lr_dip_resolution_by_pair = {}
+                session.ambient_baseline_trace_id = None
+                session.ambient_noise_floor_db = None
+                session.last_ta_solve_sig = {}
+                session.last_phase_solve_sig = None
+                session.timing_ref_channel_id = None
+                session.custom_target_curve = None
                 session.selected_target_curve_id = "audiofrog_wehmeyer"
                 if payload.current_step is None:
                     session.current_step = 0
@@ -1290,6 +1416,18 @@ async def update_session(
         )
     if payload.cut_only is not None:
         session.cut_only = bool(payload.cut_only)
+    if payload.rolloff_protection is not None:
+        session.rolloff_protection = bool(payload.rolloff_protection)
+    if payload.protective_hpf_enabled is not None:
+        session.protective_hpf_enabled = bool(payload.protective_hpf_enabled)
+    if "protective_hpf_hz" in payload.model_fields_set:
+        session.protective_hpf_hz = (
+            round(float(payload.protective_hpf_hz), 1)
+            if payload.protective_hpf_hz is not None
+            else None
+        )
+    if payload.protective_hpf_slope_db is not None:
+        session.protective_hpf_slope_db = 12 if int(payload.protective_hpf_slope_db) <= 12 else 24
     return store.save_session(session)
 
 
@@ -1365,6 +1503,18 @@ async def save_baseline_dsp(
             ch.dsp_state.gain_db = round(float(item.gain_db), 2)
         if item.inverted is not None:
             ch.dsp_state.inverted = bool(item.inverted)
+        if (
+            ch.dsp_state.hpf_hz is not None
+            and ch.dsp_state.lpf_hz is not None
+            and ch.dsp_state.lpf_hz <= ch.dsp_state.hpf_hz
+        ):
+            raise HTTPException(
+                status_code=422,
+                detail=(
+                    f"Invalid crossover on '{ch.label}': LPF ({ch.dsp_state.lpf_hz:.0f} Hz) "
+                    f"must be higher than HPF ({ch.dsp_state.hpf_hz:.0f} Hz)."
+                ),
+            )
 
     if payload.set_iterate_mode:
         session.tuning_mode = TuningMode.ITERATE
@@ -1376,14 +1526,6 @@ async def save_baseline_dsp(
         }
     )
     return store.save_session(session)
-
-
-@router.delete("/sessions/{session_id}")
-async def delete_session(request: Request, session_id: str) -> dict[str, bool]:
-    deleted = _get_store(request).delete_session(session_id)
-    if not deleted:
-        raise HTTPException(status_code=404, detail=f"Session '{session_id}' not found.")
-    return {"deleted": True}
 
 
 # ---- Step 0: Gain Staging ----
@@ -1580,7 +1722,11 @@ async def override_channel_dsp(
         if val is not None and not math.isfinite(float(val)):
             raise HTTPException(status_code=422, detail=f"Invalid non-finite value for {val_name}.")
 
-    next_hpf = float(payload.hpf_hz) if payload.hpf_hz is not None else st.hpf_hz
+    next_hpf = (
+        None
+        if payload.clear_hpf
+        else (float(payload.hpf_hz) if payload.hpf_hz is not None else st.hpf_hz)
+    )
     next_lpf = (
         None
         if payload.clear_lpf
@@ -1609,14 +1755,20 @@ async def override_channel_dsp(
     xover_changed = False
     ta_changed = False
 
-    if payload.hpf_hz is not None:
-        st.hpf_hz = float(payload.hpf_hz)
+    if payload.clear_hpf:
+        st.hpf_hz = None
+        st.hpf_slope_db = None
+        st.hpf_type = None
         xover_changed = True
-    if payload.hpf_slope_db is not None:
-        st.hpf_slope_db = int(payload.hpf_slope_db)
-        xover_changed = True
-    if payload.hpf_type is not None:
-        st.hpf_type = payload.hpf_type
+    else:
+        if payload.hpf_hz is not None:
+            st.hpf_hz = float(payload.hpf_hz)
+            xover_changed = True
+        if payload.hpf_slope_db is not None:
+            st.hpf_slope_db = int(payload.hpf_slope_db)
+            xover_changed = True
+        if payload.hpf_type is not None:
+            st.hpf_type = payload.hpf_type
     if payload.clear_lpf:
         st.lpf_hz = None
         st.lpf_slope_db = None
@@ -1654,6 +1806,25 @@ async def update_topology(
 ) -> TuningSession:
     store = _get_store(request)
     session = _require_session(store, session_id)
+    if payload.channels is not None:
+        seen_ids: set[str] = set()
+        safety_limits = request.app.state.config.safety_limits
+        for ch in payload.channels:
+            if ch.id in seen_ids:
+                raise HTTPException(
+                    status_code=422,
+                    detail=f"Duplicate channel ID '{ch.id}' in topology channels.",
+                )
+            seen_ids.add(ch.id)
+            min_floor = _safe_floor(ch.driver_type, safety_limits)
+            if not math.isfinite(float(ch.min_safe_hz)) or float(ch.min_safe_hz) < min_floor:
+                raise HTTPException(
+                    status_code=422,
+                    detail=(
+                        f"Driver safety lock: '{ch.label}' min_safe_hz ({ch.min_safe_hz:.1f} Hz) "
+                        f"cannot be below {min_floor:.1f} Hz for {ch.driver_type.value}."
+                    ),
+                )
     prev_preset = session.topology_preset
     session.topology_preset = payload.topology_preset
     session.dsp_mode = payload.dsp_mode
@@ -2863,16 +3034,7 @@ async def submit_ear_check(
 async def list_session_traces(request: Request, session_id: str) -> list[TraceRecord]:
     store = _get_store(request)
     session = _require_session(store, session_id)
-    amb_freqs, amb_mag = _load_ambient_arrays(store, session)
-    traces = store.list_traces(session_id)
-    if session.tuning_mode != TuningMode.EQ_ONLY:
-        active_ids = {c.id for c in session.channels}
-        traces = [
-            t
-            for t in traces
-            if not (t.channel_id in ("FL_Main", "FR_Main") and t.channel_id not in active_ids)
-        ]
-    return traces
+    return _filter_traces_for_mode(session, store.list_traces(session_id))
 
 
 @router.get("/sessions/{session_id}/traces/{trace_id}/plot")

@@ -27,7 +27,8 @@ export function UpdateBanner() {
     try {
       const res = await api.installAppUpdate(
         update.installer_url,
-        update.asset_name || "UTT-Setup-update.exe"
+        update.asset_name || "UTT-Setup-update.exe",
+        update.expected_sha256
       );
       setStatusMsg(
         res.launched

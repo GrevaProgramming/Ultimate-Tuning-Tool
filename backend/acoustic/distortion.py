@@ -187,6 +187,31 @@ def analyze_nearfield_distortion(
 
     freqs = np.asarray(frequencies_hz, dtype=np.float64)
     thd = np.asarray(thd_percent, dtype=np.float64)
+    finite = np.isfinite(freqs) & np.isfinite(thd) & (freqs > 0.0)
+    freqs = freqs[finite]
+    thd = thd[finite]
+    if len(freqs) == 0:
+        fallback = max(
+            hard_floor,
+            snap_crossover_frequency((eff_cur_hpf or min_safe_hz) * (1.15 if eff_cur_hpf else 1.25)),
+        )
+        if eff_cur_hpf is not None:
+            fallback = eff_cur_hpf
+        return DistortionFloorResult(
+            distortion_spike_hz=min_safe_hz,
+            recommended_hpf_hz=fallback,
+            thd_threshold_pct=round(_DRIVER_THD_THRESHOLD[driver_type] * thresh_mult, 2),
+            passband_thd_pct=0.0,
+            rationale=(
+                "Distortion curve contains no finite points; using conservative safety margin above driver floor"
+                + (" (mic-clipping conservative backoff active)." if mic_clipped_backoff else ".")
+            ),
+            mic_clipped_backoff=mic_clipped_backoff,
+            current_hpf_hz=eff_cur_hpf,
+            action="hold",
+            action_summary=f"Hold HPF: {fallback:,.0f} Hz (distortion curve unavailable)",
+            crossover_thd_pct=None,
+        )
     order = np.argsort(freqs)
     freqs = freqs[order]
     thd = thd[order]
@@ -195,6 +220,8 @@ def analyze_nearfield_distortion(
     passband_min = max(_DRIVER_PASSBAND_MIN[driver_type], min_safe_hz * 1.5)
     passband_mask = (freqs >= passband_min) & (freqs <= min(12000.0, passband_min * 4.0))
     passband_thd = float(np.median(thd[passband_mask])) if np.any(passband_mask) else float(np.median(thd))
+    if not np.isfinite(passband_thd):
+        passband_thd = 0.0
     effective_thresh = max(threshold, passband_thd * pb_mult)
 
     if eff_cur_hpf is not None:

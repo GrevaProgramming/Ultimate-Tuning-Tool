@@ -64,13 +64,14 @@ def _filter_response_db(
     """Compute magnitude response (dB relative to passband) of an HPF or LPF."""
     fc = max(10.0, float(corner_hz))
     ratio = freqs / fc if kind == "hpf" else fc / freqs
-    ratio = np.maximum(ratio, 1e-4)
+    ratio = np.clip(ratio, 1e-4, 1e4)
 
-    order = max(1, min(4, int(round(slope_db / 6.0))))
-    if order == 4 and "linkwitz" in filter_type.lower():
-        mag = (ratio**4) / (1.0 + (ratio**4))
+    order = max(1, int(round(slope_db / 6.0)))
+    r_ord = ratio**order
+    if order % 2 == 0 and "linkwitz" in filter_type.lower():
+        mag = r_ord / (1.0 + r_ord)
     else:
-        mag = (ratio**order) / np.sqrt(1.0 + (ratio ** (2 * order)))
+        mag = r_ord / np.sqrt(1.0 + (r_ord * r_ord))
     return 20.0 * np.log10(np.maximum(mag, 1e-6))
 
 

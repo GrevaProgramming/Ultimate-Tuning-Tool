@@ -172,7 +172,13 @@ def test_minidsp_biquad_helix_pack_and_eqapo_exporters() -> None:
     assert "Filter: ON HPQ Fc 80.0 Hz Q 0.7071" in eqapo
     assert "Filter: ON LPQ Fc 3200.0 Hz Q 0.7071" in eqapo
     assert "Filter: ON PK Fc 240.0 Hz Gain -3.50 dB Q 3.00" in eqapo
-    assert "Filter: ON AP Fc 450.0 Hz Q 1.0000" in eqapo
+    assert "Filter: ON AP " not in eqapo
+    assert "Filter: ON IIR Order 2 Coefficients " in eqapo
+    eb0, eb1, eb2, eneg_a1, eneg_a2 = compute_rbj_apf_biquad(2, 450.0, q=1.0, sample_rate=48000.0)
+    assert (
+        f"Filter: ON IIR Order 2 Coefficients {eb0:.10f} {eb1:.10f} {eb2:.10f} 1.0000000000 {-eneg_a1:.10f} {-eneg_a2:.10f}"
+        in eqapo
+    )
 
 
 def test_session_backup_import_and_v1_1_api_routes(monkeypatch, tmp_path: Path) -> None:

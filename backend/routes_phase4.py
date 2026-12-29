@@ -47,6 +47,7 @@ from backend.rew_bridge.models import FrequencyResponseData, MeasurementBundle, 
 from backend.routes_phase2 import (
     _check_trace_snr,
     _cleanup_rew_measurement,
+    _filter_traces_for_mode,
     _finalize_sweep_snr_and_warnings,
     _get_player,
     _get_store,
@@ -172,7 +173,7 @@ _STEP_STAGES: dict[int, tuple[TraceStage, ...]] = {
 async def get_iteration_summary(request: Request, session_id: str) -> IterationSummaryResponse:
     store = _get_store(request)
     session = _require_session(store, session_id)
-    traces = store.list_traces(session_id)
+    traces = _filter_traces_for_mode(session, store.list_traces(session_id))
 
     steps: list[StepIterationStatus] = []
     for step_id, title in _STEP_TITLES:
@@ -289,7 +290,7 @@ async def solve_optional_apf(
 ) -> SolveApfResponse:
     store = _get_store(request)
     session = _require_session(store, session_id)
-    traces = store.list_traces(session_id)
+    traces = _filter_traces_for_mode(session, store.list_traces(session_id))
 
     latest_by_ch: dict[str, TraceRecord] = {}
     for ch in session.channels:
@@ -633,30 +634,59 @@ async def save_equalizer_apo_to_disk(
         content = format_equalizer_apo_session_txt(session)
         default_name = payload.filename or "EqualizerAPO_UTT.txt"
 
+    eqapo_dir = Path("C:/Program Files/EqualizerAPO/config").resolve()
+    downloads_dir = (Path.home() / "Downloads").resolve()
+    exports_dir = (get_user_data_dir() / "exports").resolve()
+    appdata = os.environ.get("APPDATA", "")
+    fletcher_dir = (Path(appdata) / "Fletcher" / "presets").resolve() if appdata else None
+    allowed_dirs = [d for d in (eqapo_dir, downloads_dir, exports_dir, fletcher_dir) if d is not None]
+
     if payload.target_path:
-        dest = Path(payload.target_path).expanduser().resolve()
+        raw_tp = payload.target_path
+        if "\x00" in raw_tp or any(part == ".." for part in Path(raw_tp).parts):
+            raise HTTPException(status_code=400, detail="Invalid target path.")
+        dest = Path(raw_tp).expanduser().resolve()
+        if not any(dest != allowed and dest.is_relative_to(allowed) for allowed in allowed_dirs):
+            raise HTTPException(
+                status_code=403,
+                detail="Target path must be inside EqualizerAPO/config, Downloads, app exports, or Fletcher presets.",
+            )
+        safe_leaf = _sanitize_export_filename(dest.name)
+        dest = dest.parent / safe_leaf
     else:
-        eqapo_dir = Path("C:/Program Files/EqualizerAPO/config")
-        downloads_dir = Path.home() / "Downloads"
+        safe_name = _sanitize_export_filename(default_name)
         if eqapo_dir.is_dir():
             base_dir = eqapo_dir
         elif downloads_dir.is_dir():
             base_dir = downloads_dir
         else:
-            base_dir = get_user_data_dir() / "exports"
-        dest = base_dir / Path(default_name).name
+            base_dir = exports_dir
+        dest = (base_dir / safe_name).resolve()
+        if dest.parent != base_dir:
+            raise HTTPException(status_code=400, detail="Invalid export path.")
 
     raw_bytes = content.encode("utf-8")
     try:
         dest.parent.mkdir(parents=True, exist_ok=True)
         dest.write_bytes(raw_bytes)
-    except PermissionError:
+    except PermissionError as exc:
         if payload.target_path:
-            raise
-        fallback_dir = (Path.home() / "Downloads") if (Path.home() / "Downloads").is_dir() else (get_user_data_dir() / "exports")
-        dest = fallback_dir / Path(default_name).name
-        dest.parent.mkdir(parents=True, exist_ok=True)
-        dest.write_bytes(raw_bytes)
+            raise HTTPException(
+                status_code=403,
+                detail=f"Permission denied writing to '{dest}'. Run as Administrator or choose a user-writable folder.",
+            ) from exc
+        fallback_dir = downloads_dir if downloads_dir.is_dir() else exports_dir
+        dest = (fallback_dir / _sanitize_export_filename(default_name)).resolve()
+        if dest.parent != fallback_dir:
+            raise HTTPException(status_code=400, detail="Invalid export path.") from exc
+        try:
+            dest.parent.mkdir(parents=True, exist_ok=True)
+            dest.write_bytes(raw_bytes)
+        except PermissionError as exc2:
+            raise HTTPException(
+                status_code=403,
+                detail=f"Permission denied writing to '{dest}'.",
+            ) from exc2
 
     return {
         "saved_path": str(dest),
@@ -1017,7 +1047,7 @@ async def verify_full_system_mmm(
 
     # Check L vs R tonal balance from latest MMM traces if both sides were captured
     lr_warnings: list[str] = []
-    all_traces = store.list_traces(session_id)
+    all_traces = _filter_traces_for_mode(session, store.list_traces(session_id))
     pairs: dict[str, list[ChannelConfig]] = {}
     for ch in session.channels:
         pairs.setdefault(ch.pair_key, []).append(ch)
@@ -1089,6 +1119,7 @@ def _to_headroom_dto(session: TuningSession) -> SystemHeadroomDto:
             session.peq_bands_by_channel,
             cut_only=bool(getattr(session, "cut_only", False)),
         ),
+        protective_hpf_by_channel=getattr(session, "protective_hpf_by_channel", None),
     )
     return SystemHeadroomDto(
         safe=plan.safe,
@@ -1120,6 +1151,7 @@ async def apply_system_headroom_trim(request: Request, session_id: str) -> Apply
             session.peq_bands_by_channel,
             cut_only=bool(getattr(session, "cut_only", False)),
         ),
+        protective_hpf_by_channel=getattr(session, "protective_hpf_by_channel", None),
     )
     trim = plan.recommended_uniform_trim_db
 
@@ -1269,10 +1301,17 @@ async def download_preset_snapshot(
     rec, path = found
     if not path.is_file():
         raise HTTPException(status_code=404, detail="Preset snapshot file missing from disk.")
+    safe_fname = (
+        "".join(
+            c if c.isalnum() or c in "._- ()" else "_"
+            for c in Path(rec.original_filename.replace("\\", "/")).name
+        ).strip(" .")
+        or "preset.bin"
+    )
     return Response(
         content=path.read_bytes(),
         media_type="application/octet-stream",
-        headers={"Content-Disposition": f'attachment; filename="{rec.original_filename}"'},
+        headers={"Content-Disposition": f'attachment; filename="{safe_fname}"'},
     )
 
 

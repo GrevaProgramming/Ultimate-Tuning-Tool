@@ -472,6 +472,7 @@ export function Step6TargetAndMmm({ session, useMock, onSessionUpdate, onNext }:
                   freqsOverrideHz={speakerChartData.freqs}
                   rawOverrideDb={speakerChartData.raw}
                   targetDb={speakerChartData.targetDb}
+                  passbandHz={[activeCh.dsp_state.hpf_hz ?? null, activeCh.dsp_state.lpf_hz ?? null]}
                   showCabinModalGuide={session.tuning_mode !== "eq_only"}
                   enableInspector
                 />

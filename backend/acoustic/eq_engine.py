@@ -188,18 +188,23 @@ def average_fr_traces(
     grid = np.geomspace(lo_grid, hi_grid, 288)
 
     power_sum = np.zeros_like(grid)
-    phase_sum = np.zeros_like(grid)
+    cos_sum = np.zeros_like(grid)
+    sin_sum = np.zeros_like(grid)
     phase_count = 0
 
     for rf, rm, rp in cleaned:
         m_interp = np.interp(grid, rf, rm)
         power_sum += 10.0 ** (m_interp / 10.0)
         if rp is not None:
-            phase_sum += np.rad2deg(np.interp(grid, rf, np.unwrap(np.deg2rad(rp))))
+            rad = np.deg2rad(rp)
+            cos_sum += np.interp(grid, rf, np.cos(rad))
+            sin_sum += np.interp(grid, rf, np.sin(rad))
             phase_count += 1
 
     avg_mag_db = 10.0 * np.log10(np.maximum(power_sum / float(len(cleaned)), 1e-12))
-    avg_phase_deg = (phase_sum / float(phase_count)) if phase_count > 0 else np.zeros_like(grid)
+    avg_phase_deg = (
+        np.rad2deg(np.arctan2(sin_sum, cos_sum)) if phase_count > 0 else np.zeros_like(grid)
+    )
     return (
         np.round(grid, 2).tolist(),
         np.round(avg_mag_db, 2).tolist(),
@@ -1945,19 +1950,23 @@ def enforce_lr_eq_divergence_guardrail(
             if not damped_any:
                 break
 
-        # Prune zeroed bands and recompute predicted FR curves
+        # Prune zeroed bands and recompute predicted FR curves (preserving active protective HPF)
         left_res.bands = [b for b in left_res.bands if abs(b.gain_db) >= 0.3]
         right_res.bands = [b for b in right_res.bands if abs(b.gain_db) >= 0.3]
         lf_grid = np.asarray(left_res.frequencies_hz, dtype=np.float64)
         rf_grid = np.asarray(right_res.frequencies_hz, dtype=np.float64)
-        left_res.predicted_db = np.round(
-            apply_peq_cascade(lf_grid, np.asarray(left_res.raw_db, dtype=np.float64), left_res.bands),
-            2,
-        ).tolist()
-        right_res.predicted_db = np.round(
-            apply_peq_cascade(rf_grid, np.asarray(right_res.raw_db, dtype=np.float64), right_res.bands),
-            2,
-        ).tolist()
+        left_pred = apply_peq_cascade(lf_grid, np.asarray(left_res.raw_db, dtype=np.float64), left_res.bands)
+        if left_res.protective_hpf_active and left_res.protective_hpf_hz is not None:
+            left_pred = left_pred + rbj_hpf_mag_db(
+                lf_grid, left_res.protective_hpf_hz, slope_db=left_res.protective_hpf_slope_db
+            )
+        right_pred = apply_peq_cascade(rf_grid, np.asarray(right_res.raw_db, dtype=np.float64), right_res.bands)
+        if right_res.protective_hpf_active and right_res.protective_hpf_hz is not None:
+            right_pred = right_pred + rbj_hpf_mag_db(
+                rf_grid, right_res.protective_hpf_hz, slope_db=right_res.protective_hpf_slope_db
+            )
+        left_res.predicted_db = np.round(left_pred, 2).tolist()
+        right_res.predicted_db = np.round(right_pred, 2).tolist()
 
     # Check whether an unfixable single-side null still leaves > 5 dB L/R asymmetry
     pred_l = np.interp(eval_grid, np.asarray(left_res.frequencies_hz, dtype=np.float64), np.asarray(left_res.predicted_db, dtype=np.float64))
@@ -2152,12 +2161,15 @@ def recompute_predicted_eq_curve(
     magnitude_db: list[float],
     bands: list[PeqBand],
     existing_peq_bands: Optional[list[dict[str, Any]]] = None,
+    protective_hpf: Optional[dict[str, Any]] = None,
 ) -> tuple[list[float], list[float]]:
-    """Resample raw FR onto the 288-bin log grid and evaluate PEQ cascade."""
+    """Resample raw FR onto the 288-bin log grid and evaluate PEQ cascade (plus optional protective HPF)."""
     raw_f = np.asarray(frequencies_hz, dtype=np.float64)
     raw_m = np.asarray(magnitude_db, dtype=np.float64)
     finite = np.isfinite(raw_f) & np.isfinite(raw_m) & (raw_f > 0)
     raw_f, raw_m = raw_f[finite], raw_m[finite]
+    if len(raw_f) == 0:
+        return [], []
     order = np.argsort(raw_f)
     raw_f, raw_m = raw_f[order], raw_m[order]
     if existing_peq_bands:
@@ -2165,6 +2177,16 @@ def recompute_predicted_eq_curve(
     grid = np.geomspace(max(20.0, float(raw_f[0])), min(20000.0, float(raw_f[-1])), 288)
     raw_db = np.interp(grid, raw_f, raw_m)
     pred = apply_peq_cascade(grid, raw_db, bands)
+    if (
+        protective_hpf
+        and protective_hpf.get("enabled", True)
+        and float(protective_hpf.get("freq_hz") or 0.0) > 0.0
+    ):
+        pred = pred + rbj_hpf_mag_db(
+            grid,
+            float(protective_hpf["freq_hz"]),
+            slope_db=int(protective_hpf.get("slope_db") or 24),
+        )
     return np.round(grid, 2).tolist(), np.round(pred, 2).tolist()
 
 

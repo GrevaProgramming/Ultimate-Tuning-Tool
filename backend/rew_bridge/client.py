@@ -519,18 +519,6 @@ class RewApiClient:
             raise RewProRequiredError("Updating measurement metadata requires REW Pro.", resp.status_code)
         resp.raise_for_status()
 
-    async def delete_measurement(self, measurement_id: str) -> None:
-        resp = await self.client.delete(f"/measurements/{measurement_id}")
-        if _is_pro_error(resp):
-            record_event(
-                "rew_bridge",
-                "pro_required",
-                {"endpoint": f"DELETE /measurements/{measurement_id}", "status_code": resp.status_code},
-                level="WARN",
-            )
-            raise RewProRequiredError("Deleting measurements via API requires REW Pro.", resp.status_code)
-        resp.raise_for_status()
-
     async def get_frequency_response(
         self,
         measurement_id: str,

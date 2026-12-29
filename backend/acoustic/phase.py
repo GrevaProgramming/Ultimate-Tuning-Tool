@@ -238,19 +238,41 @@ def solve_intra_pair_phase(
     passband_hi_hz: float,
 ) -> Optional[IntraPairPhaseResult]:
     """Compare L vs R phase across the pair's passband and recommend polarity / fine delay."""
-    if not left_freqs_hz or not left_phase_deg or not right_freqs_hz or not right_phase_deg:
+    if (
+        not left_freqs_hz
+        or not left_phase_deg
+        or not right_freqs_hz
+        or not right_phase_deg
+        or len(left_freqs_hz) != len(left_phase_deg)
+        or len(right_freqs_hz) != len(right_phase_deg)
+    ):
         return None
 
-    lf = np.asarray(left_freqs_hz, dtype=np.float64)
-    lp = np.unwrap(np.deg2rad(np.asarray(left_phase_deg, dtype=np.float64)))
-    rf = np.asarray(right_freqs_hz, dtype=np.float64)
-    rp = np.unwrap(np.deg2rad(np.asarray(right_phase_deg, dtype=np.float64)))
+    lf_raw = np.asarray(left_freqs_hz, dtype=np.float64)
+    lp_raw = np.asarray(left_phase_deg, dtype=np.float64)
+    l_fin = np.isfinite(lf_raw) & np.isfinite(lp_raw) & (lf_raw > 0.0)
+    if int(np.sum(l_fin)) < 4:
+        return None
+    l_ord = np.argsort(lf_raw[l_fin])
+    lf = lf_raw[l_fin][l_ord]
+    lp = np.unwrap(np.deg2rad(lp_raw[l_fin][l_ord]))
+
+    rf_raw = np.asarray(right_freqs_hz, dtype=np.float64)
+    rp_raw = np.asarray(right_phase_deg, dtype=np.float64)
+    r_fin = np.isfinite(rf_raw) & np.isfinite(rp_raw) & (rf_raw > 0.0)
+    if int(np.sum(r_fin)) < 4:
+        return None
+    r_ord = np.argsort(rf_raw[r_fin])
+    rf = rf_raw[r_fin][r_ord]
+    rp = np.unwrap(np.deg2rad(rp_raw[r_fin][r_ord]))
 
     lo = max(20.0, passband_lo_hz, float(lf[0]), float(rf[0]))
     hi = min(20000.0, passband_hi_hz, float(lf[-1]), float(rf[-1]))
     if hi <= lo * 1.15:
         lo = max(float(lf[0]), float(rf[0]))
         hi = min(float(lf[-1]), float(rf[-1]))
+    if hi <= lo * 1.01:
+        return None
 
     grid = np.geomspace(lo, hi, 64)
     p_l = np.rad2deg(np.interp(grid, lf, lp))
@@ -367,13 +389,39 @@ def solve_inter_pair_phase(
     upper_mag_db: Optional[list[float]] = None,
 ) -> Optional[InterPairPhaseResult]:
     """Align phase between adjacent speaker pairs across crossover_hz ± 1/4 octave."""
-    if not lower_freqs_hz or not lower_phase_deg or not upper_freqs_hz or not upper_phase_deg:
+    if (
+        not lower_freqs_hz
+        or not lower_phase_deg
+        or not upper_freqs_hz
+        or not upper_phase_deg
+        or len(lower_freqs_hz) != len(lower_phase_deg)
+        or len(upper_freqs_hz) != len(upper_phase_deg)
+    ):
         return None
 
-    lf = np.asarray(lower_freqs_hz, dtype=np.float64)
-    lp = np.unwrap(np.deg2rad(np.asarray(lower_phase_deg, dtype=np.float64)))
-    uf = np.asarray(upper_freqs_hz, dtype=np.float64)
-    up = np.unwrap(np.deg2rad(np.asarray(upper_phase_deg, dtype=np.float64)))
+    lf_raw = np.asarray(lower_freqs_hz, dtype=np.float64)
+    lp_raw = np.asarray(lower_phase_deg, dtype=np.float64)
+    l_fin = np.isfinite(lf_raw) & np.isfinite(lp_raw) & (lf_raw > 0.0)
+    if int(np.sum(l_fin)) < 4:
+        return None
+    l_ord = np.argsort(lf_raw[l_fin])
+    lf = lf_raw[l_fin][l_ord]
+    lp = np.unwrap(np.deg2rad(lp_raw[l_fin][l_ord]))
+    lm: Optional[np.ndarray] = None
+    if lower_mag_db and len(lower_mag_db) == len(lower_freqs_hz):
+        lm = np.asarray(lower_mag_db, dtype=np.float64)[l_fin][l_ord]
+
+    uf_raw = np.asarray(upper_freqs_hz, dtype=np.float64)
+    up_raw = np.asarray(upper_phase_deg, dtype=np.float64)
+    u_fin = np.isfinite(uf_raw) & np.isfinite(up_raw) & (uf_raw > 0.0)
+    if int(np.sum(u_fin)) < 4:
+        return None
+    u_ord = np.argsort(uf_raw[u_fin])
+    uf = uf_raw[u_fin][u_ord]
+    up = np.unwrap(np.deg2rad(up_raw[u_fin][u_ord]))
+    um: Optional[np.ndarray] = None
+    if upper_mag_db and len(upper_mag_db) == len(upper_freqs_hz):
+        um = np.asarray(upper_mag_db, dtype=np.float64)[u_fin][u_ord]
 
     lo = max(20.0, crossover_hz * (2.0 ** (-0.25)), float(lf[0]), float(uf[0]))
     hi = min(20000.0, crossover_hz * (2.0 ** 0.25), float(lf[-1]), float(uf[-1]))
@@ -384,12 +432,14 @@ def solve_inter_pair_phase(
     p_lo = np.rad2deg(np.interp(grid, lf, lp))
     p_hi = np.rad2deg(np.interp(grid, uf, up))
 
-    if lower_mag_db and len(lower_mag_db) == len(lower_freqs_hz):
-        m_lo = 10.0 ** (np.interp(grid, lf, np.asarray(lower_mag_db, dtype=np.float64)) / 20.0)
+    lm_fin = np.isfinite(lm) if lm is not None else None
+    if lm is not None and lm_fin is not None and int(np.sum(lm_fin)) >= 4:
+        m_lo = 10.0 ** (np.interp(grid, lf[lm_fin], lm[lm_fin]) / 20.0)
     else:
         m_lo = np.ones_like(grid)
-    if upper_mag_db and len(upper_mag_db) == len(upper_freqs_hz):
-        m_hi = 10.0 ** (np.interp(grid, uf, np.asarray(upper_mag_db, dtype=np.float64)) / 20.0)
+    um_fin = np.isfinite(um) if um is not None else None
+    if um is not None and um_fin is not None and int(np.sum(um_fin)) >= 4:
+        m_hi = 10.0 ** (np.interp(grid, uf[um_fin], um[um_fin]) / 20.0)
     else:
         m_hi = np.ones_like(grid)
 
@@ -455,11 +505,11 @@ def solve_inter_pair_phase(
     # Display summation curves across ±1.5 octaves around crossover_hz clamped strictly
     # to the valid measured frequency overlap within [20 Hz, 20 kHz] (never extrapolate).
     lf_mask = np.isfinite(lf) & (lf > 0.0)
-    if lower_mag_db and len(lower_mag_db) == len(lower_freqs_hz):
-        lf_mask &= np.isfinite(np.asarray(lower_mag_db, dtype=np.float64))
+    if lm_fin is not None:
+        lf_mask &= lm_fin
     uf_mask = np.isfinite(uf) & (uf > 0.0)
-    if upper_mag_db and len(upper_mag_db) == len(upper_freqs_hz):
-        uf_mask &= np.isfinite(np.asarray(upper_mag_db, dtype=np.float64))
+    if um_fin is not None:
+        uf_mask &= um_fin
     lf_valid = lf[lf_mask]
     uf_valid = uf[uf_mask]
 
@@ -473,12 +523,12 @@ def solve_inter_pair_phase(
         plot_grid = np.geomspace(plot_lo, plot_hi, 64)
         plot_p_lo = np.rad2deg(np.interp(plot_grid, lf, lp))
         plot_p_hi = np.rad2deg(np.interp(plot_grid, uf, up))
-        if lower_mag_db and len(lower_mag_db) == len(lower_freqs_hz):
-            plot_m_lo = 10.0 ** (np.interp(plot_grid, lf, np.asarray(lower_mag_db, dtype=np.float64)) / 20.0)
+        if lm is not None and lm_fin is not None and int(np.sum(lm_fin)) >= 4:
+            plot_m_lo = 10.0 ** (np.interp(plot_grid, lf[lm_fin], lm[lm_fin]) / 20.0)
         else:
             plot_m_lo = np.ones_like(plot_grid)
-        if upper_mag_db and len(upper_mag_db) == len(upper_freqs_hz):
-            plot_m_hi = 10.0 ** (np.interp(plot_grid, uf, np.asarray(upper_mag_db, dtype=np.float64)) / 20.0)
+        if um is not None and um_fin is not None and int(np.sum(um_fin)) >= 4:
+            plot_m_hi = 10.0 ** (np.interp(plot_grid, uf[um_fin], um[um_fin]) / 20.0)
         else:
             plot_m_hi = np.ones_like(plot_grid)
         plot_z_lo_before = plot_m_lo * np.exp(1j * np.deg2rad(plot_p_lo))
@@ -562,15 +612,43 @@ def optimize_lr_apf(
     adjacent_by_channel: Optional[dict[str, list[AdjacentDriverMeasurement]]] = None,
 ) -> Optional[ApfRecommendation]:
     """Strip linear delay phase slope, compute Phase L - Phase R, and fit 1st/2nd-order APF."""
-    if not left_freqs_hz or not left_phase_deg or not right_freqs_hz or not right_phase_deg:
+    if (
+        not left_freqs_hz
+        or not left_phase_deg
+        or not right_freqs_hz
+        or not right_phase_deg
+        or len(left_freqs_hz) != len(left_phase_deg)
+        or len(right_freqs_hz) != len(right_phase_deg)
+    ):
         return None
 
-    lf = np.asarray(left_freqs_hz, dtype=np.float64)
-    lp = np.unwrap(np.deg2rad(np.asarray(left_phase_deg, dtype=np.float64)))
-    rf = np.asarray(right_freqs_hz, dtype=np.float64)
-    rp = np.unwrap(np.deg2rad(np.asarray(right_phase_deg, dtype=np.float64)))
-    lm = np.asarray(left_mag_db, dtype=np.float64) if left_mag_db and len(left_mag_db) == len(lf) else None
-    rm = np.asarray(right_mag_db, dtype=np.float64) if right_mag_db and len(right_mag_db) == len(rf) else None
+    lf_raw = np.asarray(left_freqs_hz, dtype=np.float64)
+    lp_raw = np.asarray(left_phase_deg, dtype=np.float64)
+    l_fin = np.isfinite(lf_raw) & np.isfinite(lp_raw) & (lf_raw > 0.0)
+    if int(np.sum(l_fin)) < 4:
+        return None
+    l_ord = np.argsort(lf_raw[l_fin])
+    lf = lf_raw[l_fin][l_ord]
+    lp = np.unwrap(np.deg2rad(lp_raw[l_fin][l_ord]))
+    lm = (
+        np.asarray(left_mag_db, dtype=np.float64)[l_fin][l_ord]
+        if left_mag_db and len(left_mag_db) == len(left_freqs_hz)
+        else None
+    )
+
+    rf_raw = np.asarray(right_freqs_hz, dtype=np.float64)
+    rp_raw = np.asarray(right_phase_deg, dtype=np.float64)
+    r_fin = np.isfinite(rf_raw) & np.isfinite(rp_raw) & (rf_raw > 0.0)
+    if int(np.sum(r_fin)) < 4:
+        return None
+    r_ord = np.argsort(rf_raw[r_fin])
+    rf = rf_raw[r_fin][r_ord]
+    rp = np.unwrap(np.deg2rad(rp_raw[r_fin][r_ord]))
+    rm = (
+        np.asarray(right_mag_db, dtype=np.float64)[r_fin][r_ord]
+        if right_mag_db and len(right_mag_db) == len(right_freqs_hz)
+        else None
+    )
 
     lo = max(25.0, passband_lo_hz, float(lf[0]), float(rf[0]))
     hi = min(16000.0, passband_hi_hz, float(lf[-1]), float(rf[-1]))
@@ -585,21 +663,47 @@ def optimize_lr_apf(
     p_r = np.rad2deg(np.interp(grid, rf, rp))
     raw_diff = p_l - p_r
 
-    # Baseline: strip linear time-delay phase slope from raw_diff: delta_phi(f) ≈ c0 + slope * f
-    base_slope, base_c0 = np.polyfit(grid, raw_diff, 1)
+    itd_w = _duplex_itd_weights(grid)
+    w_sum = max(float(np.sum(itd_w)), 1e-12)
+    sqrt_w = np.sqrt(itd_w)
+
+    def _weighted_rms_deg(arr: np.ndarray) -> float:
+        return float(np.sqrt(np.sum(itd_w * (arr ** 2)) / w_sum))
+
+    def _weighted_coh(arr: np.ndarray) -> float:
+        return float(np.sum(itd_w * np.cos(np.deg2rad(arr))) / w_sum)
+
+    # Baseline: strip Duplex-weighted linear time-delay phase slope from raw_diff
+    base_slope, base_c0 = np.polyfit(grid, raw_diff, 1, w=sqrt_w)
     base_delay_ms = round(float(base_slope / 0.36), 3)
     residual_before = _wrap_deg(raw_diff - (base_c0 + base_slope * grid))
-    rms_before = float(np.sqrt(np.mean(residual_before**2)))
-    base_coherence = float(np.mean(np.cos(np.deg2rad(residual_before))))
+    rms_before = _weighted_rms_deg(residual_before)
+    base_coherence = _weighted_coh(residual_before)
 
     # Search 1st-order & 2nd-order APF applied to Left (+apf) or Right (-apf),
-    # stripping residual linear delay jointly so localized APF bends aren't masked by OLS tilt.
+    # stripping residual linear delay jointly so localized APF bends aren't masked by WLS tilt.
     fc_candidates = np.geomspace(lo * 1.1, hi * 0.9, 36)
     q_candidates = (0.5, 0.71, 1.0, 1.5, 2.5, 4.0)
 
     best_rms = rms_before
     best_cfg: Optional[tuple[str, int, float, Optional[float], float, float, np.ndarray, np.ndarray]] = None
     collateral_rejections: list[str] = []
+
+    def _exact_peak_gd_ms(order: int, fc: float, q_val: Optional[float]) -> float:
+        fc_safe = max(float(fc), 1.0)
+        if order == 1:
+            return 1000.0 / (math.pi * fc_safe)
+        q_safe = max(float(q_val or 0.71), 0.1)
+        if q_safe <= (1.0 / math.sqrt(2.0)) + 1e-6:
+            return 1000.0 / (math.pi * fc_safe * q_safe)
+        gd_probe = np.unique(
+            np.concatenate((
+                np.array([1.0, fc_safe]),
+                np.geomspace(1.0, max(hi, fc_safe * 2.0), 64),
+                np.linspace(max(1.0, fc_safe * 0.5), fc_safe * 1.35, 33),
+            ))
+        )
+        return float(np.max(compute_apf_group_delay_ms(gd_probe, order, fc_safe, q_safe)))
 
     def _check_crossover_collateral(
         target_id: str,
@@ -618,19 +722,29 @@ def optimize_lr_apf(
         t_mag = lm if is_left else rm
         if t_mag is None or len(t_mag) != len(t_freqs):
             return None
+        t_mag_fin = np.isfinite(t_mag)
+        if int(np.sum(t_mag_fin)) < 4:
+            return None
 
         for adj in adj_list:
             if not adj.frequencies_hz or len(adj.magnitude_db) != len(adj.frequencies_hz) or len(adj.phase_deg) != len(adj.frequencies_hz):
                 continue
-            af = np.asarray(adj.frequencies_hz, dtype=np.float64)
-            am = np.asarray(adj.magnitude_db, dtype=np.float64)
-            ap = np.unwrap(np.deg2rad(np.asarray(adj.phase_deg, dtype=np.float64)))
-            w_lo = max(float(t_freqs[0]), float(af[0]), 0.65 * float(adj.crossover_hz))
-            w_hi = min(float(t_freqs[-1]), float(af[-1]), 1.5 * float(adj.crossover_hz))
+            af_raw = np.asarray(adj.frequencies_hz, dtype=np.float64)
+            am_raw = np.asarray(adj.magnitude_db, dtype=np.float64)
+            ap_raw = np.asarray(adj.phase_deg, dtype=np.float64)
+            a_fin = np.isfinite(af_raw) & np.isfinite(am_raw) & np.isfinite(ap_raw) & (af_raw > 0.0)
+            if int(np.sum(a_fin)) < 4:
+                continue
+            a_ord = np.argsort(af_raw[a_fin])
+            af = af_raw[a_fin][a_ord]
+            am = am_raw[a_fin][a_ord]
+            ap = np.unwrap(np.deg2rad(ap_raw[a_fin][a_ord]))
+            w_lo = max(float(t_freqs[t_mag_fin][0]), float(af[0]), 0.65 * float(adj.crossover_hz))
+            w_hi = min(float(t_freqs[t_mag_fin][-1]), float(af[-1]), 1.5 * float(adj.crossover_hz))
             if w_hi <= w_lo * 1.05:
                 continue
             xo_grid = np.geomspace(w_lo, w_hi, 48)
-            h_t = np.power(10.0, np.interp(xo_grid, t_freqs, t_mag) / 20.0) * np.exp(
+            h_t = np.power(10.0, np.interp(xo_grid, t_freqs[t_mag_fin], t_mag[t_mag_fin]) / 20.0) * np.exp(
                 1j * np.interp(xo_grid, t_freqs, t_phase)
             )
             h_adj = np.power(10.0, np.interp(xo_grid, af, am) / 20.0) * np.exp(
@@ -663,25 +777,21 @@ def optimize_lr_apf(
         adjusted: np.ndarray,
     ) -> None:
         nonlocal best_rms, best_cfg
-        slope, c0 = np.polyfit(grid, adjusted, 1)
+        slope, c0 = np.polyfit(grid, adjusted, 1, w=sqrt_w)
         delay_ms = float(slope / 0.36)
         if abs(delay_ms) > 2.5:
             return
-        peak_gd_ms = (
-            1000.0 / (math.pi * max(fc, 1.0))
-            if order == 1
-            else (1000.0 * (2.0 * float(q_val or 0.71))) / (math.pi * max(fc, 1.0))
-        )
+        peak_gd_ms = _exact_peak_gd_ms(order, fc, q_val)
         if peak_gd_ms > _max_audible_group_delay_ms(fc):
             return
         cand_after = _wrap_deg(adjusted - (c0 + slope * grid))
         cand_before = _wrap_deg(raw_diff - (c0 + slope * grid))
-        rms_true_before = float(np.sqrt(np.mean(cand_before**2)))
-        true_before_coh = float(np.mean(np.cos(np.deg2rad(cand_before))))
-        cand_coh = float(np.mean(np.cos(np.deg2rad(cand_after))))
+        rms_true_before = _weighted_rms_deg(cand_before)
+        true_before_coh = _weighted_coh(cand_before)
+        cand_coh = _weighted_coh(cand_after)
         if cand_coh <= max(base_coherence, true_before_coh) + 0.02:
             return
-        rms = float(np.sqrt(np.mean(cand_after**2)))
+        rms = _weighted_rms_deg(cand_after)
         if rms >= 75.0 or (rms_true_before - rms) < 5.0:
             return
         collateral_reason = _check_crossover_collateral(target_id, order, fc, q_val)
@@ -736,7 +846,7 @@ def optimize_lr_apf(
         )
 
     target_id, order, fc_hz, q_opt, stripped_ms, peak_gd_ms, best_before, best_after = best_cfg
-    rms_true_before = float(np.sqrt(np.mean(best_before**2)))
+    rms_true_before = _weighted_rms_deg(best_before)
     q_text = f", Q={q_opt:.2f}" if q_opt is not None else ""
     gd_curve = compute_apf_group_delay_ms(grid, order, fc_hz, q_opt)
     ceiling_curve = blauert_ceiling_curve_ms(grid)
@@ -773,17 +883,32 @@ def evaluate_sub_midbass_step(
     """Guide Sub-to-Midbass alignment via Max Summation or Inverted Null within ±1/2 cycle."""
     xo_hz = max(30.0, min(200.0, float(crossover_hz or 80.0)))
     half_cycle_ms = round(500.0 / xo_hz, 2)
-    min_delay = round(max(0.0, baseline_delay_ms - half_cycle_ms), 2)
+    min_delay = round(baseline_delay_ms - half_cycle_ms, 2)
     max_delay = round(baseline_delay_ms + half_cycle_ms, 2)
     want_max = mode != "inverted_null"
+
+    def _format_delay_step_instruction(target_delay: float, delta: float, prefix: str = "") -> str:
+        if target_delay < 0.0:
+            return (
+                f"{prefix}Keep Sub at 0.00 ms and add +{abs(target_delay):.2f} ms to all non-Subwoofer channels "
+                f"(relative Sub offset {target_delay:.2f} ms), then press Measure."
+            )
+        verb = "Increase" if delta >= 0 else "Decrease"
+        return f"{prefix}{verb} Sub delay by {abs(delta):.2f} ms (to {target_delay:.2f} ms) and press Measure."
 
     warnings: list[str] = []
     if not history:
         init_inv = not want_max
-        msg = (
-            f"Verify Subwoofer polarity is {'Inverted' if init_inv else 'Normal'} and Sub delay is "
-            f"{baseline_delay_ms:.2f} ms (Ruler baseline), then measure Midbasses + Sub playing together."
-        )
+        if baseline_delay_ms < 0.0:
+            msg = (
+                f"Verify Subwoofer polarity is {'Inverted' if init_inv else 'Normal'}, keep Sub at 0.00 ms "
+                f"and add +{abs(baseline_delay_ms):.2f} ms to all non-Subwoofer channels, then measure Midbasses + Sub playing together."
+            )
+        else:
+            msg = (
+                f"Verify Subwoofer polarity is {'Inverted' if init_inv else 'Normal'} and Sub delay is "
+                f"{baseline_delay_ms:.2f} ms (Ruler baseline), then measure Midbasses + Sub playing together."
+            )
         return SubAlignAdvice(
             mode=mode,
             crossover_hz=xo_hz,
@@ -818,6 +943,11 @@ def evaluate_sub_midbass_step(
     # In Max Summation mode, check Normal vs Inverted polarity at baseline on the first capture
     if want_max and len(history) == 1:
         other_inv = not last.inverted
+        delay_note = (
+            f"keep Sub at 0.00 ms and +{abs(last.delay_ms):.2f} ms on non-Subwoofer channels"
+            if last.delay_ms < 0.0
+            else f"keep delay at {last.delay_ms:.2f} ms"
+        )
         return SubAlignAdvice(
             mode=mode,
             crossover_hz=xo_hz,
@@ -836,7 +966,7 @@ def evaluate_sub_midbass_step(
             best_spl_db=round(best.crossover_band_spl_db, 2),
             instruction=(
                 f"Polarity check (1/2): Flip Subwoofer polarity to {'INVERTED' if other_inv else 'Normal'} "
-                f"(keep delay at {last.delay_ms:.2f} ms) and press Measure to catch any 180° inversion."
+                f"({delay_note}) and press Measure to catch any 180° inversion."
             ),
             warnings=warnings,
         )
@@ -853,7 +983,6 @@ def evaluate_sub_midbass_step(
         cand_plus = round(min(max_delay, anchor + 2.0), 2)
         cand = cand_plus if cand_plus > anchor + 0.1 else round(max(min_delay, anchor - 2.0), 2)
         delta = round(cand - anchor, 2)
-        action_verb = "Increase" if delta >= 0 else "Decrease"
         pol_prefix = (
             f"Keep {'INVERTED' if target_pol else 'Normal'} polarity (stronger summation). "
             if want_max
@@ -875,9 +1004,7 @@ def evaluate_sub_midbass_step(
             best_delay_ms=round(best.delay_ms, 2),
             best_inverted=best.inverted,
             best_spl_db=round(best.crossover_band_spl_db, 2),
-            instruction=(
-                f"{pol_prefix}{action_verb} Sub delay by {abs(delta):.2f} ms (to {cand:.2f} ms) and press Measure."
-            ),
+            instruction=_format_delay_step_instruction(cand, delta, prefix=pol_prefix),
             warnings=warnings,
         )
 
@@ -918,7 +1045,7 @@ def evaluate_sub_midbass_step(
     if next_cand is not None and all(abs(next_cand - d) >= 0.15 for d in measured_delays):
         next_cand = round(max(min_delay, min(max_delay, next_cand)), 2)
         delta = round(next_cand - last.delay_ms, 2)
-        verb = "Increase" if delta >= 0 else "Decrease"
+        step_msg = _format_delay_step_instruction(next_cand, delta)
         return SubAlignAdvice(
             mode=mode,
             crossover_hz=xo_hz,
@@ -936,8 +1063,7 @@ def evaluate_sub_midbass_step(
             best_inverted=best_pol.inverted,
             best_spl_db=round(best_pol.crossover_band_spl_db, 2),
             instruction=(
-                f"{verb} Sub delay by {abs(delta):.2f} ms (to {next_cand:.2f} ms) and press Measure "
-                f"(current best: {best_pol.crossover_band_spl_db:.1f} dB @ {best_pol.delay_ms:.2f} ms)."
+                f"{step_msg[:-1]} (current best: {best_pol.crossover_band_spl_db:.1f} dB @ {best_pol.delay_ms:.2f} ms)."
             ),
             warnings=warnings,
         )
@@ -945,16 +1071,31 @@ def evaluate_sub_midbass_step(
     # Converged to <= ~0.25 ms optimum!
     must_flip_back = not want_max
     final_inv = not best_pol.inverted if must_flip_back else best_pol.inverted
-    instr = (
-        f"CONVERGED on deepest cancellation notch ({best_pol.crossover_band_spl_db:.1f} dB) at {best_pol.delay_ms:.2f} ms! "
-        f"MANDATORY FINAL STEP: Flip Subwoofer polarity BACK to Normal and click Apply & Lock below."
-        if must_flip_back
-        else (
-            f"CONVERGED on maximum summation ({best_pol.crossover_band_spl_db:.1f} dB) at "
-            f"{best_pol.delay_ms:.2f} ms ({'Inverted' if best_pol.inverted else 'Normal'} polarity). "
-            f"Click Apply & Lock below."
+    if best_pol.delay_ms < 0.0:
+        neg_shift_msg = (
+            f"Keep Sub at 0.00 ms and add +{abs(best_pol.delay_ms):.2f} ms to all non-Subwoofer channels"
         )
-    )
+        instr = (
+            f"CONVERGED on deepest cancellation notch ({best_pol.crossover_band_spl_db:.1f} dB) at {best_pol.delay_ms:.2f} ms! "
+            f"{neg_shift_msg}. MANDATORY FINAL STEP: Flip Subwoofer polarity BACK to Normal and click Apply & Lock below."
+            if must_flip_back
+            else (
+                f"CONVERGED on maximum summation ({best_pol.crossover_band_spl_db:.1f} dB) at "
+                f"{best_pol.delay_ms:.2f} ms ({'Inverted' if best_pol.inverted else 'Normal'} polarity) — "
+                f"{neg_shift_msg}. Click Apply & Lock below."
+            )
+        )
+    else:
+        instr = (
+            f"CONVERGED on deepest cancellation notch ({best_pol.crossover_band_spl_db:.1f} dB) at {best_pol.delay_ms:.2f} ms! "
+            f"MANDATORY FINAL STEP: Flip Subwoofer polarity BACK to Normal and click Apply & Lock below."
+            if must_flip_back
+            else (
+                f"CONVERGED on maximum summation ({best_pol.crossover_band_spl_db:.1f} dB) at "
+                f"{best_pol.delay_ms:.2f} ms ({'Inverted' if best_pol.inverted else 'Normal'} polarity). "
+                f"Click Apply & Lock below."
+            )
+        )
     return SubAlignAdvice(
         mode=mode,
         crossover_hz=xo_hz,
