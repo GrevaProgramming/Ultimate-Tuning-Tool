@@ -2,7 +2,7 @@
 ; Installs read-only binaries into Program Files; all user sessions & config live in %LOCALAPPDATA%\RewCarTuner
 
 #define MyAppName "Ultimate Tuning Tool (UTT)"
-#define MyAppVersion "2.0.0"
+#define MyAppVersion "2.0.1"
 #define MyAppPublisher "GrevaProgramming"
 #define MyAppExeName "RewCarTuner.exe"
 
@@ -44,3 +44,10 @@ Name: "{autodesktop}\{#MyAppName}"; Filename: "{app}\{#MyAppExeName}"; Tasks: de
 
 [Run]
 Filename: "{app}\{#MyAppExeName}"; Description: "{cm:LaunchProgram,{#StringChange(MyAppName, '&', '&&')}}"; Flags: nowait postinstall skipifsilent
+Filename: "{app}\{#MyAppExeName}"; Flags: nowait postinstall runasoriginaluser; Check: ShouldRelaunchAfterSilentUpdate
+
+[Code]
+function ShouldRelaunchAfterSilentUpdate: Boolean;
+begin
+  Result := WizardSilent and ((ExpandConstant('{param:relaunch|0}') = '1') or (Pos('/RESTARTAPPLICATIONS', Uppercase(GetCmdTail)) > 0));
+end;

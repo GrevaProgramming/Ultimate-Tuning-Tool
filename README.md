@@ -21,7 +21,7 @@
 
 ## Quick Start
 
-1. Download **`UTT-Setup-2.0.0.exe`** from **[Releases](https://github.com/GrevaProgramming/Ultimate-Tuning-Tool/releases/latest)** and run the installer.
+1. Download **`UTT-Setup-2.0.1.exe`** from **[Releases](https://github.com/GrevaProgramming/Ultimate-Tuning-Tool/releases/latest)** and run the installer.
 2. Open **UTT** — if you don't have Room EQ Wizard yet, click **Auto-Install REW (1-Click)** inside the app. It works with both REW Free and Pro and runs sweeps quietly in the background.
 3. Choose **Car DSP Mode** or **EQ Only Mode**, plug in your USB mic with its `.cal` file, and follow the guided steps. Built-in auto-updates keep you current.
 

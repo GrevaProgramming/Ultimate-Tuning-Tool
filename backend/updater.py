@@ -19,7 +19,7 @@ from pydantic import BaseModel
 from backend.paths import get_user_data_dir
 from backend.rew_bridge.launcher import _clean_child_env
 
-APP_VERSION = "2.0.0"
+APP_VERSION = "2.0.1"
 GITHUB_REPO = "GrevaProgramming/Ultimate-Tuning-Tool"
 GITHUB_RELEASES_LATEST_URL = f"https://api.github.com/repos/{GITHUB_REPO}/releases/latest"
 ALLOWED_RELEASE_DOWNLOAD_PREFIX = f"https://github.com/{GITHUB_REPO}/releases/download/"
@@ -257,7 +257,7 @@ async def download_and_launch_update(
     if launch and os.name == "nt":
         creationflags = getattr(subprocess, "DETACHED_PROCESS", 0) | getattr(subprocess, "CREATE_NEW_PROCESS_GROUP", 0)
         subprocess.Popen(
-            [str(dest), "/SILENT", "/CLOSEAPPLICATIONS", "/RESTARTAPPLICATIONS"],
+            [str(dest), "/SILENT", "/CLOSEAPPLICATIONS", "/RESTARTAPPLICATIONS", "/relaunch=1"],
             cwd=str(updates_dir),
             env=_clean_child_env(),
             stdout=subprocess.DEVNULL,

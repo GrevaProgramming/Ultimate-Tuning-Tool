@@ -5,6 +5,12 @@ All notable changes to **Ultimate Tuning Tool (UTT)** are documented in this fil
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [2.0.1] - 2026-12-30
+
+### Fixes
+- **Auto-Relaunch After Silent In-App Updates (`installer/rew-car-tuner.iss`, `backend/updater.py`):** Added a conditional `runasoriginaluser` post-install `[Run]` entry (`ShouldRelaunchAfterSilentUpdate`) triggered when running silently with `/RESTARTAPPLICATIONS` or `/relaunch=1`, and passed `/relaunch=1` from `download_and_launch_update()` so UTT relaunches automatically after installing an update (while keeping automated `/VERYSILENT` tests headless).
+- **GitHub Actions CI Release Workflow (`pyproject.toml`, `.github/workflows/release.yml`):** Added `[tool.setuptools.packages.find]` (`include = ["backend*", "desktop*"]`) to fix flat-layout discovery during `pip install -e ".[dev,build]"` and pointed artifact/release uploads to `dist/installer/UTT-Setup-*.exe`.
+
 ## [2.0.0] - 2026-12-29
 
 ### DSP, Phase, Crossover & Headroom Math Accuracy

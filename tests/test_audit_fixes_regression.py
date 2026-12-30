@@ -973,6 +973,10 @@ def test_single_delete_route_and_topology_baseline_validation(tmp_path: Path) ->
 def test_installer_restart_flag_and_desktop_startup_checks(monkeypatch: pytest.MonkeyPatch) -> None:
     iss_text = Path("installer/rew-car-tuner.iss").read_text(encoding="utf-8")
     assert "RestartApplications=yes" in iss_text
+    assert "ShouldRelaunchAfterSilentUpdate" in iss_text
+    assert "runasoriginaluser" in iss_text
+    updater_text = Path("backend/updater.py").read_text(encoding="utf-8")
+    assert '"/relaunch=1"' in updater_text
 
     import desktop.main as desk_main
     shown_dialogs: list[tuple[str, str]] = []
