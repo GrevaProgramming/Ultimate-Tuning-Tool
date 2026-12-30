@@ -29,6 +29,9 @@ build = [
     "pyinstaller>=6.10.0",
 ]
 
+[tool.setuptools.packages.find]
+include = ["backend*", "desktop*"]
+
 [tool.pytest.ini_options]
 testpaths = ["tests"]
 asyncio_mode = "auto"
